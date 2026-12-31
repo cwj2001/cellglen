@@ -676,11 +676,25 @@ func (a *Agent) suspensionSnapshotLocked(r suspensionRecord, i core.Instance) (c
 	return s, true
 }
 
-func (a *Agent) proveSuspensionAbsent(ctx context.Context, i core.Instance) bool {
+func (a *Agent) proveInstanceAbsent(ctx context.Context, id string) bool {
 	proof, ok := a.engine.(interface {
 		ProveInstanceAbsent(context.Context, string) error
 	})
-	return ok && proof.ProveInstanceAbsent(ctx, i.ID) == nil && a.resources.ConfirmAbsent(i.ID, a.entityHome(i.ID)) == nil
+	return ok && proof.ProveInstanceAbsent(ctx, id) == nil
+}
+
+func (a *Agent) confirmInstanceAbsent(ctx context.Context, id string) error {
+	home := a.entityHome(id)
+	if settler, ok := a.engine.(interface {
+		ConfirmInstanceAbsent(context.Context, string, string) error
+	}); ok {
+		return settler.ConfirmInstanceAbsent(ctx, id, home)
+	}
+	return a.resources.ConfirmAbsent(id, home)
+}
+
+func (a *Agent) proveSuspensionAbsent(ctx context.Context, i core.Instance) bool {
+	return a.proveInstanceAbsent(ctx, i.ID) && a.confirmInstanceAbsent(ctx, i.ID) == nil
 }
 
 // The sealed session is a live publication even when native restore has not
@@ -909,10 +923,13 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 			}
 		}
 		if r.Stage == "remove-intent" {
-			if !a.proveSuspensionAbsent(ctx, i) {
-				if !mutate || a.engine.Remove(ctx, i) != nil || !a.proveSuspensionAbsent(ctx, i) {
+			if !a.proveInstanceAbsent(ctx, i.ID) {
+				if !mutate || a.engine.Remove(ctx, i) != nil || !a.proveInstanceAbsent(ctx, i.ID) {
 					return unknown()
 				}
+			}
+			if a.confirmInstanceAbsent(ctx, i.ID) != nil {
+				return unknown()
 			}
 			a.closeRemoteRangeReader(i.ID)
 			a.forgetBalloon(i.ID)

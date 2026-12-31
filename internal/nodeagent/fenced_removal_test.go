@@ -467,7 +467,7 @@ func TestBootProjectsRebootRetiredCustodyWithoutAgentEvidence(t *testing.T) {
 	_, current, err := boot.loadBootIdentity(ctx)
 	mustOK(t, err)
 	mustOK(t, boot.loadAdmission(ctx, func(id string) bool { return id == i.ID }))
-	mustOK(t, boot.recoverVolumes(ctx))
+	mustOK(t, boot.recoverVolumes(ctx, nil))
 	e.prove = func(ctx context.Context, got core.Instance) error {
 		current, err := catalog.GetAttachment(ctx, "work", got.ID)
 		if err != nil || current.FenceToken != lease.FenceToken || current.State != lease.State {
@@ -478,7 +478,7 @@ func TestBootProjectsRebootRetiredCustodyWithoutAgentEvidence(t *testing.T) {
 		}
 		return errors.New("fenced native absence unproven")
 	}
-	err = boot.recoverBootIDChange(ctx, current)
+	err = boot.recoverBootIDChange(ctx, current, nil)
 	if e.guarded.Load() != 1 || e.ordinary.Load() != 0 {
 		t.Fatalf("boot did not use only guarded removal: guarded=%d ordinary=%d err=%v", e.guarded.Load(), e.ordinary.Load(), err)
 	}

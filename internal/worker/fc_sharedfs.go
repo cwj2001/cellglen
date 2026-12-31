@@ -77,8 +77,8 @@ func (f *Firecracker) ReloadSharedFS(cfg sharedfs.Config) error {
 // CloseSharedFS revokes all listeners and closes the pinned export roots.
 func (f *Firecracker) CloseSharedFS() error { return f.SetSharedFSManager(nil) }
 
-func (f *Firecracker) SharedFSUDSPath(id string) (string, error) {
-	return firecracker.HostSharedFSUDSPath(f.w.config.Home, id)
+func (f *Firecracker) SharedFSUDSPath(sid string) (string, error) {
+	return firecracker.HostSharedFSUDSPath(f.w.config.Home, f.resolveRunBinding(sid).nativeID)
 }
 
 func (f *Firecracker) validateSharedFS(specs []firecracker.SharedDirMountSpec) error {
@@ -104,6 +104,7 @@ func (f *Firecracker) startSharedFSForVM(vmCtx context.Context, id string, specs
 	if err != nil {
 		return err
 	}
+	// The manager tracks grants by sandbox, independently of the jail socket.
 	_, err = m.ServeSandbox(vmCtx, id, path, specs)
 	return err
 }

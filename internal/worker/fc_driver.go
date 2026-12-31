@@ -187,6 +187,11 @@ func NewFirecracker(c Config, resources *NodeResources) (*Firecracker, error) {
 		return nil, e
 	}
 	c = c.normalized()
+	// Embedded controllers may scan slot reservations immediately upon return,
+	// before the agent has opened its operation journal.
+	if e := resources.loadNativeBindings(context.Background()); e != nil {
+		return nil, e
+	}
 	loaded, e := loadFCStartupTemplates(c, resources, true)
 	if e != nil {
 		return nil, e

@@ -20,8 +20,18 @@ var _ SuspensionEngine = (*Firecracker)(nil)
 // fcSuspensionRun proves the accepted VMM run recorded by the node resource
 // ledger is the live process owning this VM directory. The worker witness
 // (suspension-<sid>.json) records phases; the node journal stays authoritative.
-func (f *Firecracker) fcSuspensionRun(i core.Instance) (RunIdentity, error) {
-	run, tracked, err := f.w.resources.residentIdentity(i.ID, f.Config().Home)
+func (f *Firecracker) fcSuspensionRun(ctx context.Context, i core.Instance) (RunIdentity, error) {
+	if b := f.resolveRunBinding(i.ID); b.nativeID != b.resourceSID {
+		st, resident, err := f.aliasStatus(ctx, b, nil, false)
+		if err != nil {
+			return RunIdentity{}, err
+		}
+		if !st.Alive {
+			return RunIdentity{}, errors.New("aliased Firecracker execution is not live")
+		}
+		return resident.birth, nil
+	}
+	run, tracked, err := f.w.resources.residentIdentityContext(ctx, i.ID, f.Config().Home)
 	if err != nil {
 		return RunIdentity{}, err
 	}
@@ -42,7 +52,7 @@ func (f *Firecracker) fcSuspensionRun(i core.Instance) (RunIdentity, error) {
 // fcVMState observes the VMM's last completed transition. It never settles an
 // uncertain mutation by itself; callers pair it with the witness phase.
 func (f *Firecracker) fcVMState(ctx context.Context, i core.Instance, want string) error {
-	state, err := f.driver.State(ctx, i.ID)
+	state, err := f.driver.State(ctx, f.resolveRunBinding(i.ID).nativeID)
 	if err != nil {
 		return err
 	}
@@ -64,9 +74,9 @@ func (f *Firecracker) BeginResidentResume(ctx context.Context, i core.Instance, 
 	return run, cancel, nil
 }
 
-func (f *Firecracker) pauseVM(ctx context.Context, id string) error {
+func (f *Firecracker) pauseVM(ctx context.Context, sid string) error {
 	defer phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "pause_vm").End()
-	return f.driver.Pause(ctx, id)
+	return f.driver.Pause(ctx, f.resolveRunBinding(sid).nativeID)
 }
 
 func (f *Firecracker) PauseResident(ctx context.Context, i core.Instance, intent SuspensionIntent) (err error) {
@@ -92,7 +102,7 @@ func (f *Firecracker) pauseResident(ctx context.Context, i core.Instance, intent
 	}
 	ctx, cancel := f.w.suspensionOperation(ctx, i)
 	defer cancel()
-	run, err := f.fcSuspensionRun(i)
+	run, err := f.fcSuspensionRun(ctx, i)
 	if err != nil {
 		return err
 	}
@@ -207,7 +217,7 @@ func (f *Firecracker) ProveResidentPaused(ctx context.Context, i core.Instance) 
 	if err := f.validateSuspension(ctx, i); err != nil {
 		return err
 	}
-	run, err := f.fcSuspensionRun(i)
+	run, err := f.fcSuspensionRun(ctx, i)
 	if err != nil {
 		return err
 	}
@@ -230,7 +240,7 @@ func (f *Firecracker) ProveResidentRunning(ctx context.Context, i core.Instance)
 	}
 	ctx, cancel := f.w.suspensionOperation(ctx, i)
 	defer cancel()
-	if _, err := f.fcSuspensionRun(i); err != nil {
+	if _, err := f.fcSuspensionRun(ctx, i); err != nil {
 		return err
 	}
 	if err := f.fcVMState(ctx, i, "Running"); err != nil {
@@ -255,7 +265,7 @@ func (f *Firecracker) ResumeResident(ctx context.Context, i core.Instance, stora
 	}
 	ctx, cancel := f.w.suspensionOperation(ctx, i)
 	defer cancel()
-	run, err := f.fcSuspensionRun(i)
+	run, err := f.fcSuspensionRun(ctx, i)
 	if err != nil {
 		return err
 	}
@@ -300,7 +310,7 @@ func (f *Firecracker) ResumeResident(ctx context.Context, i core.Instance, stora
 	}
 	if record.Phase == "resume-intent" {
 		// PATCH /vm Resumed is idempotent on a running VMM.
-		if err = f.driver.Resume(ctx, i.ID); err != nil {
+		if err = f.driver.Resume(ctx, f.resolveRunBinding(i.ID).nativeID); err != nil {
 			return err
 		}
 	}
@@ -401,7 +411,8 @@ func (f *Firecracker) reserveHibernation(ctx context.Context, i core.Instance, s
 
 // The caller exclusively created dir and owns its cleanup or reconciliation.
 func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, dir string, claim *DiskCacheClaim) error {
-	vm := f.vmDir(i.ID)
+	nativeID := f.resolveRunBinding(i.ID).nativeID
+	vm := f.vmDirByNativeID(nativeID)
 	geom, err := validateFCRootfsWithQuota(vm, i.DiskSizeMB, f.w.resources)
 	if err != nil {
 		return err
@@ -409,7 +420,7 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 	source := fcHibernationSource{rootfs: filepath.Join(vm, "rootfs.ext4"), templateID: i.TemplateID, inodes: uint32(geom.InodesCount)}
 	// Missing origins (old workers), evicted templates and mismatches require
 	// a self-contained Full. Only known balloon discards turn dirty holes into zeroes.
-	o, originErr := f.readVMOrigin(i.ID)
+	o, originErr := f.readVMOriginByNativeID(nativeID)
 	if originErr == nil && o.BaseSnapshotID != "" && fcFileHasSize(source.rootfs, o.BaseRootfsBytes) {
 		defer f.releaseTemplate(f.pinTemplateBase(o.BaseSnapshotID))
 		source.base, _ = o.fcSnapshotBase.open(ctx, filepath.Join(f.Config().Home, "snapshots", o.BaseSnapshotID))
@@ -419,7 +430,7 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 		return err
 	}
 	if source.base != nil {
-		source.hotChunks = f.sealHotChunkHint(i.ID)
+		source.hotChunks = f.sealHotChunkHint(nativeID)
 	}
 	// Only staging files depend on exact SEEK_DATA/SEEK_HOLE semantics.
 	source.dirtyRAM = source.base != nil && !o.DirtyBitmapReset && o.ParentFullMemPath == "" &&
@@ -433,13 +444,13 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 		}
 	}
 	span := phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "snapshot_create")
-	err = capture(ctx, i.ID, dir)
+	err = capture(ctx, nativeID, dir)
 	span.End()
 	if err != nil {
 		return err
 	}
 	if source.dirtyRAM {
-		if h := f.uffdHandler(i.ID); h != nil {
+		if h := f.uffdHandler(nativeID); h != nil {
 			source.removed = h.RemovedRanges()
 		}
 	}
@@ -544,7 +555,7 @@ func (f *Firecracker) ProveSuspensionRunning(ctx context.Context, i core.Instanc
 	if err := validateInstanceStorage(i, storage); err != nil {
 		return core.LifecycleResult{}, err
 	}
-	run, err := f.fcSuspensionRun(i)
+	run, err := f.fcSuspensionRun(ctx, i)
 	if err != nil {
 		return core.LifecycleResult{}, err
 	}
@@ -591,23 +602,85 @@ func (f *Firecracker) ProveInstanceAbsent(ctx context.Context, id string) error 
 	if f.w.resources.NativeCustodyUnknown(id) {
 		return f.proveFencedInstanceAbsent(ctx, id)
 	}
-	run, tracked, err := f.w.resources.residentIdentityContext(ctx, id, f.Config().Home)
-	if err != nil {
+	return f.verifyInstanceAbsence(ctx, id, false, false)
+}
+
+// ConfirmInstanceAbsent rechecks the observation under the removal guard and
+// releases the physical retirement reservation only after durable settlement.
+func (f *Firecracker) ConfirmInstanceAbsent(ctx context.Context, id, home string) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if tracked && acceptedRunState(run) != "run-ended" {
-		return errors.New("accepted run absence unproven")
+	if !identifier.MatchString(id) {
+		return errors.New("invalid absence identity")
 	}
-	if driver, ok := f.driver.(fcCustodyDriver); ok {
-		st, err := driver.Status(ctx, id)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
+	if home != f.w.config.Home {
+		return errResidentOwner
+	}
+	resources := f.w.resources
+	if err := resources.beginResidentRemoval(id, home, false); err != nil {
+		return err
+	}
+	defer resources.endResidentRemoval(id)
+
+	nativeID := f.resolveRunBinding(id).nativeID
+	f.netMu.RLock()
+	slot := f.retiringNet[nativeID]
+	f.netMu.RUnlock()
+	if slot != 0 && nativeID != id {
+		// Settlement deletes the alias before the reserved slot is released.
+		// Exclude a new claim of the physical ID across that cut as well.
+		if err := resources.beginResidentProof(nativeID); err != nil {
+			return err
 		}
-		if err != nil || st.Alive {
+		defer resources.endResidentRemoval(nativeID)
+	}
+	fenced := resources.NativeCustodyUnknown(id)
+	if err := f.verifyInstanceAbsence(ctx, id, fenced, true); err != nil {
+		return err
+	}
+	if err := resources.settleResidentRemoval(id, home, fenced, false); err != nil {
+		return err
+	}
+	if slot != 0 {
+		f.releaseNetworkIndex(nativeID, slot)
+	}
+	return nil
+}
+
+// A fenced check requires the caller to hold the resident guard. A passive
+// proof may observe a dead helper slot, but settlement cannot recycle it.
+func (f *Firecracker) verifyInstanceAbsence(ctx context.Context, id string, fenced, confirming bool) error {
+	if fenced {
+		st, _, err := f.proveFencedRunEnded(ctx, id, f.resolveRunBinding(id).nativeID)
+		if err != nil {
+			return err
+		}
+		if confirming && st.Slot != 0 {
+			return errIndeterminateCustody
+		}
+	} else {
+		run, tracked, err := f.w.resources.residentIdentityContext(ctx, id, f.w.config.Home)
+		if err != nil {
+			return err
+		}
+		if tracked && acceptedRunState(run) != "run-ended" {
+			return errors.New("accepted run absence unproven")
+		}
+		nativeID := f.resolveRunBinding(id).nativeID
+		if driver, ok := f.driver.(fcCustodyDriver); ok {
+			st, err := driver.Status(ctx, nativeID)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			if err != nil || st.Alive || confirming && st.Slot != 0 {
+				return errors.New("Firecracker VM absence unproven")
+			}
+		} else if confirming {
+			return errIndeterminateCustody
+		} else if _, alive, err := f.driver.Alive(nativeID); err != nil || alive {
 			return errors.New("Firecracker VM absence unproven")
 		}
-	} else if _, alive, err := f.driver.Alive(id); err != nil || alive {
-		return errors.New("Firecracker VM absence unproven")
 	}
 	if err := f.proveNoVMResidue(id); err != nil {
 		return err

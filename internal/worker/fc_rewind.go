@@ -47,7 +47,7 @@ func (f *Firecracker) CaptureStepInPlace(ctx context.Context, i core.Instance, s
 			}
 		}
 	}()
-	recovery := captureRecovery{f: f, i: &i}
+	recovery := captureRecovery{f: f, i: &i, nativeID: f.resolveRunBinding(i.ID).nativeID}
 	defer recovery.unwind(&err)
 	if err = f.w.freeze(ctx, i); err != nil {
 		return
@@ -116,7 +116,7 @@ func (f *Firecracker) RestoreStepInPlace(ctx context.Context, i core.Instance, s
 	if d.SharedFSGrant != "" {
 		if retained != nil {
 			witness.SharedDirs, witness.SharedFSSlot = retained.SharedDirs, retained.Index
-			witness.Run, err = f.fcSuspensionRun(i)
+			witness.Run, err = f.fcSuspensionRun(ctx, i)
 			if err != nil {
 				return err
 			}
@@ -171,16 +171,17 @@ func (f *Firecracker) rewindNetwork(ctx context.Context, i core.Instance, airGap
 		n.Receipt.Validate() != nil || validateGuestNetworkInputs(i, n) != nil {
 		return nil, errors.New("invalid rewind network receipt")
 	}
+	nativeID := f.resolveRunBinding(i.ID).nativeID
 	f.netMu.Lock()
 	defer f.netMu.Unlock()
-	if slot := f.netByID[i.ID]; slot != 0 && slot != n.Index {
+	if slot := f.netByID[nativeID]; slot != 0 && slot != n.Index {
 		return nil, errors.New("rewind slot changed")
 	}
-	if owner := f.netUsed[n.Index]; owner != "" && owner != i.ID {
+	if owner := f.netUsed[n.Index]; owner != "" && owner != nativeID {
 		return nil, errors.New("rewind slot belongs to another sandbox")
 	}
 	if n.Vsock {
-		f.markVsockLocked(i.ID)
+		f.markVsockLocked(nativeID)
 	}
 	return &n, nil
 }

@@ -83,6 +83,45 @@ func TestFirecrackerReloadSharedFSFromDisabled(t *testing.T) {
 	}
 }
 
+func TestFirecrackerAliasedSharedFS(t *testing.T) {
+	f, _, i, _ := fcSuspensionFixture(t)
+	const nativeID = "sb-55555555555555555555555555555555"
+	cfg := sharedfs.Config{Enabled: true, Exports: []sharedfs.ExportConfig{sharedfs.DefaultExportConfig("docs", t.TempDir())}}
+	fcMust(t, f.ReloadSharedFS(cfg))
+	defer f.CloseSharedFS()
+	mounts := []firecracker.SharedDirMountSpec{{Name: "docs", GuestPath: "/mnt/shared", ReadOnly: true}}
+	fcMust(t, os.MkdirAll(filepath.Dir(f.netPath(i.ID)), 0700))
+	fcMust(t, f.writeNetwork(i.ID, fcNetwork{Index: 1, Vsock: true, SharedDirs: mounts}))
+	fcMust(t, os.MkdirAll(f.vmDir(i.ID), 0700))
+	bindTestAlias(t, f, i.ID, nativeID)
+	ctx := t.Context()
+	path, err := f.SharedFSUDSPath(i.ID)
+	fcMust(t, err)
+	if want := filepath.Join(f.Config().Home, "vms", nativeID, firecracker.SharedFSSocketName); path != want {
+		t.Fatalf("shared filesystem socket = %q, want %q", path, want)
+	}
+	fcMust(t, f.startSharedFSForVM(ctx, i.ID, mounts))
+	client := dialSharedFSTest(t, path)
+	readOnly, err := client.Hello("docs")
+	fcMust(t, err)
+	if !readOnly {
+		t.Fatal("lost read-only grant at the native socket")
+	}
+	fcMust(t, f.proveSharedFS(i.ID, nil))
+
+	fcMust(t, f.setSharedFSPaused(i.ID, true))
+	fcMust(t, f.proveSharedFS(i.ID, &suspensionWitness{SharedDirs: mounts, SharedFSSlot: 1}))
+	if _, err := client.Statfs(); err == nil {
+		t.Fatal("paused logical sandbox retained its shared filesystem session")
+	}
+	fcMust(t, f.setSharedFSPaused(i.ID, false))
+	fcMust(t, f.proveSharedFS(i.ID, nil))
+	fcMust(t, f.stopSharedFSForVM(i.ID))
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("logical stop retained the physical socket: %v", err)
+	}
+}
+
 func projectSharedFSMounts() []firecracker.SharedDirMountSpec {
 	return []firecracker.SharedDirMountSpec{
 		{Name: "projects", MountID: "source", GuestPath: "/workspace", SubPath: "team/source"},

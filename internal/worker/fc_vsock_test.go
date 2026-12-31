@@ -150,6 +150,57 @@ func TestFCVsockProvisionPauseAndRemove(t *testing.T) {
 	}
 }
 
+func TestFirecrackerAliasedGuestVsock(t *testing.T) {
+	ctx := t.Context()
+	f, _, i, _ := fcSuspensionFixture(t)
+	const nativeID = "sb-44444444444444444444444444444444"
+	bindTestAlias(t, f, i.ID, nativeID)
+	f.jailStateDir = t.TempDir()
+	f.markVsockLocked(nativeID)
+	path, err := firecracker.HostVsockUDSPath(f.jailStateDir, nativeID)
+	fcMust(t, err)
+	fcMust(t, os.MkdirAll(filepath.Dir(path), 0700))
+	dir, err := os.Open(filepath.Dir(path))
+	fcMust(t, err)
+	defer dir.Close()
+	ln, err := net.Listen("unix", fmt.Sprintf("/proc/self/fd/%d/%s", dir.Fd(), filepath.Base(path)))
+	fcMust(t, err)
+	defer ln.Close()
+	served := make(chan error, 1)
+	go func() { served <- fcServeVsockHTTP(ln) }()
+
+	tr := firecracker.NewSlotPeerHTTPTransport()
+	f.configureGuestTransport(tr)
+	f.w.client = &http.Client{Transport: tr, Timeout: 2 * time.Second}
+	defer f.EvictVsock(i.ID)
+	base, err := f.w.envdURL(i)
+	fcMust(t, err)
+	if base != "http://"+i.ID+vsockEnvdAddrSuffix {
+		t.Fatalf("logical sandbox lost its known vsock transport: %q", base)
+	}
+	resp, err := f.w.client.Get(base + "/health")
+	fcMust(t, err)
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	fcMust(t, err)
+	fcMust(t, <-served)
+	if string(body) != "ready" {
+		t.Fatalf("wrong response from native socket: %q", body)
+	}
+
+	first, err := f.VsockTransport(i.ID)
+	fcMust(t, err)
+	f.EvictVsock(i.ID)
+	if _, err := first.DialContext(ctx, "tcp", "vsock:49983"); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("logical eviction didn't close the physical connection pool: %v", err)
+	}
+	next, err := f.VsockTransport(i.ID)
+	fcMust(t, err)
+	if next == nil || next == first || !f.usesVsock(i.ID) {
+		t.Fatal("eviction discarded the native no-NIC reservation")
+	}
+}
+
 func TestVsockHTTPTransportUsesGuestCID(t *testing.T) {
 	const cid = 5
 	path := filepath.Join(t.TempDir(), "vsock.sock")

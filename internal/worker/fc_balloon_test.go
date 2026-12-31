@@ -184,6 +184,36 @@ func TestFirecrackerBalloonDelegation(t *testing.T) {
 	}
 }
 
+func TestFirecrackerAliasedBalloon(t *testing.T) {
+	f, _, i, _ := fcSuspensionFixture(t)
+	const nativeID = "sb-11111111111111111111111111111111"
+	bindTestAlias(t, f, i.ID, nativeID)
+	resolver, err := JailedFCSocketResolver(t.TempDir())
+	fcMust(t, err)
+	serveFCBalloon(t, resolver, nativeID, fcBalloonSequence(t,
+		fcBalloonExchange{"GET", "/balloon", "", 200, `{"amount_mib":0,"stats_polling_interval_s":1}`},
+		fcBalloonExchange{"PATCH", "/balloon/statistics", `{"stats_polling_interval_s":2}`, 204, ""},
+		fcBalloonExchange{"PATCH", "/balloon", `{"amount_mib":16}`, 204, ""},
+		fcBalloonExchange{"PATCH", "/balloon", `{"amount_mib":24}`, 204, ""},
+		fcBalloonExchange{"GET", "/balloon/statistics", "", 200, `{"actual_mib":23,"target_mib":24}`},
+	))
+	client, err := NewFCBalloonClient(resolver)
+	fcMust(t, err)
+	f.SetBalloonClient(client)
+	cfg := FCBalloonConfig{AmountMiB: 16, StatsPollingIntervalS: 2}
+	got, err := f.ConfigureBalloon(t.Context(), i.ID, cfg)
+	fcMust(t, err)
+	if got.EffectiveConfig != cfg {
+		t.Fatalf("effective balloon config: %+v", got)
+	}
+	fcMust(t, f.SetBalloonTarget(t.Context(), i.ID, 24))
+	stats, err := f.GetBalloonStats(t.Context(), i.ID)
+	fcMust(t, err)
+	if stats.ActualMiB != 23 || stats.TargetMiB != 24 {
+		t.Fatalf("wrong balloon stats: %+v", stats)
+	}
+}
+
 func TestFirecrackerStartupBalloon(t *testing.T) {
 	f, _, i := fcCycleFixture(t)
 	fcMust(t, f.Remove(t.Context(), i))

@@ -469,7 +469,7 @@ func TestRangeUFFDSurvivesTransientS3OutageAndHydratesSparseDisk(t *testing.T) {
 
 		const id = "range-outage"
 		f := &Firecracker{w: &Worker{config: Config{Home: t.TempDir(), OperationTimeoutSeconds: 10}}}
-		h, _, err := f.listenUFFD(id, b, firecracker.UFFDOptions{})
+		h, _, err := f.listenUFFD(id, id, b, firecracker.UFFDOptions{})
 		fcMust(t, err)
 		defer h.Close()
 		d := &fcUFFDTestDriver{fenced: make(chan fcUFFDFence, 1)}

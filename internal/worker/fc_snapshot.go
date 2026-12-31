@@ -25,9 +25,14 @@ type fcVMOrigin struct {
 	DirtyBitmapReset  bool                  `json:"dirtyBitmapReset,omitempty"`
 }
 
-func (f *Firecracker) readVMOrigin(id string) (fcVMOrigin, error) {
+func (f *Firecracker) readVMOrigin(sid string) (fcVMOrigin, error) {
+	return f.readVMOriginByNativeID(f.resolveRunBinding(sid).nativeID)
+}
+
+// readVMOriginByNativeID reads an origin from an enumerated physical VM directory.
+func (f *Firecracker) readVMOriginByNativeID(nativeID string) (fcVMOrigin, error) {
 	var o fcVMOrigin
-	if err := readFCJSON(filepath.Join(f.vmDir(id), "origin.json"), &o); err != nil {
+	if err := readFCJSON(filepath.Join(f.vmDirByNativeID(nativeID), "origin.json"), &o); err != nil {
 		return o, err
 	}
 	if o.SourceSnapshotID == "" && !o.fcSnapshotBase.valid() || o.SourceSnapshotID != "" && !identifier.MatchString(o.SourceSnapshotID) ||
@@ -152,6 +157,11 @@ func fcHibernationCacheBytes(diskMB, memMB int) (int64, error) {
 	}
 	bound := func(n int64) int64 { return fcCompressedLimit(fcStreamSize(n, fcMaxExtents(n))) }
 	return mem + fcDiffMaxStateBytes + bound(mem) + bound(disk) + fcCompressedLimit(fcDiffMaxStateBytes) + 4*fcDiffMaxMetaBytes, nil
+}
+
+// SandboxLocalBytes reports allocated storage for a logical sandbox.
+func (f *Firecracker) SandboxLocalBytes(sid, snapshotID string) (int64, bool) {
+	return SandboxLocalBytes(f.w.config.Home, f.resolveRunBinding(sid).nativeID, snapshotID)
 }
 
 // SandboxLocalBytes reports allocated, not logical, storage. Once hibernated,
@@ -288,12 +298,13 @@ func (f *Firecracker) removeSnapshotDir(id string) error {
 type captureRecovery struct {
 	f                          *Firecracker
 	i                          *core.Instance
+	nativeID                   string
 	paused, vsockReset, thawed bool
 }
 
 func (r *captureRecovery) resume(ctx context.Context) error {
 	if r.paused {
-		if err := r.f.driver.Resume(ctx, r.i.ID); err != nil {
+		if err := r.f.driver.Resume(ctx, r.nativeID); err != nil {
 			return err
 		}
 		r.paused = false
@@ -373,23 +384,24 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 		}
 		err = errors.Join(err, cleanupErr)
 	}()
-	recovery := captureRecovery{f: f, i: &i}
+	nativeID := f.resolveRunBinding(i.ID).nativeID
+	recovery := captureRecovery{f: f, i: &i, nativeID: nativeID}
 	defer recovery.unwind(&err)
 	if err = f.w.freeze(ctx, i); err != nil {
 		return
 	}
 	recovery.paused = true
-	if err = f.driver.Pause(ctx, i.ID); err != nil {
+	if err = f.driver.Pause(ctx, nativeID); err != nil {
 		return
 	}
-	if err = reflink(ctx, filepath.Join(f.vmDir(i.ID), "rootfs.ext4"), filepath.Join(dir, "rootfs.ext4")); err != nil {
+	if err = reflink(ctx, filepath.Join(f.vmDirByNativeID(nativeID), "rootfs.ext4"), filepath.Join(dir, "rootfs.ext4")); err != nil {
 		return
 	}
 	if err = f.markDirtyBitmapReset(i.ID); err != nil {
 		return
 	}
 	recovery.vsockReset = true
-	if err = f.driver.CreateSnapshot(ctx, i.ID, dir); err != nil {
+	if err = f.driver.CreateSnapshot(ctx, nativeID, dir); err != nil {
 		return
 	}
 	// Publication happens only after both the VMM and workload have resumed.

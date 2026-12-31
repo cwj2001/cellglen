@@ -230,6 +230,7 @@ type resourceWaiter struct {
 	waitWriter       bool
 	existingChecked  bool
 	credit, previous residentReservation
+	native           nativeOwner
 	done             chan struct{}
 	lease            *StartupClaim
 	err              error
@@ -268,6 +269,9 @@ type NodeResources struct {
 	queue                       []*resourceWaiter
 	starting                    map[string]*startingRun
 	claims                      map[string]*StartupClaim
+	nativeMu                    sync.RWMutex           // readers need not join admission; writers also hold mu
+	native                      map[string]nativeOwner // both keys of each committed ownership record
+	nativeSync                  func(*os.File) error
 	knownResidents              map[string]bool
 	removing                    map[string]*residentRemoval
 	indeterminateCustody        map[string]int64 // SID fenced; nonzero is the full RAM charge already accounted for in memory.
@@ -329,12 +333,14 @@ func (n *NodeResources) latchLedgerErrLocked(err error) {
 	n.ledgerErr, n.ledgerErrRecoverable = err, retryable
 }
 
+var errLedgerCommitUnproven = errors.New("ledger commit outcome is unproven")
+
 // SQLite FULL and BUSY fail the transaction; the driver rolls back on a failed
 // COMMIT. An I/O error carrying ENOSPC/EDQUOT at that boundary is not by itself
 // evidence of rollback. Keep the ledger fenced unless the outcome is proven.
 func ledgerCommitOutcome(err error, writesComplete bool) error {
 	if writesComplete && IsStorageFullError(err) && !isSQLiteFullResult(err) {
-		return errors.Join(errors.New("ledger commit outcome is unproven"), err)
+		return errors.Join(errLedgerCommitUnproven, err)
 	}
 	return err
 }
@@ -683,6 +689,9 @@ func (n *NodeResources) openResourceLedger() (err error) {
 	if err != nil {
 		return err
 	}
+	if err = n.loadNativeBindings(context.Background()); err != nil {
+		return err
+	}
 	if c.Disk != nil {
 		if err = n.checkpointDiskPolicy(); err != nil {
 			return err
@@ -882,13 +891,17 @@ func (n *NodeResources) reopenMemoryPolicy(tx *sql.Tx, modeColumn, oldMode strin
 // holds the schema stable from optional-table discovery through the UPDATE.
 // Test each ledger independently: an orphan still represents custody.
 func updateDrainedPolicy(tx policyDB, update, requiredTable string, args ...any) (bool, error) {
-	var disk, cpu bool
+	var disk, cpu, metadata bool
 	if err := tx.QueryRow(`SELECT
 		EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='disk_resident' COLLATE NOCASE),
-		EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='runtime_cpu_run' COLLATE NOCASE)`).Scan(&disk, &cpu); err != nil {
+		EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='runtime_cpu_run' COLLATE NOCASE),
+		EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='metadata' COLLATE NOCASE)`).Scan(&disk, &cpu, &metadata); err != nil {
 		return false, err
 	}
 	update += " AND (SELECT COUNT(*) FROM resident)=0"
+	if metadata {
+		update += " AND NOT EXISTS(SELECT 1 FROM metadata WHERE " + nativeCustodySQL + ")"
+	}
 	if disk || requiredTable == "disk_resident" {
 		update += " AND (SELECT COUNT(*) FROM disk_resident)=0"
 	}
@@ -1199,6 +1212,10 @@ func (n *NodeResources) AcquireWithDisk(ctx context.Context, sid, owner string, 
 // Only the guest rootfs is geometry-limited. Queue and persist the entire
 // private reservation so overlays compete for the same physical headroom.
 func (n *NodeResources) acquireWithDisk(ctx context.Context, sid, owner string, vcpus int, cpu, memory, rootfsBytes, extraBytes, diskInodes int64, guestInodes ...int64) (*StartupClaim, error) {
+	return n.acquireRun(ctx, nativeOwner{}, sid, owner, vcpus, cpu, memory, rootfsBytes, extraBytes, diskInodes, guestInodes...)
+}
+
+func (n *NodeResources) acquireRun(ctx context.Context, native nativeOwner, sid, owner string, vcpus int, cpu, memory, rootfsBytes, extraBytes, diskInodes int64, guestInodes ...int64) (*StartupClaim, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1256,7 +1273,7 @@ func (n *NodeResources) acquireWithDisk(ctx context.Context, sid, owner string, 
 		return nil, fmt.Errorf("%w: startup queue full", ErrResourceUnavailable)
 	}
 	w := &resourceWaiter{
-		ctx: ctx, trace: trace, sid: sid, owner: owner, vcpus: vcpus, cpu: cpu, memory: memory, declaredMemory: declaredMemory,
+		ctx: ctx, trace: trace, native: native, sid: sid, owner: owner, vcpus: vcpus, cpu: cpu, memory: memory, declaredMemory: declaredMemory,
 		diskBytes: diskBytes, diskInodes: diskInodes, guestInodes: guest,
 		externalPersist: true, waitWriter: waitWriter, probe: make(chan struct{}),
 		admitted: make(chan struct{}), done: make(chan struct{}),
@@ -1409,13 +1426,27 @@ func (n *NodeResources) RebootRetiredUnknownCustody(sid string) bool {
 // a concurrent removal. Late inventory results cannot resurrect a removed SID.
 func (n *NodeResources) markNativeCustodyUnknown(sid string, cause error) error {
 	n.mu.Lock()
+	if o := n.native[sid]; o.LogicalSID != "" {
+		sid = o.LogicalSID
+	}
 	c := n.claims[sid]
 	if c != nil {
-		n.fenceCustodyLocked(sid, 0, 0)
+		// Do not publish a fence against tentative native admission or either
+		// side of a transfer until the commit has been resolved.
+		if !c.transferring {
+			n.fenceCustodyLocked(sid, 0, 0)
+		}
 		n.mu.Unlock()
 		c.opMu.Lock()
 		defer c.opMu.Unlock()
 		n.mu.Lock()
+		if o := n.native[sid]; o.LogicalSID != "" {
+			sid = o.LogicalSID
+		}
+		if c.transferring {
+			n.mu.Unlock()
+			return errors.Join(cause, errIndeterminateCustody)
+		}
 		if n.claims[sid] == c {
 			if err := n.beginWorkLocked(); err != nil {
 				n.mu.Unlock()
@@ -1579,6 +1610,8 @@ func (n *NodeResources) drainLocked() {
 			w.err = fmt.Errorf("%w: demand exceeds current assigned CPU capacity", ErrResourceUnavailable)
 		case n.claims[w.sid] != nil || n.removingLocked(w.sid):
 			w.err = errors.New("startup claim already active for sandbox")
+		case !n.nativeAdmissionLocked(w):
+			w.err = errNativeBinding
 		case w.probing:
 			return
 		default:
@@ -1615,7 +1648,8 @@ func (n *NodeResources) drainLocked() {
 				n.reservationErrorLocked(w, err)
 				break
 			}
-			c := &StartupClaim{node: n, trace: w.trace, sid: w.sid, vcpus: w.vcpus, cpu: w.cpu, memory: w.memory, declaredMemory: w.declaredMemory, diskBytes: w.diskBytes, diskInodes: w.diskInodes, guestInodes: w.guestInodes}
+			c := &StartupClaim{node: n, trace: w.trace, native: w.native, sid: w.sid, vcpus: w.vcpus, cpu: w.cpu, memory: w.memory, declaredMemory: w.declaredMemory, diskBytes: w.diskBytes, diskInodes: w.diskInodes, guestInodes: w.guestInodes}
+			c.transferring = w.externalPersist && w.native.NativeID != ""
 			w.lease, n.claims[w.sid] = c, c
 			n.cpu += w.cpu
 			n.activeClaims++
@@ -1643,14 +1677,27 @@ func (w *resourceWaiter) persist(tx *sql.Tx) error {
 	if err != nil {
 		return err
 	}
+	if w.native.NativeID != "" {
+		if r.exists {
+			return errNativeBinding
+		}
+		if w.native.State == nativeFilling {
+			err = changeNative(tx, nativeOwner{}, w.native)
+		} else {
+			err = verifyNative(tx, w.native)
+		}
+		if err != nil {
+			return err
+		}
+	}
 	if !r.exists {
 		// A later incarnation must never inherit a previous removal's proof.
 		if _, err = tx.Exec("DELETE FROM metadata WHERE key=?", fencedSettlementKey+w.sid); err != nil {
 			return err
 		}
-		_, err = tx.Exec("INSERT INTO resident(sid,bytes,charged,phase,owner) VALUES(?,?,?,'reserved',?)", w.sid, w.declaredMemory, w.memory, w.owner)
+		err = requireResidentUpdate(tx.Exec("INSERT INTO resident(sid,bytes,charged,phase,owner) VALUES(?,?,?,'reserved',?)", w.sid, w.declaredMemory, w.memory, w.owner))
 		if err == nil && w.diskBytes != 0 {
-			_, err = tx.Exec("INSERT INTO disk_resident(sid,owner,disk_bytes,disk_inodes,allocated_bytes,allocated_inodes,guest_inodes,phase,reason) VALUES(?,?,?,?,0,0,?,'reserved','')", w.sid, w.owner, w.diskBytes, w.diskInodes, w.guestInodes)
+			err = requireResidentUpdate(tx.Exec("INSERT INTO disk_resident(sid,owner,disk_bytes,disk_inodes,allocated_bytes,allocated_inodes,guest_inodes,phase,reason) VALUES(?,?,?,?,0,0,?,'reserved','')", w.sid, w.owner, w.diskBytes, w.diskInodes, w.guestInodes))
 		}
 	} else if r.charge > w.memory {
 		// The larger durable charge already covers startup. Keep both custody
@@ -1687,35 +1734,76 @@ func (n *NodeResources) acceptReservationLocked(w *resourceWaiter) {
 		n.knownResidents = make(map[string]bool)
 	}
 	n.knownResidents[w.sid] = true
+	if w.native.State == nativeFilling {
+		n.publishNativeLocked(nativeOwner{}, w.native)
+	}
 }
 
 func (n *NodeResources) persistAdmission(w *resourceWaiter) (*StartupClaim, error) {
 	defer n.inflight.Done()
-	err := n.batcher.Do(w.lease.writeContext(), n.db, w.persist)
+	c := w.lease
+	native := w.native.NativeID != ""
+	if native {
+		c.opMu.Lock()
+		defer c.opMu.Unlock()
+	}
+	ctx := c.writeContext()
+	var written bool
+	writeErr := n.batcher.Do(ctx, n.db, func(tx *sql.Tx) error {
+		err := w.persist(tx)
+		written = err == nil
+		return err
+	})
+	err := writeErr
+	committed := err == nil
+	if native {
+		err = ledgerCommitOutcome(err, written)
+		if written && err != nil && !isSQLiteFullResult(writeErr) && !isSQLiteContentionError(writeErr) {
+			var proofErr error
+			committed, proofErr = w.readNativeAdmission(ctx, n.readHandle())
+			if proofErr != nil {
+				cause := errors.Join(errLedgerCommitUnproven, writeErr, proofErr)
+				n.mu.Lock()
+				n.latchLedgerErrLocked(cause)
+				n.publishCapacityLocked()
+				n.drainLocked()
+				n.mu.Unlock()
+				return nil, errors.Join(errIndeterminateCustody, cause)
+			}
+		}
+	}
 	n.mu.Lock()
-	if err != nil {
+	if !committed {
 		delete(n.claims, w.sid)
-		n.releasePendingLocked(w.lease)
+		n.releasePendingLocked(c)
 		r := w.credit
 		n.adjustCommitmentLocked(-w.memoryDebit(r.charge), r.diskBytes-w.diskBytes, r.diskInodes-w.diskInodes, 0, 0)
-		n.reservationErrorLocked(w, err)
+		n.reservationErrorLocked(w, writeErr)
 	} else {
 		n.acceptReservationLocked(w)
+		// Readback proved the reservation but did not erase the I/O error.
+		if writeErr != nil {
+			n.latchLedgerErrLocked(writeErr)
+		} else {
+			err = w.ctx.Err()
+		}
+		if err != nil {
+			// No caller has received the reservation or entered native
+			// intent. Settle it under the same claim and shutdown reference.
+			if settleErr := c.finishLocked(false, false); native && settleErr != nil {
+				return nil, errors.Join(errIndeterminateCustody, err, settleErr)
+			}
+			return nil, err
+		}
 	}
+	c.transferring = false
 	n.publishCapacityLocked()
 	n.drainLocked()
 	n.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	if err := w.ctx.Err(); err != nil {
-		// Still protected by the admission's in-flight reference, even if
-		// shutdown has begun. No caller has observed this claim yet.
-		n.mu.Lock()
-		_ = w.lease.finishLocked(false, false)
-		return nil, err
-	}
-	return w.lease, nil
+	return c, nil
 }
 
 // StartupClaim is one exact-once startup lease, including guest init/storage/health.
@@ -1732,6 +1820,9 @@ type StartupClaim struct {
 	guestInodes, pendingGuestInodes int64
 	newReservation                  bool
 	previous                        residentReservation
+	native                          nativeOwner
+	transferring                    bool // native admission or transfer has not handed off custody
+	retryOwned, retryReady          bool
 	nativeIntent                    bool
 	finished                        bool
 	startAttempted                  bool
@@ -1970,6 +2061,9 @@ func (c *StartupClaim) Register(run RunIdentity, executable string) error {
 		var written bool
 		err = n.batcher.Do(c.writeContext(), n.db, func(tx *sql.Tx) error {
 			err := requireResidentUpdate(tx.Exec("UPDATE resident SET pid=?,start_ticks=?,uid=?,exe_dev=?,exe_ino=? WHERE sid=?", run.PID, run.StartTicks, run.UID, proof.device, proof.inode, c.sid))
+			if err == nil && c.native.State == nativeRewinding {
+				err = changeNative(tx, c.native, c.native.withState(nativeClaimed))
+			}
 			written = err == nil
 			return err
 		})
@@ -1980,6 +2074,11 @@ func (c *StartupClaim) Register(run RunIdentity, executable string) error {
 	// validation and commit. No other caller can finish this claim or use run.
 	if err == nil {
 		n.starting[c.sid] = &startingRun{identity: run, executable: executable, runtimeCPU: ownedRun, claimCPU: c.cpu}
+		if c.native.State == nativeRewinding {
+			next := c.native.withState(nativeClaimed)
+			n.publishNativeLocked(c.native, next)
+			c.native = next
+		}
 	} else {
 		delete(n.startingIdentities, run)
 		if err != errRunExitedBeforeRegister {
@@ -2045,15 +2144,19 @@ func (c *StartupClaim) Finish(owned, ready bool) error {
 func (c *StartupClaim) finishLocked(owned, ready bool) error {
 	n := c.node
 	ctx := context.Background()
+	var invalidReady error
 	if c.finished {
 		if !c.retryFinish {
 			n.mu.Unlock()
 			return nil
 		}
-		// The SID remains exclusively held for no-effect cleanup or durable
-		// unknown-custody promotion. Never repeat the native weight write.
-		owned, ready = c.runtimeCPUUnknown || c.custodyUnknown, false
+		// Retry precisely the SQLite settlement, never the native effects.
+		owned, ready = c.retryOwned, c.retryReady
 	} else {
+		if ready && c.native.NativeID != "" && (!owned || n.starting[c.sid] == nil) {
+			invalidReady = errors.New("ready native ownership requires a registered run")
+			ready = false
+		}
 		ctx = c.writeContext()
 		c.finished = true
 		if starting := n.starting[c.sid]; starting != nil {
@@ -2084,8 +2187,18 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 	var removed residentReservation
 	var chargeDelta int64
 	var err error
+	next := c.native
+	if owned && ready {
+		switch c.native.State {
+		case nativeFilling:
+			next.State = nativeStandby
+		case nativeClaiming:
+			next.State = nativeClaimed
+		}
+	}
 	if remove {
-		removed, err = n.removeResident(ctx, c.sid, "", false)
+		// A failed replacement reservation never acquired the retained slot.
+		removed, err = n.removeResident(ctx, c.sid, "", false, c.native.State == nativeRewinding)
 	} else if !c.runtimeCPURetirementPending {
 		charge, phase, reason := max(c.memory, c.previous.charge), "unknown", startupCleanupPendingReason
 		if c.runtimeCPUUnknown {
@@ -2119,6 +2232,9 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 			if err == nil && n.cfg.Disk != nil {
 				err = requireResidentUpdate(tx.Exec("UPDATE disk_resident SET phase=?,reason=?,guest_inodes=COALESCE(NULLIF(?,0),guest_inodes) WHERE sid=?", diskPhase, diskReason, c.pendingGuestInodes, c.sid))
 			}
+			if err == nil && next != c.native {
+				err = changeNative(tx, c.native, next)
+			}
 			writesComplete = err == nil
 			return err
 		})
@@ -2127,17 +2243,25 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 	n.mu.Lock()
 	_, retirementPending := errors.AsType[*runtimeCPURetirementPendingError](err)
 	custodyUnknown := IsIndeterminateCustody(err)
-	c.retryFinish = (!retain || unknown) &&
+	c.retryFinish = (!retain || unknown || c.native.NativeID != "") &&
 		!retirementPending && !custodyUnknown && isRetryableLedgerError(err)
-	if !c.retryFinish {
+	c.retryOwned, c.retryReady = owned, ready
+	// Admission cleanup never handed a claim to the caller. If its own
+	// settlement is unproven, keep excluding removal rather than allowing
+	// a second teardown based on the failed admission.
+	if !c.retryFinish && (err == nil || !c.transferring) {
+		c.transferring = false
 		delete(n.claims, c.sid)
 	}
 	if err != nil {
-		if !retirementPending && !custodyUnknown {
+		if c.transferring || !retirementPending && !custodyUnknown {
 			n.latchLedgerErrLocked(err)
 		}
 	} else {
 		delete(n.pendingCustodyPromotions, c.sid)
+		if next != c.native {
+			n.publishNativeLocked(c.native, next)
+		}
 		if remove {
 			n.forgetResidentLocked(c.sid, removed)
 		} else if n.indeterminateCustody[c.sid] == 0 {
@@ -2150,14 +2274,30 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 	if requestedReady && unknown {
 		err = errors.Join(err, errIndeterminateCustody)
 	}
+	if invalidReady != nil {
+		return errors.Join(invalidReady, err)
+	}
 	return err
 }
 
 // The caller owns either a claim or a removal guard for this SID. Authenticate
 // the owner before retiring a group, then read the exact debits and delete in
 // the same transaction. An empty owner denotes the claim's own reservation.
-func (n *NodeResources) removeResident(ctx context.Context, sid, owner string, fenced bool) (residentReservation, error) {
+func (n *NodeResources) removeResident(ctx context.Context, sid, owner string, fenced, preserveAlias bool) (residentReservation, error) {
 	var r residentReservation
+	o := n.nativeFor(sid)
+	var next nativeOwner
+	if o.NativeID != "" {
+		if o.sid() != sid || owner != "" && owner != o.Home {
+			return r, errResidentOwner
+		}
+		if preserveAlias {
+			if o.LogicalSID == "" || o.State != nativeClaimed && o.State != nativeRewinding {
+				return r, errNativeBinding
+			}
+			next = o.withState(nativeRewinding)
+		}
+	}
 	var settlement string
 	if fenced {
 		prefix, err := n.fencedSettlementPrefix(sid)
@@ -2171,7 +2311,7 @@ func (n *NodeResources) removeResident(ctx context.Context, sid, owner string, f
 		var exists bool
 		var err error
 		retired, exists, err = n.prepareRetireRuntimeCPURunForDelete(ctx, sid, owner)
-		if err != nil || !exists {
+		if err != nil || !exists && o.NativeID == "" {
 			return r, err
 		}
 	}
@@ -2183,6 +2323,20 @@ func (n *NodeResources) removeResident(ctx context.Context, sid, owner string, f
 			if retired != nil {
 				return errRuntimeCPUDeleteReceiptChanged
 			}
+			if o.NativeID != "" {
+				if o.State == nativeRewinding && preserveAlias && !fenced {
+					if err := verifyNative(tx, o); err != nil {
+						return err
+					}
+					return n.verifyNoNativeResident(tx, o)
+				}
+				if o.State != nativeRetiring || preserveAlias || fenced {
+					return errNativeBinding
+				}
+				err = changeNative(tx, o, next)
+				writesComplete = err == nil
+				return err
+			}
 			if fenced {
 				// An idempotent replay cannot mint its own evidence.
 				var found int
@@ -2193,8 +2347,14 @@ func (n *NodeResources) removeResident(ctx context.Context, sid, owner string, f
 		if err != nil {
 			return err
 		}
-		if owner != "" && actual != owner {
+		if owner != "" && actual != owner || o.NativeID != "" && o.Home != actual {
 			return errResidentOwner
+		}
+		r.exists = true
+		if preserveAlias && o.NativeID != "" && o == next {
+			if err := verifyNative(tx, o); err != nil {
+				return err
+			}
 		}
 		if retired != nil {
 			result, err := tx.Exec(`DELETE FROM runtime_cpu_run
@@ -2232,12 +2392,20 @@ func (n *NodeResources) removeResident(ctx context.Context, sid, owner string, f
 			}
 		}
 		err = requireResidentUpdate(tx.Exec("DELETE FROM resident WHERE sid=?", sid))
+		if err == nil && o != next {
+			err = changeNative(tx, o, next)
+		}
 		writesComplete = err == nil
 		return err
 	})
 	err = ledgerCommitOutcome(err, writesComplete)
 	if errors.Is(err, errRuntimeCPUDeleteReceiptChanged) {
 		return r, n.runtimeCPUUnknown(sid, err)
+	}
+	if err == nil && o != next {
+		n.mu.Lock()
+		n.publishNativeLocked(o, next)
+		n.mu.Unlock()
 	}
 	if err == nil && retired != nil && retired.run != nil {
 		n.mu.Lock()
@@ -2345,7 +2513,7 @@ func (n *NodeResources) admissionWithDisk(s *capacitySnapshot, cpuMilli, memoryB
 	switch {
 	case s.ledgerUnavailable:
 		a.Reason = "node resource ledger unavailable"
-	case cpuMilli < 0 || memoryBytes <= 0 || diskBytes < 0 || diskInodes < 0:
+	case cpuMilli < 0 || memoryBytes < 0 || memoryBytes == 0 && !credit.exists || diskBytes < 0 || diskInodes < 0:
 		a.Reason = "invalid node resource demand"
 	case s.diskEnabled && (diskBytes <= 0 || diskInodes <= 0):
 		a.Reason = "invalid node disk resource demand"
@@ -2501,7 +2669,7 @@ func (n *NodeResources) HasResponsibility() (bool, error) {
 			return true, err
 		}
 	}
-	if err := n.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM resident),
+	if err := n.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM resident) OR EXISTS(SELECT 1 FROM metadata WHERE `+nativeCustodySQL+`),
  (SELECT value FROM metadata WHERE key='pool_uuid'),
  (SELECT `+policyMode+` FROM policy WHERE id=1),
  (SELECT pool FROM policy WHERE id=1),
@@ -2545,7 +2713,7 @@ func (n *NodeResources) ConfirmAbsent(sid, owner string) error {
 		return err
 	}
 	defer n.endResidentRemoval(sid)
-	return n.settleResidentRemoval(sid, owner, false)
+	return n.settleResidentRemoval(sid, owner, false, false)
 }
 
 // Slot-directed teardown cannot prove absence on its own when the original
@@ -2556,6 +2724,9 @@ func (n *NodeResources) beginResidentRemoval(sid, owner string, slotDirected boo
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if o := n.native[sid]; o.NativeID != "" && (o.sid() != sid || o.Home != owner) {
+		return errResidentOwner
+	}
 	if slotDirected && (n.nativeCustodyFencedLocked(sid) || n.rebootRetiredUnknownCustody[sid]) {
 		return errIndeterminateCustody
 	}
@@ -2591,19 +2762,30 @@ func (n *NodeResources) endResidentRemoval(sid string) {
 	n.mu.Unlock()
 }
 
-func (n *NodeResources) settleResidentRemoval(sid, owner string, fenced bool) error {
+func (n *NodeResources) settleResidentRemoval(sid, owner string, fenced, preserveAlias bool) error {
 	n.mu.Lock()
 	g := n.removing[sid]
+	o := n.native[sid]
 	n.mu.Unlock()
+	if !preserveAlias && !fenced && o.State == nativeRewinding {
+		return n.retireOrphanAliasGuarded(context.Background(), sid, o.NativeID, owner, g)
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.slotDirected && n.NativeCustodyUnknown(sid) {
 		return errIndeterminateCustody
 	}
-	removed, err := n.removeResident(context.Background(), sid, owner, fenced)
+	if o.NativeID != "" {
+		if err := n.syncNativeRemoval(owner); err != nil {
+			return err
+		}
+	}
+	removed, err := n.removeResident(context.Background(), sid, owner, fenced, preserveAlias)
 	n.mu.Lock()
 	if err == nil {
-		n.forgetResidentLocked(sid, removed)
+		if !preserveAlias || o.State != nativeRewinding || removed.exists {
+			n.forgetResidentLocked(sid, removed)
+		}
 	} else if _, pending := errors.AsType[*runtimeCPURetirementPendingError](err); err != errResidentOwner && !pending && !IsIndeterminateCustody(err) {
 		n.latchLedgerErrLocked(err)
 	}

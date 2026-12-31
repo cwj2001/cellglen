@@ -705,7 +705,7 @@ func (r *RuntimeCPURun) retainOriginalChild() error {
 
 func (r *RuntimeCPURun) verify() error {
 	if !r.hasDirectoryCustody() {
-		return errors.New("original runtime CPU directory custody unavailable")
+		return nativeProofMismatch("original runtime CPU directory custody unavailable")
 	}
 	if err := runtimeCPUVerifyRootPath(r.receipt.RootPath, r.receipt.Root); err != nil {
 		return err
@@ -755,27 +755,33 @@ func (r *RuntimeCPURun) hasDirectoryCustody() bool {
 // beneath the retained root without re-walking the absolute root path.
 func (r *RuntimeCPURun) verifyPinned() error {
 	if !r.hasDirectoryCustody() {
-		return errors.New("original runtime CPU directory custody unavailable")
+		return nativeProofMismatch("original runtime CPU directory custody unavailable")
 	}
 	root, err := runtimeCPUIdentity(r.root)
-	if err != nil || root != r.receipt.Root {
-		return errors.New("retained runtime CPU root identity changed")
+	if err != nil {
+		return err
+	}
+	if root != r.receipt.Root {
+		return nativeProofMismatch("retained runtime CPU root identity changed")
 	}
 	id, err := runtimeCPUIdentity(r.child)
-	if err != nil || id != r.receipt.Child {
-		return errors.New("retained runtime CPU child identity changed")
+	if err != nil {
+		return err
+	}
+	if id != r.receipt.Child {
+		return nativeProofMismatch("retained runtime CPU child identity changed")
 	}
 	var st unix.Stat_t
 	if err = unix.Fstatat(int(r.root.Fd()), r.receipt.Spec.Name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR || uint64(st.Dev) != id.Device || st.Ino != id.Inode {
-		return errors.New("runtime CPU child path identity changed")
+		return nativeProofMismatch("runtime CPU child path identity changed")
 	}
 	return nil
 }
 
-var errRuntimeCPUWeightMismatch = errors.New("runtime CPU child weight readback mismatch")
+const errRuntimeCPUWeightMismatch = nativeProofMismatch("runtime CPU child weight readback mismatch")
 
 func (r *RuntimeCPURun) verifyConfiguration() error {
 	weight, err := r.readConfigurationWeight()
@@ -811,7 +817,7 @@ func (r *RuntimeCPURun) verifyLimits() error {
 	}
 	limit, err := runtimeCPUParseLimit(parent)
 	if err != nil || limit != r.receipt.ParentLimit {
-		return errors.New("runtime CPU parent capacity changed")
+		return nativeProofMismatch("runtime CPU parent capacity changed")
 	}
 	max, err := runtimeCPUReadAt(r.child, "cpu.max")
 	if err != nil {
@@ -819,7 +825,7 @@ func (r *RuntimeCPURun) verifyLimits() error {
 	}
 	limit, err = runtimeCPUParseLimit(max)
 	if err != nil || limit != r.receipt.Spec.Limit {
-		return errors.New("runtime CPU child quota readback mismatch")
+		return nativeProofMismatch("runtime CPU child quota readback mismatch")
 	}
 	return nil
 }
@@ -1045,8 +1051,11 @@ func runtimeCPUVerifyRootPath(path string, expected RuntimeCPUDirectoryIdentity)
 	}
 	defer current.Close()
 	id, err := runtimeCPUIdentity(current)
-	if err != nil || id != expected {
-		return errors.New("runtime CPU root path identity changed")
+	if err != nil {
+		return err
+	}
+	if id != expected {
+		return nativeProofMismatch("runtime CPU root path identity changed")
 	}
 	return nil
 }

@@ -27,11 +27,13 @@ import (
 type fcUFFDStartupSealer interface{ sealStartup() }
 
 type fcUFFDRegistration struct {
+	runBinding // Immutable for the lifetime of this handler.
 	handler    *firecracker.UFFDHandler
 	hint       *HotChunkHint
 	startup    fcUFFDStartupSealer
 	supervised chan struct{} // Closed when background superviseUFFD exits.
 	fencing    chan struct{} // Only allocated while settling a fatal pager failure.
+	retiring   chan struct{} // Holds this registration until its shared filesystem shuts down.
 	dispatch   *fcUFFDRemovalDispatch
 }
 
@@ -836,8 +838,10 @@ func (f *Firecracker) openUFFDRestoreMem(path string, templateSource bool) (fire
 }
 
 // The second result is true only when guarded kill proved the returned run dead.
-func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSnapshot, disk string, n fcNetwork, placement RuntimeCPUPlacement, templateSource bool, overlay *fcUFFDOverlay, remote *RangeChunkUFFDBacking) (fcRun, bool, error) {
+func (f *Firecracker) restoreWithUFFD(ctx context.Context, logicalSID string, input fcSnapshot, disk string, n fcNetwork, placement RuntimeCPUPlacement, templateSource bool, overlay *fcUFFDOverlay, remote *RangeChunkUFFDBacking) (fcRun, bool, error) {
 	defer phasetrace.StartFromContext(ctx, phasetrace.CategoryUFFD, "uffd_setup").End()
+	binding := f.resolveRunBinding(logicalSID)
+	nativeID := binding.nativeID
 	var (
 		backing firecracker.UFFDBacking
 		err     error
@@ -846,7 +850,7 @@ func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSn
 	case remote != nil:
 		backing = remote
 	case overlay != nil:
-		backing, err = f.pinMemOverlay(ctx, f.vmDir(id), overlay)
+		backing, err = f.pinMemOverlay(ctx, f.vmDirByNativeID(nativeID), overlay)
 		input.Mem = "" // Only snapshot.state exists in the materialized directory.
 	default:
 		backing, err = f.openUFFDRestoreMem(input.Mem, templateSource)
@@ -854,12 +858,12 @@ func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSn
 	if err != nil {
 		return fcRun{}, false, err
 	}
-	h, sock, err := f.listenUFFD(id, backing, firecracker.UFFDOptions{PrefillMaxBytes: fcMaxPrefillBytes})
+	h, sock, err := f.listenUFFD(nativeID, binding.resourceSID, backing, firecracker.UFFDOptions{PrefillMaxBytes: fcMaxPrefillBytes})
 	if err != nil {
 		return fcRun{}, false, errors.Join(err, backing.Close())
 	}
 	driver := f.driver.(fcUFFDRestoreDriver) // checked before materialization
-	run, err := driver.RestoreWithUFFD(ctx, id, input, disk, n, placement, sock)
+	run, err := driver.RestoreWithUFFD(ctx, nativeID, input, disk, n, placement, sock)
 	if err != nil && run.PID == 0 && !firecracker.SpawnACKLost(err) {
 		return run, false, err
 	}
@@ -885,7 +889,7 @@ func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSn
 	// If the pager already failed, collect its guarded kill result here.
 	// A background supervisor must not race startup's custody decision.
 	if cause := h.Err(); cause != nil {
-		terminated, killErr := f.superviseUFFD(driver, id, n.Index, identity, h)
+		terminated, killErr := f.superviseUFFD(driver, nativeID, n.Index, identity, h)
 		return run, terminated, errors.Join(err, cause, killErr)
 	}
 	// Keep a working pager supervised even on lost ACK or cancellation.
@@ -893,14 +897,14 @@ func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSn
 	// concurrent removeVM cannot slip between h.Done() and reg.fencing.
 	supervised := make(chan struct{})
 	f.uffd.mu.Lock()
-	if reg := f.uffd.handlers[id]; reg.handler == h {
+	if reg := f.uffd.handlers[nativeID]; reg.handler == h {
 		reg.supervised = supervised
-		f.uffd.handlers[id] = reg
+		f.uffd.handlers[nativeID] = reg
 	}
 	f.uffd.mu.Unlock()
 	go func() {
 		defer close(supervised)
-		f.superviseUFFD(driver, id, n.Index, identity, h)
+		f.superviseUFFD(driver, nativeID, n.Index, identity, h)
 	}()
 	if err != nil {
 		return run, false, err
@@ -910,8 +914,8 @@ func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSn
 
 // checkUFFDRun is used both for startup inventory and individual liveness
 // proofs. A PID match alone cannot recreate a pager after a worker restart.
-func (f *Firecracker) checkUFFDRun(ctx context.Context, driver fcUFFDRunKiller, id string, slot int, run, pager firecracker.RunIdentity) (bool, error) {
-	if h := f.uffdHandler(id); h != nil && h.ActiveFor(run) {
+func (f *Firecracker) checkUFFDRun(ctx context.Context, driver fcUFFDRunKiller, nativeID string, slot int, run, pager firecracker.RunIdentity) (bool, error) {
+	if h := f.uffdHandler(nativeID); h != nil && h.ActiveFor(run) {
 		if pager.PID == 0 { // sudo has no authenticated pager PID
 			return true, nil
 		}
@@ -925,40 +929,53 @@ func (f *Firecracker) checkUFFDRun(ctx context.Context, driver fcUFFDRunKiller, 
 			}
 		}
 	}
-	if err := driver.KillUFFDRun(ctx, id, slot, run); err != nil {
-		return false, fmt.Errorf("fence orphaned UFFD run %s: %w", id, err)
+	if err := driver.KillUFFDRun(ctx, nativeID, slot, run); err != nil {
+		return false, fmt.Errorf("fence orphaned UFFD run %s: %w", nativeID, err)
 	}
 	return false, nil
 }
 
-func (f *Firecracker) forgetUFFD(id string, h *firecracker.UFFDHandler) bool {
+func (f *Firecracker) forgetUFFD(nativeID string, h *firecracker.UFFDHandler) bool {
 	m := &f.uffd
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.handlers[id].handler != h {
+	reg := m.handlers[nativeID]
+	if h == nil || reg.handler != h || reg.retiring != nil {
+		m.mu.Unlock()
 		return false
 	}
-	if err := f.stopSharedFSForVM(id); err != nil {
-		log.Printf("firecracker_sharedfs_close id=%s error=%q", id, err)
+	// Keep the native ID claimed while draining the logical sandbox's
+	// listener, without holding up pagers for other IDs.
+	reg.retiring = make(chan struct{})
+	m.handlers[nativeID] = reg
+	m.mu.Unlock()
+
+	if err := f.stopSharedFSForVM(reg.resourceSID); err != nil {
+		log.Printf("firecracker_sharedfs_close id=%s error=%q", nativeID, err)
 	}
-	delete(m.handlers, id)
+
+	m.mu.Lock()
+	if m.handlers[nativeID].retiring == reg.retiring {
+		delete(m.handlers, nativeID)
+	}
+	close(reg.retiring)
+	m.mu.Unlock()
 	return true
 }
 
-func (f *Firecracker) superviseUFFD(driver fcUFFDRunKiller, id string, slot int, run firecracker.RunIdentity, h *firecracker.UFFDHandler) (terminated bool, err error) {
+func (f *Firecracker) superviseUFFD(driver fcUFFDRunKiller, nativeID string, slot int, run firecracker.RunIdentity, h *firecracker.UFFDHandler) (terminated bool, err error) {
 	<-h.Done()
 	cause := h.Err()
 	if cause == nil {
-		f.forgetUFFD(id, h)
+		f.forgetUFFD(nativeID, h)
 		return false, nil // explicit teardown or pidfd exit
 	}
-	var fencing chan struct{}
+	var reg fcUFFDRegistration
 	for {
 		f.uffd.mu.Lock()
-		reg := f.uffd.handlers[id]
-		if reg.handler != h || run.PID <= 1 || run.StartTicks == 0 {
+		reg = f.uffd.handlers[nativeID]
+		if reg.handler != h || reg.retiring != nil || run.PID <= 1 || run.StartTicks == 0 {
 			f.uffd.mu.Unlock()
-			return false, nil // replacement handler or missing spawn receipt
+			return false, nil // replaced or retiring handler, or missing spawn receipt
 		}
 		if dispatch := reg.dispatch; dispatch != nil {
 			f.uffd.mu.Unlock()
@@ -968,35 +985,36 @@ func (f *Firecracker) superviseUFFD(driver fcUFFDRunKiller, id string, slot int,
 			}
 			continue // Failed removal leaves the pager's guarded kill authoritative.
 		}
-		fencing = make(chan struct{})
-		reg.fencing = fencing
-		f.uffd.handlers[id] = reg
+		reg.fencing = make(chan struct{})
+		f.uffd.handlers[nativeID] = reg
 		f.uffd.mu.Unlock()
 		break
 	}
-	defer close(fencing)
-	log.Printf("firecracker_uffd_failure id=%s slot=%d pid=%d error=%q", id, slot, run.PID, cause)
+	defer close(reg.fencing)
+	log.Printf("firecracker_uffd_failure id=%s slot=%d pid=%d error=%q", reg.nativeID, slot, run.PID, cause)
 	ctx, cancel := f.w.operation(context.Background())
 	defer cancel()
-	if err := driver.KillUFFDRun(ctx, id, slot, run); err != nil {
-		if f.uffdHandler(id) == h {
-			err = errors.Join(err, f.w.resources.markNativeCustodyUnknown(id, err))
+	if err := driver.KillUFFDRun(ctx, reg.nativeID, slot, run); err != nil {
+		if f.uffdHandler(reg.nativeID) == h {
+			err = errors.Join(err, f.w.resources.markNativeCustodyUnknown(reg.resourceSID, err))
 		}
-		log.Printf("firecracker_uffd_fence_failed id=%s slot=%d pid=%d error=%q", id, slot, run.PID, err)
+		log.Printf("firecracker_uffd_fence_failed id=%s slot=%d pid=%d error=%q", reg.nativeID, slot, run.PID, err)
 		return false, errors.Join(errIndeterminateCustody, err)
 	}
-	f.forgetUFFD(id, h)
+	f.forgetUFFD(reg.nativeID, h)
 	return true, nil
 }
 
 // dispatchVMRemoval claims the active registration at the last instant before
 // the ordinary helper call. A pager failure or supervisor that got there first
 // must settle independently; a failed ordinary call must not suppress it.
-func (f *Firecracker) dispatchVMRemoval(id string, kill func() error) error {
+func (f *Firecracker) dispatchVMRemoval(logicalSID string, kill func() error) error {
+	binding := f.resolveRunBinding(logicalSID)
+	nativeID := binding.nativeID
 	m := &f.uffd
 	m.mu.Lock()
-	reg := m.handlers[id]
-	if f.w.resources.NativeCustodyUnknown(id) || reg.fencing != nil ||
+	reg := m.handlers[nativeID]
+	if reg.retiring != nil || reg.fencing != nil || f.w.resources.NativeCustodyUnknown(binding.resourceSID) ||
 		(reg.handler != nil && reg.handler.Err() != nil) {
 		m.mu.Unlock()
 		return errIndeterminateCustody
@@ -1007,27 +1025,27 @@ func (f *Firecracker) dispatchVMRemoval(id string, kill func() error) error {
 	}
 	dispatch := &fcUFFDRemovalDispatch{done: make(chan struct{})}
 	reg.dispatch = dispatch
-	m.handlers[id] = reg
+	m.handlers[nativeID] = reg
 	m.mu.Unlock()
 
 	err := kill()
 	m.mu.Lock()
 	dispatch.stopped = err == nil
-	if current := m.handlers[id]; err != nil && current.dispatch == dispatch {
+	if current := m.handlers[nativeID]; err != nil && current.dispatch == dispatch {
 		current.dispatch = nil
-		m.handlers[id] = current
+		m.handlers[nativeID] = current
 	}
 	close(dispatch.done)
 	m.mu.Unlock()
 	return err
 }
 
-// The resident removal guard excludes a new pager. Both channels must have
-// drained before we can act on a dead run, including the interval between
-// handler exit and the supervisor publishing its fencing channel.
-func (f *Firecracker) uffdRemovalReady(id string) bool {
+// The resident removal guard excludes a new pager. Its supervisor must finish
+// fencing and retirement before we can act on a dead run, including the
+// interval between handler exit and the supervisor publishing its fence.
+func (f *Firecracker) uffdRemovalReady(nativeID string) bool {
 	f.uffd.mu.Lock()
-	reg := f.uffd.handlers[id]
+	reg := f.uffd.handlers[nativeID]
 	f.uffd.mu.Unlock()
 	if reg.handler != nil {
 		select {
@@ -1036,7 +1054,7 @@ func (f *Firecracker) uffdRemovalReady(id string) bool {
 			return false
 		}
 	}
-	for _, done := range [...]chan struct{}{reg.supervised, reg.fencing} {
+	for _, done := range [...]chan struct{}{reg.supervised, reg.fencing, reg.retiring} {
 		if done != nil {
 			select {
 			case <-done:
@@ -1048,13 +1066,16 @@ func (f *Firecracker) uffdRemovalReady(id string) bool {
 	return true
 }
 
-// A rollback racing the guarded kill must not authorize a slot kill before
-// the supervisor publishes its result. Never wait under the handler mutex.
-func (f *Firecracker) waitUFFDFence(ctx context.Context, id string) error {
+// A rollback must not authorize a slot kill before a racing guarded kill
+// or shared filesystem retirement has settled. Never wait under the handler mutex.
+func (f *Firecracker) waitUFFDFence(ctx context.Context, nativeID string) error {
 	f.uffd.mu.Lock()
-	reg := f.uffd.handlers[id]
+	reg := f.uffd.handlers[nativeID]
 	f.uffd.mu.Unlock()
 	done := reg.fencing
+	if done == nil {
+		done = reg.retiring
+	}
 	if done == nil && reg.handler != nil && reg.supervised != nil {
 		select {
 		case <-reg.handler.Done():
@@ -1074,17 +1095,17 @@ func (f *Firecracker) waitUFFDFence(ctx context.Context, id string) error {
 	return nil
 }
 
-func (f *Firecracker) listenUFFD(id string, backing firecracker.UFFDBacking, options firecracker.UFFDOptions) (*firecracker.UFFDHandler, string, error) {
-	if !identifier.MatchString(id) {
+func (f *Firecracker) listenUFFD(nativeID, resourceSID string, backing firecracker.UFFDBacking, options firecracker.UFFDOptions) (*firecracker.UFFDHandler, string, error) {
+	if !identifier.MatchString(nativeID) {
 		return nil, "", errors.New("invalid instance ID")
 	}
 	m := &f.uffd
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.handlers[id].handler != nil {
+	if m.handlers[nativeID].handler != nil {
 		return nil, "", errors.New("Firecracker UFFD handler already registered")
 	}
-	dir := f.vmDir(id)
+	dir := f.vmDirByNativeID(nativeID)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, "", err
 	}
@@ -1097,25 +1118,25 @@ func (f *Firecracker) listenUFFD(id string, backing firecracker.UFFDBacking, opt
 	if m.handlers == nil {
 		m.handlers = make(map[string]fcUFFDRegistration)
 	}
-	reg := fcUFFDRegistration{handler: h}
+	reg := fcUFFDRegistration{runBinding: runBinding{nativeID: nativeID, resourceSID: resourceSID}, handler: h}
 	if b, ok := backing.(interface{ hotChunkHint() *HotChunkHint }); ok {
 		reg.hint = b.hotChunkHint()
 	}
 	reg.startup, _ = backing.(fcUFFDStartupSealer)
-	m.handlers[id] = reg
+	m.handlers[nativeID] = reg
 	return h, path, nil
 }
 
-func (f *Firecracker) uffdHandler(id string) *firecracker.UFFDHandler {
+func (f *Firecracker) uffdHandler(nativeID string) *firecracker.UFFDHandler {
 	f.uffd.mu.Lock()
 	defer f.uffd.mu.Unlock()
-	return f.uffd.handlers[id].handler
+	return f.uffd.handlers[nativeID].handler
 }
 
 // End template learning without retiring the pager or consuming its wake order.
-func (f *Firecracker) sealTemplateHotSet(id string) *firecracker.UFFDHandler {
+func (f *Firecracker) sealTemplateHotSet(nativeID string) *firecracker.UFFDHandler {
 	f.uffd.mu.Lock()
-	reg := f.uffd.handlers[id]
+	reg := f.uffd.handlers[nativeID]
 	f.uffd.mu.Unlock()
 	if reg.handler != nil {
 		reg.handler.SealPrefill()
@@ -1128,9 +1149,9 @@ func (f *Firecracker) sealTemplateHotSet(id string) *firecracker.UFFDHandler {
 
 // sealHotChunkHint snapshots the current VM's wake order for FCSDC1 capture.
 // Keep the sealed recorder with its handler so a failed capture can retry.
-func (f *Firecracker) sealHotChunkHint(id string) []uint64 {
+func (f *Firecracker) sealHotChunkHint(nativeID string) []uint64 {
 	f.uffd.mu.Lock()
-	hint := f.uffd.handlers[id].hint
+	hint := f.uffd.handlers[nativeID].hint
 	f.uffd.mu.Unlock()
 	if hint == nil {
 		return nil
@@ -1138,14 +1159,18 @@ func (f *Firecracker) sealHotChunkHint(id string) []uint64 {
 	return hint.Seal()
 }
 
-func (f *Firecracker) closeUFFD(id string) error {
+func (f *Firecracker) closeUFFD(nativeID string) error {
 	m := &f.uffd
 	m.mu.Lock()
-	h := m.handlers[id].handler
-	delete(m.handlers, id)
+	reg := m.handlers[nativeID]
+	if reg.retiring == nil {
+		delete(m.handlers, nativeID)
+	}
 	m.mu.Unlock()
-	if h != nil {
-		return h.Close()
+	if reg.retiring != nil {
+		<-reg.retiring
+	} else if reg.handler != nil {
+		return reg.handler.Close()
 	}
 	return nil
 }
@@ -1155,10 +1180,27 @@ func (f *Firecracker) CloseUFFD() error {
 	m.mu.Lock()
 	handlers := m.handlers
 	m.handlers = nil
+	// forgetUFFD still owns these IDs; only detach handlers we can close.
+	for id, reg := range handlers {
+		if reg.retiring != nil {
+			if m.handlers == nil {
+				m.handlers = make(map[string]fcUFFDRegistration)
+			}
+			m.handlers[id] = reg
+		}
+	}
 	m.mu.Unlock()
+
 	var err error
 	for _, reg := range handlers {
-		err = errors.Join(err, reg.handler.Close())
+		if reg.retiring == nil && reg.handler != nil {
+			err = errors.Join(err, reg.handler.Close())
+		}
+	}
+	for _, reg := range handlers {
+		if reg.retiring != nil {
+			<-reg.retiring
+		}
 	}
 	return err
 }

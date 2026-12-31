@@ -291,6 +291,109 @@ func TestFirecrackerPauseLostACKRedeliveryDoesNotRefreeze(t *testing.T) {
 	}
 }
 
+type fcAliasedSuspensionDriver struct {
+	*fcCycleDriver
+	t        *testing.T
+	nativeID string
+}
+
+func (d *fcAliasedSuspensionDriver) checkNativeID(id string) {
+	d.t.Helper()
+	if id != d.nativeID {
+		d.t.Fatalf("VMM received ID %q, want %q", id, d.nativeID)
+	}
+}
+
+func (d *fcAliasedSuspensionDriver) State(ctx context.Context, id string) (string, error) {
+	d.checkNativeID(id)
+	return d.fcCycleDriver.State(ctx, id)
+}
+
+func (d *fcAliasedSuspensionDriver) Pause(ctx context.Context, id string) error {
+	d.checkNativeID(id)
+	return d.fcCycleDriver.Pause(ctx, id)
+}
+
+func (d *fcAliasedSuspensionDriver) Resume(ctx context.Context, id string) error {
+	d.checkNativeID(id)
+	return d.fcCycleDriver.Resume(ctx, id)
+}
+
+func (d *fcAliasedSuspensionDriver) CreateSnapshot(ctx context.Context, id, dir string) error {
+	d.checkNativeID(id)
+	return d.fcCycleDriver.CreateSnapshot(ctx, id, dir)
+}
+
+func (d *fcAliasedSuspensionDriver) CreateDiffSnapshot(ctx context.Context, id, dir string) error {
+	d.checkNativeID(id)
+	return d.fcCycleDriver.CreateDiffSnapshot(ctx, id, dir)
+}
+
+func TestFirecrackerAliasedCaptureAndSuspension(t *testing.T) {
+	ctx := t.Context()
+	f, d, i := fcCycleFixture(t)
+	const nativeID = "sb-0123456789abcdef0123456789abcdef"
+	bindTestAlias(t, f, i.ID, nativeID)
+	f.driver = &fcAliasedSuspensionDriver{fcCycleDriver: d, t: t, nativeID: nativeID}
+
+	origin, err := f.readVMOrigin(i.ID)
+	fcMust(t, err)
+	if origin.BaseSnapshotID != filepath.Base(f.template) {
+		t.Fatalf("lost the physical VM's template origin: %+v", origin)
+	}
+	backingFound := false
+	if !f.scanTemplateBackings(func(id string) bool {
+		backingFound = backingFound || id == origin.BaseSnapshotID
+		return true
+	}) || !backingFound {
+		t.Fatal("template inventory lost the physical VM's backing")
+	}
+	if used, ok := f.SandboxLocalBytes(i.ID, ""); !ok || used == 0 {
+		t.Fatalf("allocated live disk is unavailable: %d, %v", used, ok)
+	}
+	pause := SuspensionIntent{Origin: "ready", OperationKey: "pause", FreezeKey: "pause"}
+	fcMust(t, f.PauseResident(ctx, i, pause))
+	fcMust(t, f.ProveResidentPaused(ctx, i))
+	wake := SuspensionIntent{Origin: "paused", OperationKey: "wake", FreezeKey: pause.FreezeKey}
+	fcMust(t, f.ResumeResident(ctx, i, core.Storage{}, wake))
+	_, err = f.ProveSuspensionRunning(ctx, i, core.Storage{}, wake)
+	fcMust(t, err)
+
+	live := fcCycleSnapshot(i, "live")
+	ref, err := f.Capture(ctx, i, live.ID)
+	fcMust(t, err)
+	if ref != live.EngineRef || d.state != "Running" {
+		t.Fatalf("live capture did not publish or resume: ref=%q state=%q", ref, d.state)
+	}
+	origin, err = f.readVMOriginByNativeID(nativeID)
+	fcMust(t, err)
+	if !origin.DirtyBitmapReset {
+		t.Fatal("full snapshot didn't record the physical run's dirty bitmap reset")
+	}
+	verifyCapture := func(s core.Snapshot) {
+		t.Helper()
+		fcMust(t, f.ProveSnapshot(ctx, s))
+		desc, _, err := readFCDescriptor(filepath.Join(f.Config().Home, "snapshots", s.ID))
+		fcMust(t, err)
+		if desc.SourceID != i.ID || desc.TemplateID != i.TemplateID {
+			t.Fatalf("capture lost the logical source: %+v", desc)
+		}
+	}
+	verifyCapture(live)
+
+	hibernated, restore := fcHibernate(t, f, i, "sleep")
+	verifyCapture(hibernated)
+	if used, ok := f.SandboxLocalBytes(i.ID, hibernated.ID); !ok || used <= 0 {
+		t.Fatalf("allocated hibernation disk is unavailable: %d, %v", used, ok)
+	}
+	// Hibernation retired the aliased birth. Waking starts a new run, not
+	// another execution under the retired native alias.
+	f.driver = d
+	fcMust(t, f.RestoreSuspended(ctx, i, core.Storage{}, hibernated, restore))
+	_, err = f.ProveSuspensionRunning(ctx, i, core.Storage{}, restore)
+	fcMust(t, err)
+}
+
 func TestFirecrackerFreezeCutVolumeWitness(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -326,7 +429,7 @@ func TestFirecrackerFreezeCutVolumeWitness(t *testing.T) {
 			if tc.replayed {
 				// Simulate a crash after the durable freeze ACK but before
 				// pause-intent, when a sync request may have already landed.
-				run, err := f.fcSuspensionRun(i)
+				run, err := f.fcSuspensionRun(t.Context(), i)
 				fcMust(t, err)
 				fcMust(t, f.w.writeSuspension(i, &suspensionWitness{
 					Version: 3, Identity: suspensionIdentity(i), Run: run, Cycle: 1, Phase: "sync-volumes-intent",

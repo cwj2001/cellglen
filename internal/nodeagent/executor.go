@@ -26,26 +26,26 @@ import (
 	"time"
 )
 
-func (a *Agent) loadAuthority(ctx context.Context) error {
+func (a *Agent) loadAuthority(ctx context.Context) (map[string]bool, error) {
 	a.policy = NodePolicy{MaxInstances: a.cfg.MaxInstances, MaxSnapshots: a.cfg.MaxSnapshots}
 	var b []byte
 	err := a.journal.db.QueryRow("SELECT value FROM authority WHERE key='policy'").Scan(&b)
 	if err == nil {
 		if json.Unmarshal(b, &a.policy) != nil || a.policy.ClearTieredDemotion {
-			return errors.New("invalid node policy")
+			return nil, errors.New("invalid node policy")
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
-		return errors.New("node policy unavailable")
+		return nil, errors.New("node policy unavailable")
 	}
 	if p := a.policy.HTTPPortPolicy; p != nil && (a.directPeer == nil || p.Validate() != nil) {
-		return errors.New("invalid persisted HTTP port policy")
+		return nil, errors.New("invalid persisted HTTP port policy")
 	}
 	if err := a.settlePortCustody(); err != nil {
-		return err
+		return nil, err
 	}
 	demoter, err := a.newDemoter(a.effectiveTieredDemotion(a.policy))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if override := a.policy.TieredDemotion; override != nil && !reflect.DeepEqual(override, a.cfg.TieredDemotion) {
 		slog.WarnContext(ctx, "persisted SQLite node policy shadows node-agent.json tieredDemotion; set tieredDemotion to null in the node policy to restore file settings",
@@ -53,25 +53,33 @@ func (a *Agent) loadAuthority(ctx context.Context) error {
 	}
 	a.demoter.Store(demoter)
 	if err = a.validatePrivateVersionFormats(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	if err = a.migrateBindings(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	if err = a.loadAdmission(ctx, a.resources.RebootRetiredUnknownCustody); err != nil {
-		return err
+		return nil, err
+	}
+	protected, err := a.recoverStartupNativeRuns(ctx)
+	if err != nil {
+		return nil, err
+	}
+	protected, err = a.protectPendingRewinds(ctx, protected)
+	if err != nil {
+		return nil, err
 	}
 	if !a.rebootDetected {
 		if err = a.validateStartupOwnership(ctx); err != nil {
-			return err
+			return nil, err
 		}
 		if err = a.recoverQueued(ctx); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.loadEgressCustody(ctx)
+	return protected, a.loadEgressCustody(ctx)
 }
 func (a *Agent) validateStartupOwnership(parent context.Context) error {
 	if err := parent.Err(); err != nil {
@@ -88,18 +96,25 @@ func (a *Agent) validateStartupOwnership(parent context.Context) error {
 	if err := a.validateSuspensionBackingOwnership(ctx); err != nil {
 		return err
 	}
-	if reaper, ok := a.engine.(interface{ ReapOrphanedBuildVMs(context.Context) error }); ok {
-		if err := reaper.ReapOrphanedBuildVMs(ctx); err != nil {
-			return err
-		}
-	}
 	ids, err := a.engine.RunningIDs(ctx)
 	if err != nil {
 		return errors.New("native startup ownership unavailable")
 	}
+	standbys, _ := a.engine.(interface {
+		FencedStandby(context.Context, string) (bool, error)
+	})
 	for id := range ids {
-		_, phase, e := a.journal.instance(id)
-		if e != nil || phase == "queued" || phase == "removed" || phase == "cancelled" {
+		_, phase, err := a.journal.instanceContext(ctx, id)
+		if errors.Is(err, sql.ErrNoRows) && standbys != nil {
+			retained, err := standbys.FencedStandby(ctx, id)
+			if err != nil {
+				return errors.New("native startup ownership unavailable")
+			}
+			if retained {
+				continue
+			}
+		}
+		if err != nil || phase == "queued" || bindingTerminal(phase) {
 			return errors.New("untracked native execution requires controlled import")
 		}
 	}
@@ -1342,7 +1357,7 @@ recheckAdmission:
 			}
 			defer a.observeOperation(observability.OpDelete, time.Now(), &result)
 		}
-		if q.abandonedStart && (phase != "starting" || a.active[i.ID]) {
+		if q.abandonedStart && (phase != "starting" || a.active[i.ID] || a.hasNativeBinding(i.ID)) {
 			a.mu.Unlock()
 			return pending()
 		}
@@ -2061,7 +2076,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		}
 		err = a.engine.Remove(run, i)
 		if err == nil {
-			err = a.cleanupRemovedInstance(run, i, volumeRelease{abort: abort})
+			err = a.cleanupRemovedInstance(run, i, volumeRelease{abort: abort}, false)
 		}
 	case "removeSnapshot":
 		if imported != nil {
@@ -2564,20 +2579,22 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	return out
 }
 
+// The caller holds exclusive agent removal and has proved native absence with
+// RemoveFenced. Only this route may cancel an owned pending rewind on a fence.
 func (a *Agent) cleanupGuardedRemoval(ctx context.Context, i core.Instance) error {
 	if err := a.discardFencedVolumeOrphans(ctx, i.ID); err != nil {
 		return err
 	}
-	return a.cleanupRemovedInstance(ctx, i, volumeRelease{abort: true, publishDetached: true})
+	return a.cleanupRemovedInstance(ctx, i, volumeRelease{abort: true, publishDetached: true}, true)
 }
 
 // Native removal (ordinary or guarded) has already proved the VM is absent.
-func (a *Agent) cleanupRemovedInstance(ctx context.Context, i core.Instance, mode volumeRelease) error {
+func (a *Agent) cleanupRemovedInstance(ctx context.Context, i core.Instance, mode volumeRelease, guarded bool) error {
 	a.closeRemoteRangeReader(i.ID)
 	a.forgetBalloon(i.ID)
 	a.retireSandboxBrokerSession(i.ID)
 	abortedAdoption, err := a.releaseStoppedVolumes(ctx, i.ID, mode)
-	if err = errors.Join(err, a.purgeSteps(ctx, i.ID)); err != nil {
+	if err = errors.Join(err, a.rewind.purgeSandbox(ctx, i.ID, guarded)); err != nil {
 		return err
 	}
 	if err := a.removeSuspensionArtifacts(ctx, i.ID); err != nil {

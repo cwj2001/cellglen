@@ -390,9 +390,10 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 		// Restore the grant table before egress custody recovery.
 		err = a.restoreStreamGrants(startup)
 	}
+	var protected map[string]bool
 	if err == nil {
 		a.startCustodyNotifications()
-		err = a.loadAuthority(startup)
+		protected, err = a.loadAuthority(startup)
 	}
 	if err != nil {
 		a.stopCustodyNotifications()
@@ -425,7 +426,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	if err == nil && c.Volumes != nil {
 		err = a.openVolumeManager(startup, *c.Volumes)
 		if err == nil {
-			err = a.recoverVolumes(startup)
+			err = a.recoverVolumes(startup, protected)
 		}
 	}
 	if err == nil {
@@ -433,7 +434,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 		err = a.sweepCheckpointStaging(startup)
 	}
 	if err == nil && a.rebootDetected {
-		err = a.recoverBootIDChange(startup, currentBootID)
+		err = a.recoverBootIDChange(startup, currentBootID, protected)
 	}
 	if err == nil {
 		err = a.recoverAuthority(startup)

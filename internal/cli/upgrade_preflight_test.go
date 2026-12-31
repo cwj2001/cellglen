@@ -345,6 +345,116 @@ func TestUpgradePreflightSQLiteCustodyAndSidecars(t *testing.T) {
 	}
 }
 
+func TestUpgradePreflightSQLiteNativeCustody(t *testing.T) {
+	const metadata = `CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);`
+	for _, tc := range []struct {
+		name, schema, detail string
+		exit                 int
+	}{
+		{name: "old-ledger", detail: `"ready":true`},
+		{name: "unrelated-metadata", schema: metadata + `INSERT INTO metadata VALUES('identity', 'stored');`, detail: `"ready":true`},
+		{name: "binding-only", schema: metadata + `INSERT INTO metadata VALUES('native_binding:sandbox', 'not decoded');`,
+			detail: "resources.sqlite has retained native custody", exit: 4},
+		{name: "owner-only-v2", schema: `ALTER TABLE policy ADD COLUMN version INTEGER NOT NULL DEFAULT 2;` +
+			metadata + `INSERT INTO metadata VALUES('native_owner:physical', 'not decoded');`,
+			detail: "resources.sqlite has retained native custody", exit: 4},
+		{name: "unreadable-metadata", schema: `CREATE TABLE metadata (unexpected TEXT NOT NULL);`,
+			detail: "cannot read resources.sqlite schema or custody", exit: 4},
+		{name: "metadata-not-table", schema: `CREATE VIEW metadata AS SELECT 'unrelated' AS key;`,
+			detail: "cannot read resources.sqlite schema or custody", exit: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			setUpgradeNoProfile(t, root)
+			dir := filepath.Join(root, "deploy")
+			createUpgradeSQLiteDeployment(t, dir, 8, false)
+			if tc.schema != "" {
+				db, err := sql.Open("sqlite3", filepath.Join(dir, "resources", "resources.sqlite"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = db.Exec(tc.schema)
+				closeErr := db.Close()
+				if err != nil || closeErr != nil {
+					t.Fatalf("prepare stopped resource ledger: exec=%v close=%v", err, closeErr)
+				}
+			}
+
+			before := snapshotUpgradeFiles(t, dir)
+			var out, diag bytes.Buffer
+			exit := Run(t.Context(), []string{"upgrade", "preflight", "--dir", dir, "-o", "json"}, nil, &out, &diag)
+			if exit != tc.exit || !strings.Contains(out.String(), tc.detail) {
+				t.Fatalf("exit=%d, out=%q, diag=%q; want exit %d and %q", exit, &out, &diag, tc.exit, tc.detail)
+			}
+			assertUpgradeFilesUnchanged(t, dir, before)
+		})
+	}
+}
+
+func TestUpgradePreflightSQLitePhysicalVolumeStageCustody(t *testing.T) {
+	const authority = `CREATE TABLE authority (key TEXT PRIMARY KEY, value BLOB NOT NULL);`
+	const physical = "sb-325258356c47469aac8d8265ca0a210d"
+	const retained = `INSERT INTO authority VALUES('volume-stage-owner:` + physical + `','{"sandboxID":"box","fences":{"work":1}}');`
+	const blocker = "agent.sqlite has retained physical volume staging custody"
+	for _, tc := range []struct {
+		name, schema, detail string
+		version, exit        int
+	}{
+		{name: "stopped resumed stage", schema: authority + retained, version: 8, detail: blocker, exit: 4},
+		{name: "malformed claim in version zero", schema: authority + `INSERT INTO authority VALUES('volume-stage-owner:',x'ff');`, detail: blocker, exit: 4},
+		{name: "unrelated keys", schema: authority + `INSERT INTO authority VALUES('volume-slots:box','{}'),('volume-stage-ownerX:box','{}');`, version: 8, detail: `"ready":true`},
+		{name: "unreadable authority", schema: `CREATE TABLE authority (unexpected TEXT NOT NULL);`, version: 8, detail: "cannot read agent.sqlite schema or custody", exit: 4},
+		{name: "authority is a view", schema: `CREATE VIEW authority AS SELECT 'unrelated' AS key;`, version: 8, detail: "cannot read agent.sqlite schema or custody", exit: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			setUpgradeNoProfile(t, root)
+			dir := filepath.Join(root, "deploy")
+			agent := createUpgradeSQLiteDeployment(t, dir, tc.version, false)
+			exec := func(query string) {
+				t.Helper()
+				db, err := sql.Open("sqlite3", agent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = db.Exec(query)
+				closeErr := db.Close()
+				if err != nil || closeErr != nil {
+					t.Fatalf("prepare stopped agent journal: exec=%v close=%v", err, closeErr)
+				}
+			}
+			run := func(wantExit int, wantDetail string) {
+				t.Helper()
+				before := snapshotUpgradeFiles(t, dir)
+				var out, diag bytes.Buffer
+				exit := Run(t.Context(), []string{"upgrade", "preflight", "--offline", "--dir", dir, "-o", "json"}, nil, &out, &diag)
+				if exit != wantExit || !strings.Contains(out.String(), wantDetail) {
+					t.Fatalf("exit=%d, out=%q, diag=%q; want exit %d and %q", exit, &out, &diag, wantExit, wantDetail)
+				}
+				assertUpgradeFilesUnchanged(t, dir, before)
+			}
+			exec(tc.schema)
+			if tc.name != "stopped resumed stage" {
+				run(tc.exit, tc.detail)
+				return
+			}
+
+			stage := filepath.Join(filepath.Dir(agent), "staged-volumes", physical, "work-fence-1.ext4")
+			writeUpgradeFile(t, stage, []byte("written after resume"))
+			run(tc.exit, tc.detail)
+			if err := os.Remove(stage); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Dir(stage)); err != nil {
+				t.Fatal(err)
+			}
+			run(tc.exit, tc.detail) // The journal still holds custody even without a stage directory.
+			exec(`DELETE FROM authority WHERE key='volume-stage-owner:` + physical + `'`)
+			run(0, `"ready":true`)
+		})
+	}
+}
+
 func TestUpgradePreflightSQLitePendingRuntimeCPURetirement(t *testing.T) {
 	root := t.TempDir()
 	setUpgradeNoProfile(t, root)

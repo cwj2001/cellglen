@@ -46,7 +46,19 @@ func (a *Agent) adoptCompletionLifetime(ctx context.Context, q command, w comple
 
 // Validation and the publication it authorizes must see the same journal cut.
 func (a *Agent) validateCompletionLifetimeInTx(tx *sql.Tx, q command, w completionWitness) error {
-	if q.Create == nil || w.Result.Instance == nil || w.Result.Pending || w.Result.Code != "" || w.Key != q.Key || w.CommandSHA256 != digest(q) || w.Entity != q.Create.ID || w.Owner.NodeID != a.cfg.ID || w.Owner.Incarnation != a.Incarnation() || w.Owner.Generation == 0 || w.PoolUUID != a.resources.Identity() || w.NativeHome != a.entityHomeIdentity(w.Entity) {
+	var pending bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM operations
+		WHERE key=? AND sid=? AND digest=? AND phase='pending')`, w.Key, w.Entity, w.CommandSHA256).Scan(&pending); err != nil || !pending {
+		return errors.New("canonical lease operation no longer pending")
+	}
+	return a.authenticateLaunchCompletion(tx, q, w)
+}
+
+// A historical launch can authenticate a native owner without authorizing
+// another lease publication. Callers bind the intent to the journal operation
+// in this transaction; only validateCompletionLifetimeInTx permits adoption.
+func (a *Agent) authenticateLaunchCompletion(tx *sql.Tx, q command, w completionWitness) error {
+	if q.Create == nil || w.Result.Instance == nil || w.Result.Pending || w.Result.CustodyUnknown || w.Result.Code != "" || w.Key != q.Key || w.Operation != q.Operation || w.CommandSHA256 != digest(q) || w.Entity != q.Create.ID || w.Owner.NodeID != a.cfg.ID || w.Owner.Incarnation != a.Incarnation() || w.Owner.Generation == 0 || w.PoolUUID != a.resources.Identity() || w.NativeHome != a.entityHomeIdentity(w.Entity) {
 		return errors.New("canonical completion identity invalid")
 	}
 	canonical := w.Result.Instance.core()
@@ -54,13 +66,14 @@ func (a *Agent) validateCompletionLifetimeInTx(tx *sql.Tx, q command, w completi
 		!w.ExpiresAt.Equal(boundedLease(w.ReadyAt, q.Create.TimeoutSeconds, q.Create.ExpiresNoLaterThan)) {
 		return errors.New("canonical completion lease invalid")
 	}
-	var phase, digest, operationPhase string
+	var phase string
 	var raw []byte
 	var cancelled bool
-	if tx.QueryRow("SELECT payload,phase FROM bindings WHERE id=? AND kind='instance'", w.Entity).Scan(&raw, &phase) != nil || tx.QueryRow("SELECT digest,phase FROM operations WHERE key=? AND sid=?", w.Key, w.Entity).Scan(&digest, &operationPhase) != nil || tx.QueryRow("SELECT EXISTS(SELECT 1 FROM cancellations WHERE id=?)", w.Entity).Scan(&cancelled) != nil {
+	if tx.QueryRow(`SELECT payload,phase,EXISTS(SELECT 1 FROM cancellations WHERE id=bindings.id)
+		FROM bindings WHERE id=? AND kind='instance'`, w.Entity).Scan(&raw, &phase, &cancelled) != nil {
 		return errors.New("canonical lease journal unavailable")
 	}
-	if cancelled || bindingTerminal(phase) || phase == "queued" || phase == "cancelling" || digest != w.CommandSHA256 || operationPhase != "pending" {
+	if cancelled || bindingTerminal(phase) || phase == "queued" || phase == "cancelling" {
 		return errors.New("canonical lease cancelled, terminal or conflicting")
 	}
 	var accepted instanceDTO

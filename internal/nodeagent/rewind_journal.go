@@ -217,6 +217,9 @@ func (b agentRewindBackend) checkRewindAvailable(i core.Instance) error {
 	if b.lifeCtx.Err() != nil || b.egressAudit.fenced(i.ID) || b.instanceExpired(i) {
 		return ErrRewindBackendUnavailable
 	}
+	if b.resources.NativeCustodyUnknown(i.ID) {
+		return remoteError(custodyPending())
+	}
 	return nil
 }
 
@@ -233,6 +236,15 @@ func (b agentRewindBackend) recordRewind(ctx context.Context, i core.Instance, s
 	}
 	defer tx.Rollback()
 	sid := step.SandboxID
+	// The IMMEDIATE transaction keeps this authority check and either
+	// transition (including a retry of the pending target) indivisible.
+	var fenced bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM authority WHERE key=?)`, custodyUnknownKey+sid).Scan(&fenced); err != nil {
+		return err
+	}
+	if fenced {
+		return remoteError(custodyPending())
+	}
 	phase, next := "ready", "rewind-pending"
 	if complete {
 		phase, next = next, phase
@@ -258,15 +270,15 @@ func (b agentRewindBackend) recordRewind(ctx context.Context, i core.Instance, s
 	if err := expectStepRow(tx.ExecContext(ctx, "UPDATE bindings SET phase=? WHERE id=? AND kind='instance' AND phase=?", next, sid, phase)); err != nil {
 		return err
 	}
-	// Availability may have changed while waiting for the writer. Check
-	// again without Agent.mu, which a concurrent fence may already hold.
+	// The worker can latch custody loss before its notification reaches
+	// SQLite. Recheck before publishing without acquiring Agent.mu.
 	if err := b.checkRewindAvailable(i); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func (b agentRewindBackend) forgetSteps(ctx context.Context, sid string) error {
+func (b agentRewindBackend) forgetSteps(ctx context.Context, sid string, guarded bool) error {
 	tx, err := b.journal.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -277,7 +289,19 @@ func (b agentRewindBackend) forgetSteps(ctx context.Context, sid string) error {
 		return err
 	}
 	if pending {
-		return ErrRewindInProgress
+		if !guarded {
+			return ErrRewindInProgress
+		}
+		// Native absence ended the retryable rewind, not the custody
+		// fence. Retire the target and its phase together, leaving the
+		// fence in authority until all cleanup is durably settled.
+		if err := expectStepRow(tx.ExecContext(ctx, `UPDATE bindings SET phase='unknown'
+			WHERE id=? AND kind='instance' AND phase='rewind-pending'`, sid)); err != nil {
+			return err
+		}
+		if err := settleUnknownCustody(tx, sid); err != nil {
+			return err
+		}
 	}
 	installed, err := stepCatalogInstalled(ctx, tx)
 	if err != nil {
@@ -352,46 +376,18 @@ func (a *Agent) migrateRewindTarget(ctx context.Context, sid, raw string, owned 
 		_, err := a.journal.db.ExecContext(ctx, "DELETE FROM authority WHERE key=?", "rewind:"+sid)
 		return err
 	}
-	var target rewindTarget
-	decoder := json.NewDecoder(strings.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if phase != "rewind-pending" || decoder.Decode(&target) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+	if phase != "rewind-pending" {
 		return errInvalidStepCatalog
+	}
+	target, err := decodeLegacyRewindTarget(i, raw)
+	if err != nil {
+		return err
 	}
 	step := target.Step
-	meta := step.Artifact.Meta
-	snapshotID := meta["snapshotID"]
+	snapshotID := step.Artifact.Meta["snapshotID"]
 	owner := owned[snapshotID]
-	if step.SandboxID != sid || !ValidRewindStepName(step.Name) || step.Sequence == 0 || step.CreatedAt.IsZero() ||
-		step.Artifact.SizeBytes < 0 || step.Artifact.Digest != "" || step.Artifact.Ref != "step-"+snapshotID ||
-		owner.sandboxID != sid || owner.ref != stepEngineRef(snapshotID) || meta["engineRef"] != owner.ref {
+	if owner.sandboxID != sid || owner.ref != stepEngineRef(snapshotID) {
 		return errInvalidStepCatalog
-	}
-	for key, value := range meta {
-		switch key {
-		case "snapshotID", "engineRef", "egress":
-		case "volumesAttached":
-			if value != "true" {
-				return errInvalidStepCatalog
-			}
-		default:
-			return errInvalidStepCatalog
-		}
-	}
-	if rawPolicy, recorded := meta["egress"]; recorded {
-		if _, err := egress.DecodeCaptured([]byte(rawPolicy)); err != nil {
-			return errInvalidStepCatalog
-		}
-	} else {
-		// The old retry used the unchanged binding's policy for this case.
-		if egress.ValidateCaptured(i.Egress) != nil {
-			return errInvalidStepCatalog
-		}
-		policy, err := json.Marshal(i.Egress)
-		if err != nil {
-			return err
-		}
-		meta["egress"] = string(policy)
 	}
 	tx, err := a.journal.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -414,12 +410,147 @@ func (a *Agent) migrateRewindTarget(ctx context.Context, sid, raw string, owned 
 	return tx.Commit()
 }
 
+func decodeLegacyRewindTarget(i core.Instance, raw string) (rewindTarget, error) {
+	var target rewindTarget
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&target) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+		return rewindTarget{}, errInvalidStepCatalog
+	}
+	step := target.Step
+	meta := step.Artifact.Meta
+	snapshotID := meta["snapshotID"]
+	if step.SandboxID != i.ID || !ValidRewindStepName(step.Name) || step.Sequence == 0 || step.CreatedAt.IsZero() ||
+		step.Artifact.SizeBytes < 0 || step.Artifact.Digest != "" || step.Artifact.Ref != "step-"+snapshotID ||
+		meta["engineRef"] != stepEngineRef(snapshotID) {
+		return rewindTarget{}, errInvalidStepCatalog
+	}
+	for key, value := range meta {
+		switch key {
+		case "snapshotID", "engineRef", "egress":
+		case "volumesAttached":
+			if value != "true" {
+				return rewindTarget{}, errInvalidStepCatalog
+			}
+		default:
+			return rewindTarget{}, errInvalidStepCatalog
+		}
+	}
+	if rawPolicy, recorded := meta["egress"]; recorded {
+		if _, err := egress.DecodeCaptured([]byte(rawPolicy)); err != nil {
+			return rewindTarget{}, errInvalidStepCatalog
+		}
+	} else {
+		// The old retry used the unchanged binding's policy for this case.
+		if egress.ValidateCaptured(i.Egress) != nil {
+			return rewindTarget{}, errInvalidStepCatalog
+		}
+		policy, err := json.Marshal(i.Egress)
+		if err != nil {
+			return rewindTarget{}, err
+		}
+		meta["egress"] = string(policy)
+	}
+	return target, nil
+}
+
+func (a *Agent) ownsStepCatalog(sid, id string, owner core.ExecutionOwner) bool {
+	return a.acceptsID(sid, false) && id == sid && owner.Generation != 0 && owner == a.owner(owner.Generation)
+}
+
 func (a *Agent) stepCatalogInstance(ctx context.Context, sid string) (core.Instance, string, error) {
 	i, phase, err := a.journal.instanceContext(ctx, sid)
-	if err != nil || !a.acceptsID(sid, false) || i.ID != sid || i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation) {
+	if err != nil || !a.ownsStepCatalog(sid, i.ID, i.Owner) {
 		return core.Instance{}, "", errInvalidStepCatalog
 	}
 	return i, phase, nil
+}
+
+// A completed native retirement can remove the last worker alias before
+// reboot. Authenticate the agent's own pending intent before volume or boot
+// recovery may treat the sandbox as abandoned. Legacy migration remains part
+// of ordinary step recovery.
+func (a *Agent) protectPendingRewinds(ctx context.Context, protected map[string]bool) (map[string]bool, error) {
+	tx, err := a.journal.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT b.id,b.kind,b.payload,l.value FROM bindings b
+		LEFT JOIN authority l ON l.key='rewind:'||b.id WHERE b.phase='rewind-pending'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var checked, installed bool
+	for rows.Next() {
+		var sid, kind string
+		var raw []byte
+		var legacy sql.NullString
+		if err := rows.Scan(&sid, &kind, &raw, &legacy); err != nil {
+			return nil, err
+		}
+		var i instanceDTO
+		if kind != "instance" || json.Unmarshal(raw, &i) != nil || !a.ownsStepCatalog(sid, i.ID, i.Owner) {
+			return nil, errInvalidStepCatalog
+		}
+		if !checked {
+			installed, err = stepCatalogInstalled(ctx, tx)
+			if err != nil {
+				return nil, err
+			}
+			checked = true
+		}
+		snapshotID, err := pendingRewindSnapshot(ctx, tx, installed, i, legacy)
+		if err != nil {
+			return nil, err
+		}
+		if !a.acceptsID(snapshotID, true) {
+			return nil, errInvalidStepCatalog
+		}
+		var owned bool
+		if err := tx.QueryRowContext(ctx, `SELECT
+			EXISTS(SELECT 1 FROM authority WHERE key=?1 AND value=?2)
+			AND NOT EXISTS(SELECT 1 FROM authority WHERE key GLOB ?3 AND key!=?1)
+			AND NOT EXISTS(SELECT 1 FROM bindings WHERE id=?4 AND phase NOT IN ('removed','cancelled'))`,
+			stepOwnershipKey(sid, snapshotID), stepEngineRef(snapshotID), "step:*:"+snapshotID, snapshotID).Scan(&owned); err != nil {
+			return nil, err
+		}
+		if !owned {
+			return nil, errInvalidStepCatalog
+		}
+		if protected == nil {
+			protected = make(map[string]bool)
+		}
+		protected[sid] = true
+	}
+	return protected, rows.Err()
+}
+
+func pendingRewindSnapshot(ctx context.Context, tx *sql.Tx, installed bool, i instanceDTO, legacy sql.NullString) (string, error) {
+	if installed {
+		var snapshot sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT s.snapshot_id FROM step_catalogs c
+			LEFT JOIN step_checkpoints s ON s.sandbox_id=c.sandbox_id AND s.sequence=c.pending_sequence WHERE c.sandbox_id=?`,
+			i.ID).Scan(&snapshot)
+		if err == nil {
+			if !snapshot.Valid || legacy.Valid {
+				return "", errInvalidStepCatalog
+			}
+			return snapshot.String, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+	}
+	if !legacy.Valid {
+		return "", errInvalidStepCatalog
+	}
+	target, err := decodeLegacyRewindTarget(i.core(), legacy.String)
+	if err != nil {
+		return "", err
+	}
+	return target.Step.Artifact.Meta["snapshotID"], nil
 }
 
 func (a *Agent) recoverSteps(ctx context.Context) error {

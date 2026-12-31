@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -235,6 +237,37 @@ func TestAgentPressureCountsBlockedCreates(t *testing.T) {
 		t.Fatalf("busy admission ignored: %+v", pressure)
 	}
 	mustOK(t, s.Remove(t.Context(), q.ID))
+}
+
+type aliasedDemotionEngine struct {
+	worker.Engine
+	home, sid, nativeID string
+}
+
+func (e aliasedDemotionEngine) SandboxLocalBytes(sid, snapshotID string) (int64, bool) {
+	if sid == e.sid {
+		sid = e.nativeID
+	}
+	return worker.SandboxLocalBytes(e.home, sid, snapshotID)
+}
+
+func TestDemotionMeasuresPhysicalDiskOfLogicalCandidate(t *testing.T) {
+	const sid, nativeID = "logical-sandbox", "sb-77777777777777777777777777777777"
+	home := t.TempDir()
+	dir := filepath.Join(home, "vms", nativeID)
+	mustOK(t, os.MkdirAll(dir, 0700))
+	mustOK(t, os.WriteFile(filepath.Join(dir, "rootfs.ext4"), bytes.Repeat([]byte("nonzero data"), 1<<18), 0600))
+	usage, ok := worker.SandboxLocalBytes(home, nativeID, "")
+	if !ok || usage == 0 {
+		t.Fatalf("fixture has no measurable disk: %d", usage)
+	}
+	a := Agent{engine: aliasedDemotionEngine{home: home, sid: sid, nativeID: nativeID}}
+	a.cfg.Worker.Home = home
+	c := DemotionCandidate{SandboxID: sid, Tier: DemotionTierPaused, LocalDiskMiB: 128}
+	a.measureSandboxCgroupUsage(t.Context(), &c)
+	if c.SandboxID != sid || c.LocalDiskMiB != usage>>20 {
+		t.Fatalf("candidate lost logical identity or fell back to configured disk size: %+v", c)
+	}
 }
 
 type demotionBarrierEngine struct {

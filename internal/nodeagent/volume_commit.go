@@ -216,7 +216,7 @@ func (a *Agent) releaseVolumeQuota(id string) error {
 	return a.resources.ConfirmCacheAbsent(volumeQuotaPrefix+id, a.cfg.Worker.Home)
 }
 
-func (a *Agent) recoverVolumeQuota() error {
+func (a *Agent) recoverVolumeQuota(claims volumeStageClaims) error {
 	keys, err := a.resources.ListCacheKeys(a.cfg.Worker.Home, volumeQuotaPrefix)
 	if err != nil {
 		return err
@@ -230,7 +230,18 @@ func (a *Agent) recoverVolumeQuota() error {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if len(entries) == 0 && !a.hasUnknownCustody(id) {
+		occupied := len(entries) != 0
+		for _, physical := range claims.byOwner[id] {
+			if occupied {
+				break
+			}
+			entries, err := os.ReadDir(a.volumeStageDir(physical))
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			occupied = len(entries) != 0
+		}
+		if !occupied && !a.hasUnknownCustody(id) {
 			if err := a.releaseVolumeQuota(id); err != nil {
 				return err
 			}

@@ -269,7 +269,11 @@ func (n *NodeResources) prepareDiskQuotaPolicy(tx *sql.Tx) error {
 	if err := tx.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('disk_resident','disk_cache')").Scan(&extraTables); err != nil {
 		return err
 	}
-	if residents != 0 || extraTables != 0 {
+	retained, err := retainedNativeCustody(tx)
+	if err != nil {
+		return err
+	}
+	if residents != 0 || extraTables != 0 || retained {
 		return errors.New("disk quota enrollment requires a fresh or explicitly drained resource pool")
 	}
 	p := n.cfg.Disk
@@ -405,6 +409,13 @@ func (n *NodeResources) reopenDiskQuotaPolicy(tx *sql.Tx) error {
 	}
 	tightensLimits := p.MaxSandboxDiskBytes < maxSandboxDisk || p.MaxSandboxInodes < maxSandboxInodes || p.PerSandboxHostInodes != perSandboxInodes
 	if tightensLimits {
+		retained, err := retainedNativeCustody(tx)
+		if err != nil {
+			return err
+		}
+		if retained {
+			return errors.New("changing per-sandbox disk/inode limits requires draining retained native custody")
+		}
 		update += " AND (SELECT COUNT(*) FROM disk_resident)=0"
 	}
 	result, err := tx.Exec(update, args...)

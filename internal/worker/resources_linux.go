@@ -491,39 +491,50 @@ func (r *linuxResourceReader) validateRun(id RunIdentity, executable string, own
 	var proof executableIdentity
 	accepted, jailed := runUID(id.UID)
 	if id.PID <= 1 || id.StartTicks == 0 || !accepted {
-		return proof, errors.New("native accepted run identity is invalid or foreign")
+		return proof, nativeProofMismatch("native accepted run identity is invalid or foreign")
 	}
 	beforeStart, err := readProcessStartTicks(id.PID)
 	if nativeProcessExited(id, beforeStart, err) {
 		return proof, errNativeProcessExited
 	}
-	if err != nil || beforeStart != id.StartTicks {
-		return proof, errors.New("native accepted run identity changed")
+	if err != nil && err != errNativeProcessExited {
+		return proof, err
+	}
+	if beforeStart != id.StartTicks {
+		return proof, nativeProofMismatch("native accepted run identity changed")
 	}
 	path := fmt.Sprintf("/proc/%d", id.PID)
 	var st, expected, actual unix.Stat_t
 	if err := unix.Stat(path, &st); err == unix.ENOENT || err == unix.ESRCH {
 		return proof, errNativeProcessExited
-	} else if err != nil || st.Uid != id.UID {
-		return proof, errors.New("native accepted run UID mismatch")
+	} else if err != nil {
+		return proof, err
 	}
-	if unix.Stat(executable, &expected) != nil {
-		return proof, errors.New("native accepted run executable mismatch")
+	if st.Uid != id.UID {
+		return proof, nativeProofMismatch("native accepted run UID mismatch")
+	}
+	if err := unix.Stat(executable, &expected); err != nil {
+		return proof, err
 	}
 	if jailed {
 		actual = expected
-	} else if err := unix.Stat(path+"/exe", &actual); err != nil || expected.Dev != actual.Dev || expected.Ino != actual.Ino {
+	} else if err := unix.Stat(path+"/exe", &actual); err != nil {
 		if err == unix.ENOENT || err == unix.ESRCH {
 			if ticks, e := readProcessStartTicks(id.PID); nativeProcessExited(id, ticks, e) {
 				return proof, errNativeProcessExited
 			}
 		}
-		return proof, errors.New("native accepted run executable mismatch")
+		return proof, err
+	} else if expected.Dev != actual.Dev || expected.Ino != actual.Ino {
+		return proof, nativeProofMismatch("native accepted run executable mismatch")
 	}
 	if owned == nil {
 		member, err := cgroupHasThread(r.cgroup, id.PID)
-		if err != nil || !member {
-			return proof, errors.New("native accepted run outside assigned node cgroup")
+		if err != nil {
+			return proof, err
+		}
+		if !member {
+			return proof, nativeProofMismatch("native accepted run outside assigned node cgroup")
 		}
 	} else if !membershipCached {
 		if err := runtimeCPUValidateMembership(owned, id); err != nil {
@@ -533,15 +544,21 @@ func (r *linuxResourceReader) validateRun(id RunIdentity, executable string, own
 	var affinity unix.CPUSet
 	if err := unix.SchedGetaffinity(int(id.PID), &affinity); err == unix.ESRCH {
 		return proof, errNativeProcessExited
-	} else if err != nil || affinity != r.affinity {
-		return proof, errors.New("native accepted run CPU affinity differs from assigned node")
+	} else if err != nil {
+		return proof, err
+	}
+	if affinity != r.affinity {
+		return proof, nativeProofMismatch("native accepted run CPU affinity differs from assigned node")
 	}
 	afterStart, err := readProcessStartTicks(id.PID)
 	if nativeProcessExited(id, afterStart, err) {
 		return proof, errNativeProcessExited
 	}
-	if err != nil || afterStart != beforeStart {
-		return proof, errors.New("native accepted run changed during identity validation")
+	if err != nil && err != errNativeProcessExited {
+		return proof, err
+	}
+	if afterStart != beforeStart {
+		return proof, nativeProofMismatch("native accepted run changed during identity validation")
 	}
 	if owned != nil && !membershipCached {
 		if err := runtimeCPUValidateMembership(owned, id); err != nil {

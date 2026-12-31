@@ -24,6 +24,7 @@ import (
 
 type exitCustodyDriver struct {
 	fcAbsentDriver
+	statusID                 string
 	status                   firecracker.Status
 	entries                  []firecracker.ListEntry
 	statusErr, listErr       error
@@ -52,8 +53,9 @@ func (r custodyRegistrationReader) validateRuntimeCPU(id RunIdentity, executable
 	return r.validate(id, executable)
 }
 
-func (d *exitCustodyDriver) Status(ctx context.Context, _ string) (firecracker.Status, error) {
+func (d *exitCustodyDriver) Status(ctx context.Context, id string) (firecracker.Status, error) {
 	d.probes++
+	d.statusID = id
 	if err := ctx.Err(); err != nil {
 		return firecracker.Status{}, err
 	}
@@ -204,6 +206,60 @@ func TestUnexpectedExitReadOnlyCustody(t *testing.T) {
 	}
 	if d.uffdKills != 0 || d.kills != 0 || d.aliveChecks != 0 {
 		t.Fatalf("passive proof performed orphan fencing or legacy probes: %+v", d)
+	}
+}
+
+func TestUnexpectedExitUsesNativeAliasAndPublishesLogicalInventory(t *testing.T) {
+	ctx := t.Context()
+	f, claim, i := fcFencedPlain(t)
+	fcFencedRegister(t, claim, fcFencedBirth)
+	fcMust(t, claim.Finish(true, true))
+	fcFencedLocalResidue(t, f, i.ID, true, true)
+	const nativeID = "sb-11111111111111111111111111111111"
+	bindTestAlias(t, f, i.ID, nativeID)
+
+	f.jailStateDir = t.TempDir()
+	path := filepath.Join(f.jailStateDir, "vms", nativeID, "serial.log")
+	fcMust(t, os.MkdirAll(filepath.Dir(path), 0700))
+	file, err := os.Create(path)
+	fcMust(t, err)
+	fcMust(t, firecracker.RecordVMExit(file, unix.WaitStatus(unix.SIGTERM), time.Now()))
+	fcMust(t, file.Close())
+
+	d := &exitCustodyDriver{
+		status: firecracker.Status{Slot: fcFencedSlot, Run: fcFencedBirth, UFFD: true, Alive: true, AirGapped: true},
+		entries: []firecracker.ListEntry{
+			{ID: nativeID, Slot: fcFencedSlot, Run: fcFencedBirth, UFFD: true, Alive: true},
+			{ID: "ordinary", Alive: true},
+			{ID: "dead"},
+		},
+	}
+	f.driver = d
+	live, err := f.ListLiveSandboxIDs(ctx)
+	fcMust(t, err)
+	if len(live) != 2 || !live[i.ID] || !live["ordinary"] || live[nativeID] || d.lists != 1 || d.probes != 0 {
+		t.Fatalf("helper inventory must report only live logical IDs, got %v", live)
+	}
+	if obs, err := f.InspectUnexpectedExit(ctx, i); err != nil || obs.Exited || d.statusID != nativeID {
+		t.Fatalf("live alias misidentified: observation=%+v status ID=%q err=%v", obs, d.statusID, err)
+	}
+	d.status.Alive = false
+	d.entries[0].Alive = false
+	d.status.Run.StartTicks++
+	if obs, err := f.InspectUnexpectedExit(ctx, i); err == nil || obs.Exited {
+		t.Fatalf("a different native birth authorized exit: %+v, %v", obs, err)
+	}
+	d.status.Run = fcFencedBirth
+	obs, err := f.InspectUnexpectedExit(ctx, i)
+	fcMust(t, err)
+	if !obs.Exited || obs.Run.PID != uint32(fcFencedBirth.PID) || obs.Run.StartTicks != fcFencedBirth.StartTicks ||
+		obs.Reason != "signaled" || obs.Signal != int(unix.SIGTERM) {
+		t.Fatalf("did not join the logical resident to native exit metadata: %+v", obs)
+	}
+	live, err = f.ListLiveSandboxIDs(ctx)
+	fcMust(t, err)
+	if len(live) != 1 || !live["ordinary"] || d.kills+d.uffdKills+d.aliveChecks != 0 {
+		t.Fatalf("passive sweep returned a dead alias or attempted native teardown: ids=%v driver=%+v", live, d)
 	}
 }
 

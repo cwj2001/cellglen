@@ -126,3 +126,49 @@ printf '%s' "$PUB_RESULT"
 		t.Fatalf("accepted unexpected filter rotation during publication: %v", err)
 	}
 }
+
+func TestFirecrackerAliasedPublishedPorts(t *testing.T) {
+	f, _, i, _ := fcSuspensionFixture(t)
+	const nativeID = "sb-66666666666666666666666666666666"
+	home := f.Config().Home
+	policy, err := egress.Resolve(egress.Ceiling{Version: 1, Mode: egress.Deny}, egress.Request{})
+	fcMust(t, err)
+	i.Egress = policy
+	old := firecracker.NetworkReceipt{Version: 1, Birth: "fixture-birth", BootID: "00000000-0000-0000-0000-000000000001", NamespaceDevice: 4, NamespaceInode: 1, PolicyDigest: policy.Digest, CompilerVersion: 1, PlanDigest: strings.Repeat("a", 64), EnforcementDigest: strings.Repeat("b", 64), Generation: 1}
+	fcMust(t, os.MkdirAll(filepath.Dir(f.netPath(i.ID)), 0700))
+	fcMust(t, f.writeNetwork(i.ID, fcNetwork{Index: 1, Receipt: old}))
+	bindTestAlias(t, f, i.ID, nativeID)
+	receipt := old
+	receipt.Generation++
+	receipt.EgressGeneration = old.Generation
+	data, err := json.Marshal(firecracker.NetworkResult{Namespace: "cgvm-1", Tap: "tap0", GuestMAC: "06:00:ac:1e:00:02", Receipt: receipt, Guest: firecracker.GuestNetwork{Slot: 1, PolicyDigest: policy.Digest}})
+	fcMust(t, err)
+	t.Setenv("PATH", home+":"+os.Getenv("PATH"))
+	t.Setenv("PUB_RESULT", string(data))
+	t.Setenv("PUB_NATIVE_ID", nativeID)
+	f.w.config.Helper = filepath.Join(home, "helper")
+	fcMust(t, os.WriteFile(filepath.Join(home, "sudo"), []byte("#!/bin/sh\nshift\nexec \"$@\"\n"), 0700))
+	fcMust(t, os.WriteFile(f.w.config.Helper, []byte(`#!/bin/sh
+set -eu
+[ "$*" = "net-update --id $PUB_NATIVE_ID --slot 1" ]
+cat >/dev/null
+printf '%s' "$PUB_RESULT"
+`), 0700))
+
+	var observed firecracker.NetworkReceipt
+	ctx := WithPublishedReceiptObserver(t.Context(), func(_ context.Context, _, sid string, slot int, r firecracker.NetworkReceipt) error {
+		if sid == i.ID && slot == 1 {
+			observed = r
+		}
+		return nil
+	})
+	fcMust(t, f.UpdatePublishedPorts(ctx, i, []uint16{8080, core.EnvdPort}, nil))
+	var physical fcNetwork
+	fcMust(t, readFCJSON(f.netPathByNativeID(nativeID), &physical))
+	if physical.Receipt != receipt || observed != receipt {
+		t.Fatalf("receipt not written to native custody and attributed to logical sandbox: %+v, %+v", physical.Receipt, observed)
+	}
+	if _, err := os.Stat(f.netPathByNativeID(i.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("publication recreated a logical network record: %v", err)
+	}
+}

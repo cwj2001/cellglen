@@ -205,7 +205,17 @@ func (a *Agent) measureSandboxCgroupUsage(ctx context.Context, c *DemotionCandid
 	} else if bytes, ok := a.resources.SandboxMemoryBytes(ctx, c.SandboxID, home); ok {
 		c.RSSMiB = int64(bytes >> 20)
 	}
-	if bytes, ok := worker.SandboxLocalBytes(home, c.SandboxID, snapshotID); ok {
+	// Engines with native aliases resolve the sandbox ID before measuring.
+	var bytes int64
+	var measured bool
+	if engine, ok := a.engine.(interface {
+		SandboxLocalBytes(sid, snapshotID string) (int64, bool)
+	}); ok {
+		bytes, measured = engine.SandboxLocalBytes(c.SandboxID, snapshotID)
+	} else {
+		bytes, measured = worker.SandboxLocalBytes(home, c.SandboxID, snapshotID)
+	}
+	if measured {
 		c.LocalDiskMiB = bytes >> 20
 	}
 }

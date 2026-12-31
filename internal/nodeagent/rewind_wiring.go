@@ -573,7 +573,3 @@ func (b agentRewindBackend) removeStep(ctx context.Context, sandboxID, snapID st
 	_, err := b.journal.db.Exec("DELETE FROM authority WHERE key=?", key)
 	return err
 }
-
-func (a *Agent) purgeSteps(ctx context.Context, id string) error {
-	return a.rewind.PurgeSandbox(ctx, id)
-}

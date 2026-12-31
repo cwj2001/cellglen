@@ -673,7 +673,7 @@ func TestRuntimeCPURebootReclaimsInterruptedStartup(t *testing.T) {
 	}
 	fcMust(t, n.beginResidentRemoval(claim.sid, owner, false))
 	defer n.endResidentRemoval(claim.sid)
-	fcMust(t, n.settleResidentRemoval(claim.sid, owner, true))
+	fcMust(t, n.settleResidentRemoval(claim.sid, owner, true, false))
 	if s := n.Status(); s.TrackedResidents != 0 || s.CommittedMemoryBytes != 0 || n.ledgerErr != nil || n.RebootRetiredUnknownCustody(claim.sid) {
 		t.Fatalf("reclaim left a charge or a latched error: %+v, %v", s, n.ledgerErr)
 	}

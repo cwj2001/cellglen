@@ -5,11 +5,13 @@ package worker
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
@@ -151,6 +153,123 @@ func TestFCHybridCompactFullUsesFile(t *testing.T) {
 	err := f.RestoreSuspended(t.Context(), i, core.Storage{}, snap, resume)
 	if !errors.Is(err, d.fileErr) || d.calls != 0 || d.fileInput.Mem != filepath.Join(f.materializedSnapshotDir(i.ID), "snapshot.mem") {
 		t.Fatalf("local full hibernation did not use file-backed RAM: %+v, %v", d.fileInput, err)
+	}
+}
+
+type fcHybridRewindDriver struct {
+	*fcRewindDriver
+	t        *testing.T
+	f        *Firecracker
+	h        *firecracker.UFFDHandler
+	peer     int
+	nativeID string
+	sock     string
+	fenced   chan fcUFFDFence
+}
+
+func (d *fcHybridRewindDriver) RestoreWithUFFD(_ context.Context, id string, s fcSnapshot, _ string, n fcNetwork, _ RuntimeCPUPlacement, sock string) (fcRun, error) {
+	d.nativeID, d.sock, d.input, d.network = id, sock, s, n
+	d.h = d.f.uffdHandler(id)
+	if d.h == nil {
+		return fcRun{}, errors.New("native run has no UFFD handler")
+	}
+	d.peer = fcUFFDPair(d.t, d.h, d.f.validatedTemplate.SnapshotMemBytes)
+	return d.start()
+}
+
+func (d *fcHybridRewindDriver) KillUFFDRun(_ context.Context, id string, slot int, run firecracker.RunIdentity) error {
+	d.fenced <- fcUFFDFence{id, slot, run}
+	return errors.New("guarded kill refused")
+}
+
+func TestFCHybridAliasedStepRewind(t *testing.T) {
+	for _, stage := range []string{"remove", "pager-failure"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Setenv(firecracker.MemBackendEnv, "file")
+			f, source, i, snap, network := fcRewindFixture(t, true)
+			const nativeID = "sb-036e850808af4b8a866860bdc404c44a"
+			bindTestAlias(t, f, i.ID, nativeID)
+			oldRun := source.run
+			record, err := os.Stat(f.netPathByNativeID(nativeID))
+			fcMust(t, err)
+			d := &fcHybridRewindDriver{
+				fcRewindDriver: source, t: t, f: f, peer: -1, fenced: make(chan fcUFFDFence, 1),
+			}
+			t.Cleanup(func() {
+				_ = f.CloseUFFD()
+				if d.peer >= 0 {
+					_ = unix.Close(d.peer)
+				}
+			})
+			f.driver = d
+			f.uffd.probe = func() error { return nil }
+			t.Setenv(firecracker.MemBackendEnv, "hybrid")
+
+			ctx := t.Context()
+			fcMust(t, f.RestoreStepInPlace(ctx, i, core.Storage{}, snap))
+			run := firecracker.RunIdentity(d.run)
+			matDir := f.materializedSnapshotDir(i.ID)
+			if d.stopID != nativeID || d.stopped != network.Index || d.nativeID != nativeID ||
+				d.network.Index != network.Index || !d.network.Vsock || d.run == oldRun ||
+				!d.input.Rewind || d.input.Mem != "" || d.input.State != filepath.Join(matDir, "snapshot.state") {
+				t.Fatalf("hybrid diff did not replace the native run in place: driver=%+v input=%+v", d, d.input)
+			}
+			if d.sock != filepath.Join(f.vmDirByNativeID(nativeID), firecracker.UFFDSocketName) ||
+				d.h != f.uffdHandler(nativeID) || f.uffdHandler(i.ID) != nil || !d.h.ActiveFor(run) {
+				t.Fatal("restored pager was not registered exclusively for the new native birth")
+			}
+			if now, err := os.Stat(f.netPathByNativeID(nativeID)); err != nil || !os.SameFile(record, now) {
+				t.Fatalf("rewind did not retain the physical network record: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(matDir, "snapshot.mem")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("hybrid diff materialized a private RAM file: %v", err)
+			}
+			registered, err := f.fcSuspensionRun(ctx, i)
+			fcMust(t, err)
+			if registered.PID != uint32(run.PID) || registered.StartTicks != run.StartTicks {
+				t.Fatalf("logical ledger did not register the replacement birth: %+v", registered)
+			}
+
+			if stage == "remove" {
+				fcMust(t, f.Remove(ctx, i))
+				assertAliasedRewindRemoved(t, f, source, i.ID, nativeID, network.Index)
+				if f.uffdHandler(nativeID) != nil {
+					t.Fatal("physical removal retained the pager")
+				}
+				d.checkNetworkCalls(t, 0)
+				return
+			}
+
+			// Fault the changed page through the real handler with a synthetic
+			// descriptor. The copy ioctl must fail after reading overlay RAM.
+			var event [32]byte
+			event[0] = firecracker.UFFD_EVENT_PAGEFAULT
+			binary.NativeEndian.PutUint64(event[16:], fcUFFDAddr+fcSparsePageSize)
+			_, err = unix.Write(d.peer, event[:])
+			fcMust(t, err)
+			select {
+			case got := <-d.fenced:
+				if got != (fcUFFDFence{nativeID, network.Index, run}) {
+					t.Fatalf("pager targeted the wrong birth: %+v", got)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("pager did not attempt a guarded kill")
+			}
+			fcMust(t, f.waitUFFDFence(ctx, nativeID))
+			if !errors.Is(d.h.Err(), unix.ENOTTY) || d.h.Stats().CopyIoctls != 1 {
+				t.Fatalf("pager did not reach the overlay page copy: %v %+v", d.h.Err(), d.h.Stats())
+			}
+			n := f.w.resources
+			var phase string
+			fcMust(t, n.db.QueryRow("SELECT phase FROM resident WHERE sid=?", i.ID).Scan(&phase))
+			if phase != "unknown" || !n.NativeCustodyUnknown(i.ID) || n.NativeCustodyUnknown(nativeID) {
+				t.Fatalf("pager failure did not fence the logical resident: phase=%q", phase)
+			}
+			if err := f.Remove(ctx, i); !IsIndeterminateCustody(err) || d.removed != 0 || d.process == nil {
+				t.Fatalf("normal removal bypassed the logical resident fence: err=%v slot=%d alive=%v", err, d.removed, d.process != nil)
+			}
+			d.checkNetworkCalls(t, 0)
+		})
 	}
 }
 

@@ -127,7 +127,7 @@ func (a *Agent) isVolatileAfterBoot(ctx context.Context, id string, i core.Insta
 	return true, ctx.Err()
 }
 
-func (a *Agent) recoverBootIDChange(ctx context.Context, current string) error {
+func (a *Agent) recoverBootIDChange(ctx context.Context, current string, protected map[string]bool) error {
 	ids, err := a.volatileBindingIDs(ctx)
 	if err != nil {
 		return err
@@ -136,6 +136,11 @@ func (a *Agent) recoverBootIDChange(ctx context.Context, current string) error {
 	// a failed binding retryable until its lease, native state and artifacts
 	// have all been cleaned; do not retire it just because the VM is gone.
 	for _, id := range ids {
+		// Let the normal witness and rewind paths preserve or recover
+		// pending work. Boot retirement would settle it as failed instead.
+		if protected[id] {
+			continue
+		}
 		i, phase, err := a.journal.instanceContext(ctx, id)
 		if err != nil {
 			return err
@@ -197,7 +202,7 @@ func (a *Agent) reclaimBootBinding(ctx context.Context, i core.Instance, remover
 		if err := a.engine.Remove(remove, i); err != nil {
 			return err
 		}
-		if err := a.purgeSteps(ctx, i.ID); err != nil {
+		if err := a.rewind.PurgeSandbox(ctx, i.ID); err != nil {
 			return err
 		}
 		if err := a.removeSuspensionArtifacts(ctx, i.ID); err != nil {

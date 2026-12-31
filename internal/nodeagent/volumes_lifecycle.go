@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -84,6 +83,7 @@ type liveVolumeEngine interface {
 type volumeBinding struct {
 	volumes.Attachment
 	staged             *volumes.StagedVolume
+	stageID            string // Nonempty only for a claimed physical staging directory.
 	pending, committed volumes.ObjectManifestRef
 	slot               int
 	detached           bool // Host I/O has stopped; only publication/lease cleanup remains.
@@ -275,12 +275,6 @@ func ValidateVolumeMounts(specs []VolumeAttachmentRequest) ([]volumes.VolumeMoun
 	return volumes.ValidateVolumeMounts(mounts[:len(specs)])
 }
 
-const volumeStageDirectory = "staged-volumes"
-
-func (a *Agent) volumeStageDir(id string) string {
-	return filepath.Join(a.cfg.StateDir, volumeStageDirectory, id)
-}
-
 // The catalog's insertion order describes legacy boot sets but cannot encode
 // holes. Bind each slot to a specific lease in the node's private journal.
 type volumePosition struct {
@@ -447,7 +441,7 @@ func (a *Agent) reclaimAbortedVolumes(ctx context.Context, id string, set *sandb
 	}
 	if len(set.bindings) == 0 {
 		// Startup sweeps any remaining orphan images after recovering all leases.
-		_ = os.Remove(a.volumeStageDir(id))
+		_ = a.removeVolumeStageDirs(ctx, id)
 	}
 	return nil
 }
@@ -458,13 +452,13 @@ func (a *Agent) noVolumeRecoveryState(ctx context.Context) bool {
 	var retained bool
 	err := a.journal.reader().QueryRowContext(ctx, `SELECT
 		EXISTS(SELECT 1 FROM bindings WHERE kind='instance' AND phase NOT IN ('removed','cancelled'))
-		OR EXISTS(SELECT 1 FROM authority WHERE key GLOB 'volume-slots:*')`).Scan(&retained)
+		OR EXISTS(SELECT 1 FROM authority WHERE key GLOB 'volume-slots:*' OR key GLOB 'volume-stage-owner:*')`).Scan(&retained)
 	return err == nil && !retained && a.proveEmptyStagingDir(ctx, volumeStageDirectory) == nil
 }
 
 // recoverVolumes runs before serving or reconciling operations. The leases
 // identify the exact staged files, including suspended and sparse bindings.
-func (a *Agent) recoverVolumes(ctx context.Context) error {
+func (a *Agent) recoverVolumes(ctx context.Context, protected map[string]bool) error {
 	manager := a.volumeMgr
 	if manager == nil {
 		return nil
@@ -486,15 +480,30 @@ func (a *Agent) recoverVolumes(ctx context.Context) error {
 		}
 		return err
 	}
-	for _, lease := range leases {
-		if err := volumes.ValidateSandboxID(lease.SandboxID); err != nil {
+	claims, err := a.volumeStageClaims(ctx)
+	if err != nil {
+		return err
+	}
+	stagedLeases := leases
+	projected := false
+	for n, lease := range leases {
+		sid := lease.SandboxID
+		if err := volumes.ValidateSandboxID(sid); err != nil {
 			return err
 		}
-		b := volumeBinding{Attachment: lease}
+		stageID, err := claims.stageID(lease)
+		if err != nil {
+			return err
+		}
+		physical := cmp.Or(stageID, sid)
+		if !a.volumeStageOwnedBy(sid, physical) || physical == sid && claims.byPhysical[sid].SandboxID != "" {
+			return fmt.Errorf("recover volume stage for %s: %w", sid, volumes.ErrPreconditionFailed)
+		}
+		b := volumeBinding{Attachment: lease, stageID: stageID}
 		if lease.State != volumes.AttachmentStateSuspendedBound {
 			err = a.retryStartupVolumeCatalog(ctx, func(attempt context.Context) error {
 				var err error
-				b.staged, err = manager.RecoverStage(attempt, lease, a.volumeStageDir(lease.SandboxID))
+				b.staged, err = manager.RecoverStage(attempt, lease, a.volumeStageDir(physical))
 				return err
 			})
 			if err != nil {
@@ -505,6 +514,13 @@ func (a *Agent) recoverVolumes(ctx context.Context) error {
 		set.manager = manager
 		set.bindings = append(set.bindings, b)
 		unlock()
+		if stageID != "" {
+			if !projected {
+				stagedLeases = slices.Clone(leases)
+				projected = true
+			}
+			stagedLeases[n].SandboxID = physical // Filesystem inventory only; never passed to the catalog.
+		}
 	}
 
 	// Renew now, not half a lease from now: time spent offline still counts.
@@ -538,7 +554,7 @@ func (a *Agent) recoverVolumes(ctx context.Context) error {
 			continue
 		}
 		entry.summary = set.summary()
-		if a.rebootDetected {
+		if a.rebootDetected && !protected[id] {
 			dead, err := a.bootVolatile(ctx, id)
 			if err != nil {
 				return err
@@ -552,10 +568,10 @@ func (a *Agent) recoverVolumes(ctx context.Context) error {
 		}
 		a.scheduleVolumeRenewal(id, set)
 	}
-	if err := volumes.DiscardOrphanStages(ctx, filepath.Join(a.cfg.StateDir, volumeStageDirectory), leases, a.proveVolumeSandboxStopped); err != nil {
+	if err := a.sweepVolumeStages(ctx, claims, stagedLeases); err != nil {
 		return err
 	}
-	return a.recoverVolumeQuota()
+	return a.recoverVolumeQuota(claims)
 }
 
 // Use the native liveness check rather than journal phase or absence of a
@@ -588,20 +604,43 @@ func (a *Agent) discardFencedVolumeOrphans(ctx context.Context, id string) error
 	}
 	set, unlock := a.lockVolumes(id)
 	defer unlock()
+	claims, err := a.volumeStageClaims(ctx)
+	if err != nil {
+		return err
+	}
 	leases := make([]volumes.Attachment, 0, len(set.bindings))
 	for _, b := range set.bindings {
 		if b.FenceToken != 0 {
-			leases = append(leases, b.Attachment)
+			lease := b.Attachment
+			lease.SandboxID = cmp.Or(b.stageID, id)
+			leases = append(leases, lease)
 		}
 	}
-	root := filepath.Join(a.cfg.StateDir, volumeStageDirectory)
-	if err := volumes.DiscardSandboxOrphanStages(ctx, root, id, leases); err != nil {
-		return err
+	root := a.volumeStageRoot()
+	if claims.byPhysical[id].SandboxID == "" && a.volumeStageOwnedBy(id, id) {
+		if err := volumes.DiscardSandboxOrphanStages(ctx, root, id, leases); err != nil {
+			return err
+		}
+	}
+	for _, physical := range claims.byOwner[id] {
+		if !a.volumeStageOwnedBy(id, physical) {
+			return volumes.ErrPreconditionFailed
+		}
+		if a.liveVolumeStageID(id) != physical {
+			// The guarded proof can retire this alias. If the worker no
+			// longer resolves it, check the recorded physical ID itself.
+			if err := a.proveVolumeSandboxStopped(ctx, physical); err != nil {
+				return err
+			}
+		}
+		if err := volumes.DiscardSandboxOrphanStages(ctx, root, physical, leases); err != nil {
+			return err
+		}
 	}
 	if len(leases) != 0 {
 		return nil // releaseStoppedVolumes handles the retained leases.
 	}
-	if err := os.Remove(a.volumeStageDir(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := a.removeOwnedVolumeStageDirs(ctx, id, claims); err != nil {
 		return err
 	}
 	return a.releaseVolumeQuota(id)
@@ -621,9 +660,9 @@ func (a *Agent) closeVolumeStages() error {
 	return result
 }
 
-// Return the reservation even on staging failure. A live attachment stays
-// in the attaching state until both the monitor and the guest acknowledge it.
-func (set *sandboxVolumes) prepare(ctx context.Context, id, node, dir string, mount volumes.VolumeMountSpec, slot int) (volumeBinding, error) {
+// A live attachment stays attaching until both the monitor and the guest
+// acknowledge it. Staging failure still leaves a reservation to roll back.
+func (set *sandboxVolumes) beginAttach(ctx context.Context, id, node string, mount volumes.VolumeMountSpec, slot int) (volumeBinding, error) {
 	_, lease, err := set.manager.BeginAttach(ctx, volumes.AttachSpec{
 		VolumeID: mount.VolumeID, SandboxID: id, NodeID: node, MountPath: mount.MountPath,
 		ReadOnly: mount.ReadOnly, LeaseTTL: volumes.MaxLeaseTTL,
@@ -631,9 +670,13 @@ func (set *sandboxVolumes) prepare(ctx context.Context, id, node, dir string, mo
 	if err != nil {
 		return volumeBinding{}, err
 	}
-	b := volumeBinding{Attachment: lease, slot: slot}
-	b.staged, err = set.manager.Stage(ctx, b.VolumeID, b.FenceToken, dir)
-	return b, err
+	return volumeBinding{Attachment: lease, slot: slot}, nil
+}
+
+func (b *volumeBinding) stage(ctx context.Context, manager *volumes.Manager, dir string) error {
+	var err error
+	b.staged, err = manager.Stage(ctx, b.VolumeID, b.FenceToken, dir)
+	return err
 }
 
 func (b *volumeBinding) confirm(ctx context.Context, manager *volumes.Manager) error {
@@ -670,13 +713,16 @@ func (a *Agent) AttachSandboxVolumes(ctx context.Context, id string, specs []Vol
 	if len(set.bindings) != 0 || set.cleanupPending {
 		return nil, volumes.ErrVolumeBusy
 	}
-	dir := a.volumeStageDir(id)
-	if err := protectedDir(dir); err != nil {
+	dir, err := a.createVolumeStageDir(ctx, id, id)
+	if err != nil {
 		return nil, err
 	}
 	*set = sandboxVolumes{manager: manager, bindings: make([]volumeBinding, 0, len(mounts))}
 	for slot, mount := range mounts {
-		b, err := set.prepare(ctx, id, a.cfg.ID, dir, mount, slot)
+		b, err := set.beginAttach(ctx, id, a.cfg.ID, mount, slot)
+		if err == nil {
+			err = b.stage(ctx, manager, dir)
+		}
 		if err == nil {
 			err = b.confirm(ctx, manager)
 		}
@@ -688,7 +734,7 @@ func (a *Agent) AttachSandboxVolumes(ctx context.Context, id string, specs []Vol
 			cleanup := a.releaseBindings(rollback, set, volumeRelease{abort: true}, nil)
 			if cleanup == nil {
 				set.bindings = nil
-				_ = os.Remove(dir)
+				_ = a.removeEmptyVolumeStageDir(id, false)
 			} else {
 				set.bindings = slices.DeleteFunc(set.bindings, func(b volumeBinding) bool { return b.FenceToken == 0 })
 				for n := range set.bindings {
@@ -860,16 +906,34 @@ func (a *Agent) attachSandboxVolume(ctx context.Context, req LiveVolumeAttachReq
 		if slot >= op.maxSlots {
 			return volumes.ErrVolumeBusy
 		}
-		dir := a.volumeStageDir(id)
-		if err := protectedDir(dir); err != nil {
-			return err
+		physical := a.liveVolumeStageID(id)
+		if physical != id && !validPhysicalVolumeStageID(physical) {
+			return volumes.ErrPreconditionFailed
 		}
-		b, err := set.prepare(ctx, id, a.cfg.ID, dir, mount, slot)
-		if b.FenceToken == 0 {
-			if len(set.bindings) == 0 {
-				_ = os.Remove(dir)
+		var dir string
+		if physical == id {
+			var err error
+			dir, err = a.createVolumeStageDir(ctx, id, id)
+			if err != nil {
+				return err
+			}
+		}
+		b, err := set.beginAttach(ctx, id, a.cfg.ID, mount, slot)
+		if err != nil {
+			if physical == id && len(set.bindings) == 0 {
+				_ = a.removeEmptyVolumeStageDir(id, false)
 			}
 			return err
+		}
+		if physical != id {
+			err = a.claimVolumeStage(ctx, physical, set, b.Attachment)
+			if err == nil {
+				b.stageID = physical
+				dir, err = a.createVolumeStageDir(ctx, id, physical)
+			}
+		}
+		if err == nil {
+			err = b.stage(ctx, set.manager, dir)
 		}
 		set.bindings = slices.Insert(set.bindings, slot, b)
 		binding := &set.bindings[slot]
@@ -1198,7 +1262,7 @@ func (a *Agent) finishVolumeSetCleanup(cleanup context.Context, id string, set *
 		return err
 	}
 	if len(set.bindings) == 0 {
-		if err := os.Remove(a.volumeStageDir(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := a.removeVolumeStageDirs(cleanup, id); err != nil {
 			return err
 		}
 	}
@@ -1246,10 +1310,6 @@ func (a *Agent) resumeVolumes(ctx context.Context, id string) (context.Context, 
 	if len(set.bindings) == 0 {
 		return ctx, nil
 	}
-	dir := a.volumeStageDir(id)
-	if err := protectedDir(dir); err != nil {
-		return ctx, err
-	}
 	var size int64
 	for n := range set.bindings {
 		size += set.bindings[n].committed.SizeBytes
@@ -1261,7 +1321,11 @@ func (a *Agent) resumeVolumes(ctx context.Context, id string) (context.Context, 
 	}
 	for n := range set.bindings {
 		b := &set.bindings[n]
-		if err := a.stageResumedVolume(ctx, set.manager, b, b.committed, dir); err != nil {
+		dir, err := a.createVolumeStageDir(ctx, id, cmp.Or(b.stageID, id))
+		if err == nil {
+			err = a.stageResumedVolume(ctx, set.manager, b, b.committed, dir)
+		}
+		if err != nil {
 			rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			cleanup := a.releaseBindings(rollback, set, volumeRelease{suspend: true, abort: true}, nil)
 			cancel()

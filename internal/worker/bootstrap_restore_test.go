@@ -177,7 +177,7 @@ func TestFCRestoreContinuationThawBoundary(t *testing.T) {
 			frozen := string(fcBytes(t, filepath.Join(g.cfg.CgroupRoot, "user/cgroup.freeze")))
 			if mode == "running" {
 				fcMust(t, err)
-				run, err := f.fcSuspensionRun(i)
+				run, err := f.fcSuspensionRun(t.Context(), i)
 				fcMust(t, err)
 				if posts.Load() != 1 || frozen != "0" || record.Phase != "running" || record.Run != run {
 					t.Fatalf("continuation posts=%d frozen=%s witness=%+v", posts.Load(), frozen, record)

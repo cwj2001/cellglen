@@ -365,6 +365,42 @@ func TestLiveLogsDiscardReadAcrossReplacement(t *testing.T) {
 	}
 }
 
+func TestFirecrackerAliasedDiagnosticsCombinePhysicalAndLogicalEvidence(t *testing.T) {
+	claim, run, child := runtimeCPURetirementClaim(t, false)
+	fcMust(t, claim.Finish(true, true))
+	f := &Firecracker{jailStateDir: t.TempDir(), w: &Worker{resources: claim.node, config: Config{Home: run.Receipt().Spec.Home}}}
+	const nativeID = "sb-33333333333333333333333333333333"
+	bindTestAlias(t, f, claim.sid, nativeID)
+	dir := filepath.Join(f.jailStateDir, "vms", nativeID)
+	fcMust(t, os.MkdirAll(dir, 0700))
+	path := filepath.Join(dir, "serial.log")
+	runtimeCPUTestWrite(t, dir, "serial.log", "kernel panic\n")
+	file, err := os.Open(path)
+	fcMust(t, err)
+	fcMust(t, firecracker.RecordVMExit(file, unix.WaitStatus(unix.SIGKILL), time.Now()))
+	fcMust(t, file.Close())
+	runtimeCPUTestWrite(t, child, "memory.events", "oom 1\noom_kill 1\n")
+
+	exit := f.readVMExitMetadata(t.Context(), claim.sid)
+	if exit == nil || exit.Signal != 9 || !exit.OOMKilled {
+		t.Fatalf("exit metadata failed to combine physical wait status and logical cgroup: %+v", exit)
+	}
+	got := f.SandboxLogs(t.Context(), claim.sid)
+	if got.SandboxID != claim.sid || got.Exit == nil || got.Exit.Signal != 9 ||
+		!got.Exit.OOMKilled || !slices.Equal(got.SerialTail, []string{"kernel panic"}) {
+		t.Fatalf("wrong live diagnostics: %+v", got)
+	}
+	f.diagnostics.record(t.Context(), f.readVMLogs(t.Context(), claim.sid, true), true)
+	fcMust(t, os.Remove(path))
+	saved := f.TerminalSandboxLogs(claim.sid)
+	if saved.SandboxID != claim.sid || saved.Exit == nil || !saved.Exit.OOMKilled || !slices.Equal(saved.SerialTail, got.SerialTail) {
+		t.Fatalf("terminal logs weren't retained under the logical ID: %+v", saved)
+	}
+	if native := f.TerminalSandboxLogs(nativeID); native.Exit != nil || len(native.SerialTail) != 0 {
+		t.Fatalf("terminal diagnostics were keyed under the native ID: %+v", native)
+	}
+}
+
 func TestWorkloadOOMKillCountPinnedRoot(t *testing.T) {
 	root, path, id := runtimeCPUTestRoot(t)
 	n := &NodeResources{}

@@ -13,6 +13,7 @@ import (
 	"io"
 	"log"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/sharedfs"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
@@ -40,7 +42,7 @@ func fcUFFDFDCount(t *testing.T) int {
 }
 
 func (f *Firecracker) startUFFD(id string, backing firecracker.UFFDBacking) (*firecracker.UFFDHandler, string, error) {
-	return f.listenUFFD(id, backing, firecracker.UFFDOptions{})
+	return f.listenUFFD(id, id, backing, firecracker.UFFDOptions{})
 }
 
 func fcUFFDAttach(t *testing.T, h *firecracker.UFFDHandler, fd int, addr, size uint64) {
@@ -2498,6 +2500,148 @@ func TestFCCaptureHibernationRetainsOrdinaryUFFDWakeOrder(t *testing.T) {
 		t.Fatalf("FCSDC1 physical order %v, want %v", got, want)
 	}
 	fcCheckChunkBatches(t, out, cycle.ram)
+}
+
+// Hold an admitted shared filesystem stream open at the point StopSandbox
+// revokes its transport, after the server has begun shutting down.
+type fcUFFDShutdownConn struct {
+	net.Conn
+	reading  chan struct{}
+	closing  chan struct{}
+	resume   <-chan struct{}
+	readOnce sync.Once
+	stopOnce sync.Once
+}
+
+func (c *fcUFFDShutdownConn) Read(p []byte) (int, error) {
+	c.readOnce.Do(func() { close(c.reading) })
+	return c.Conn.Read(p)
+}
+
+func (c *fcUFFDShutdownConn) Close() error {
+	c.stopOnce.Do(func() { close(c.closing) })
+	<-c.resume
+	return c.Conn.Close()
+}
+
+func TestFCUFFDRetirementDoesNotBlockOtherIDs(t *testing.T) {
+	f, _, i, _ := fcSuspensionFixture(t)
+	const nativeID = "sb-55555555555555555555555555555555"
+	bindTestAlias(t, f, i.ID, nativeID)
+	fcMust(t, f.ReloadSharedFS(sharedfs.Config{Enabled: true,
+		Exports: []sharedfs.ExportConfig{sharedfs.DefaultExportConfig("docs", t.TempDir())},
+	}))
+	defer f.CloseSharedFS()
+	defer f.CloseUFFD()
+
+	mem := filepath.Join(t.TempDir(), "snapshot.mem")
+	fcSparseDisk(t, mem, fcSparsePageSize)
+	listen := func(id, sid string) (*firecracker.UFFDHandler, error) {
+		b, err := fcBuildSparseMemBacking(mem)
+		if err != nil {
+			return nil, err
+		}
+		h, _, err := f.listenUFFD(id, sid, b, firecracker.UFFDOptions{})
+		if err != nil {
+			err = errors.Join(err, b.Close())
+		}
+		return h, err
+	}
+	h, err := listen(nativeID, i.ID)
+	fcMust(t, err)
+	path, err := f.SharedFSUDSPath(i.ID)
+	fcMust(t, err)
+	mounts := []firecracker.SharedDirMountSpec{{Name: "docs", GuestPath: "/mnt/shared", ReadOnly: true}}
+	server, err := f.sharedFS.Load().ServeSandbox(t.Context(), i.ID, path, mounts)
+	fcMust(t, err)
+
+	peer, client := net.Pipe()
+	defer client.Close()
+	resume := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	conn := &fcUFFDShutdownConn{Conn: peer, reading: make(chan struct{}), closing: make(chan struct{}), resume: resume}
+	go server.ServeConn(conn)
+	wait := func(done <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("waiting for %s", what)
+		}
+	}
+	await := func(done <-chan error, what string) {
+		t.Helper()
+		select {
+		case err := <-done:
+			fcMust(t, err)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("waiting for %s", what)
+		}
+	}
+	wait(conn.reading, "the admitted shared filesystem stream")
+	fcMust(t, h.Close())
+	forgotten := make(chan bool, 1)
+	go func() { forgotten <- f.forgetUFFD(nativeID, h) }()
+	wait(conn.closing, "shared filesystem shutdown")
+
+	registered := make(chan error, 1)
+	var unrelated *firecracker.UFFDHandler
+	go func() {
+		var err error
+		unrelated, err = listen("unrelated", "unrelated")
+		registered <- err
+	}()
+	await(registered, "an unrelated pager registration during shared filesystem shutdown")
+
+	closedAll := make(chan error, 1)
+	go func() { closedAll <- f.CloseUFFD() }()
+	wait(unrelated.Done(), "close-all to retire the unrelated pager")
+	closedOne := make(chan error, 1)
+	go func() { closedOne <- f.closeUFFD(nativeID) }()
+
+	checked := make(chan error, 1)
+	go func() {
+		if _, err := listen(nativeID, i.ID); err == nil {
+			checked <- errors.New("reused the native ID while its old shared filesystem was stopping")
+			return
+		}
+		if f.forgetUFFD(nativeID, h) || f.uffdRemovalReady(nativeID) {
+			checked <- errors.New("retiring pager lost its exclusive shutdown guard")
+			return
+		}
+		killErr := errors.New("ordinary kill ran during pager retirement")
+		if err := f.dispatchVMRemoval(i.ID, func() error { return killErr }); !errors.Is(err, errIndeterminateCustody) {
+			checked <- fmt.Errorf("dispatch during pager retirement: %v", err)
+			return
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := f.waitUFFDFence(ctx, nativeID); !errors.Is(err, context.Canceled) || !errors.Is(err, errIndeterminateCustody) {
+			checked <- fmt.Errorf("fence wait ignored retirement: %v", err)
+			return
+		}
+		checked <- nil
+	}()
+	await(checked, "same-ID checks during retirement")
+
+	unblock()
+	select {
+	case ok := <-forgotten:
+		if !ok {
+			t.Fatal("the original pager did not finish retirement")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("pager did not finish retirement after shared filesystem shutdown")
+	}
+	await(closedOne, "the same-ID close")
+	await(closedAll, "close-all")
+	replacement, err := listen(nativeID, i.ID)
+	fcMust(t, err)
+	fcMust(t, f.startSharedFSForVM(t.Context(), i.ID, mounts))
+	if f.forgetUFFD(nativeID, h) || f.uffdHandler(nativeID) != replacement || !f.sharedFSActive(i.ID) {
+		t.Fatal("stale retirement disturbed the replacement pager or listener")
+	}
 }
 
 func TestFCUFFDCloseAll(t *testing.T) {

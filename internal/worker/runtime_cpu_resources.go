@@ -216,7 +216,11 @@ func (n *NodeResources) prepareRuntimeCPUPolicy(tx *sql.Tx) error {
 	if err := tx.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name='runtime_cpu_run'").Scan(&cpuTables); err != nil {
 		return err
 	}
-	if residents != 0 || cpuTables != 0 {
+	retained, err := retainedNativeCustody(tx)
+	if err != nil {
+		return err
+	}
+	if residents != 0 || cpuTables != 0 || retained {
 		return errors.New("runtimeCPU enrollment requires an explicitly drained legacy pool with no CPU custody")
 	}
 	mode := string(n.cfg.MemoryPolicy)
@@ -492,7 +496,12 @@ func (n *NodeResources) readRuntimeCPURunContext(ctx context.Context, sid string
 	if err != nil {
 		return record, err
 	}
-	return n.decodeRuntimeCPURun(record, residentOwner)
+	record, err = n.decodeRuntimeCPURun(record, residentOwner)
+	if err != nil {
+		// A successfully read but invalid receipt contradicts the pinned run.
+		return record, nativeProofMismatch(err.Error())
+	}
+	return record, nil
 }
 
 func (n *NodeResources) decodeRuntimeCPURun(record runtimeCPUResourceRun, residentOwner string) (runtimeCPUResourceRun, error) {
