@@ -1,0 +1,21 @@
+README.md
+  s_7327e041682dbd::t_ad98ffc37cd9e7 131
+docs/operations/console.md
+  s_7327e041682dbd::t_87a112e342e08b 10,33,39,44-47,71-85
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d1cb51f1b8474e30db76fd4295020dd9af8bea7f",
+  "prompts": {},
+  "sessions": {
+    "s_7327e041682dbd": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "31490a07-4804-4184-bcdc-4fed27b66d1d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
