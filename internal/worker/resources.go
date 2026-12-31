@@ -209,6 +209,7 @@ type startingRun struct {
 	identity   RunIdentity
 	executable string
 	runtimeCPU *RuntimeCPURun
+	claimCPU   int64
 }
 type executableIdentity struct{ device, inode uint64 }
 type resourceWaiter struct {
@@ -1975,7 +1976,7 @@ func (c *StartupClaim) Register(run RunIdentity, executable string) error {
 	// The per-claim operation lock and reserved identity remain held through
 	// validation and commit. No other caller can finish this claim or use run.
 	if err == nil {
-		n.starting[c.sid] = &startingRun{identity: run, executable: executable, runtimeCPU: ownedRun}
+		n.starting[c.sid] = &startingRun{identity: run, executable: executable, runtimeCPU: ownedRun, claimCPU: c.cpu}
 	} else {
 		delete(n.startingIdentities, run)
 		if err != errRunExitedBeforeRegister {

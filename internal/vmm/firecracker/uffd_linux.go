@@ -1188,7 +1188,8 @@ func (p *uffdPoller) readWorker(l *uffdSession, remote bool) {
 	for {
 		err := l.readDemand(remote)
 		p.mu.Lock()
-		if p.sessions[l.id] == l {
+		attached := p.sessions[l.id] == l
+		if attached {
 			p.completed[l] = err
 			p.signal()
 		} else {
@@ -1201,6 +1202,10 @@ func (p *uffdPoller) readWorker(l *uffdSession, remote bool) {
 			*workers--
 			if !remote {
 				p.localWorkersActive.Store(int32(*workers))
+				if *workers == 0 && !attached && len(p.sessions) != 0 {
+					// This completion did not wake the shard to resume prefill.
+					p.signal()
+				}
 			}
 			p.mu.Unlock()
 			return
@@ -1251,16 +1256,12 @@ func (p *uffdPoller) run() {
 		if yielded || prefillYield {
 			ms = 0 // Give arriving faults priority before any more speculative work.
 		}
-		var n int
-		var err error
-		if ms != 0 && len(p.prefilling) != 0 && len(p.retries) == 0 && UFFDDemandActive() {
-			n, err = p.waitPrefill(events[:], ms)
-		} else {
-			if ms != 0 && (len(p.retries) != 0 || len(p.prefilling) != 0) {
-				ms = 1 // Back off on EAGAIN without delaying new input.
-			}
-			n, err = unix.EpollWait(p.epollFD, events[:], ms)
+		// Local read completion wakes the shard. Only back off when there
+		// is retry work or prefill can make progress without a new event.
+		if ms != 0 && (len(p.retries) != 0 || len(p.prefilling) != 0 && p.localWorkersActive.Load() == 0) {
+			ms = 1 // Back off on EAGAIN without delaying new input.
 		}
+		n, err := unix.EpollWait(p.epollFD, events[:], ms)
 		if err == unix.EINTR {
 			continue
 		}
@@ -1347,8 +1348,11 @@ func (p *uffdPoller) run() {
 				l.stopPrefill()
 				continue
 			}
-			if l.hasPending() || p.localWorkersActive.Load() != 0 || UFFDDemandActive() {
+			if p.localWorkersActive.Load() != 0 {
 				break
+			}
+			if l.hasPending() {
+				continue
 			}
 			if n != 0 {
 				prefillYield = true

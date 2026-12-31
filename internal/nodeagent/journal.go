@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -35,6 +36,8 @@ type journal struct {
 	db      *sql.DB
 	readDB  *sql.DB
 	batcher worker.SQLiteBatcher
+	// Shared with admission's WAL view. Once set, even rollback or GC cannot clear it.
+	importsMayExist *atomic.Bool
 	// Agent.mu protects the interval between reservation and durable admission.
 	admittingKeys   map[string]journalAdmission
 	admittingIDs    map[string]chan struct{}
@@ -150,6 +153,9 @@ func (j *journal) connectHook(conn *sqlite3.SQLiteConn) error {
 	j.resetInstanceCache()
 	j.cacheMu.Unlock()
 	conn.RegisterUpdateHook(func(op int, _ string, table string, rowid int64) {
+		if table == "checkpoint_imports" {
+			j.latchCheckpointImports()
+		}
 		catalog := table == "bindings" || table == "deadlines"
 		// Direct peers have no binding_ports rows to invalidate on pruning.
 		ports := table == "binding_ports" || table == "bindings" && op == sqlite3.SQLITE_DELETE
@@ -191,8 +197,15 @@ func (j *journal) connectHook(conn *sqlite3.SQLiteConn) error {
 	return nil
 }
 
+func (j *journal) latchCheckpointImports() {
+	if j.importsMayExist != nil {
+		j.importsMayExist.Store(true)
+	}
+}
+
 // Caller holds cacheMu exclusively.
 func (j *journal) resetInstanceCache() {
+	j.latchCheckpointImports()
 	j.cacheGen++
 	clear(j.byID)
 	clear(j.idByRowID)
@@ -409,6 +422,17 @@ func openJournal(c Config, pool string) (*journal, error) {
 	}
 	if initializeCheckpointJournal(db) != nil {
 		return abort()
+	}
+
+	// The initial connect hook has run. Start from committed state; any later
+	// connection or cache reset will conservatively set the latch.
+	var importsExist bool
+	if db.QueryRow("SELECT EXISTS(SELECT 1 FROM checkpoint_imports)").Scan(&importsExist) != nil {
+		return abort()
+	}
+	j.importsMayExist = &atomic.Bool{}
+	if importsExist {
+		j.latchCheckpointImports()
 	}
 
 	custody := journalCustodyFor(c, pool)

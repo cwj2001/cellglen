@@ -133,6 +133,14 @@ func run(ctx context.Context, argv []string, stdout, stderr io.Writer) error {
 	// never races a second wait loop for managed child exit statuses.
 	srv := envd.NewServer(cfg)
 	defer srv.Close()
+	if os.Getpid() == 1 {
+		if err := srv.ConfigureWorkloadCgroupProtection(); err != nil {
+			for _, ln := range listeners {
+				ln.Close()
+			}
+			return fmt.Errorf("configure guest workload cgroups: %w", err)
+		}
+	}
 
 	if opts.debug {
 		logger := log.New(stderr, "cellglen-envd: ", log.LstdFlags)

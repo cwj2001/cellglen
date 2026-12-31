@@ -52,6 +52,7 @@ func (r *numericResources) sample(now time.Time, starting map[string]*startingRu
 			c = r.old.runs[sid]
 			c.start = run.identity.StartTicks
 		}
+		c.claimCPU = run.claimCPU
 		c.user += r.guestTicks
 		c.guest += r.guestTicks
 		current.runs[sid] = c

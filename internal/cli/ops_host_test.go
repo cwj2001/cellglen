@@ -793,7 +793,7 @@ func newFakeHostEnv(t *testing.T, initDir string, uid int) (hostEnv, *fakeHostFS
 	}
 	loadHostInputs(t, fs, initDir, []string{"config/sandboxd.json", "config/vmm-helper.json", "config/cellglen-local.service"})
 	fs.files["/proc/meminfo"] = []byte("MemTotal: 8388608 kB\nSwapTotal: 4194304 kB\n")
-	for _, key := range []string{hardlinksSysctl, ipForwardSysctl, neighbor1Sysctl, neighbor2Sysctl, neighbor3Sysctl, conntrackSysctl} {
+	for _, key := range []string{hardlinksSysctl, ipForwardSysctl, neighbor1Sysctl, neighbor2Sysctl, neighbor3Sysctl, conntrackSysctl, inotifySysctl} {
 		fs.files[procSysctl(key)] = []byte("0\n")
 	}
 	for _, dir := range []string{"/", "/usr", "/usr/local", "/usr/local/bin"} {
@@ -920,10 +920,12 @@ func newFakeHostEnv(t *testing.T, initDir string, uid int) (hostEnv, *fakeHostFS
 			fs.policyLocked = true
 			return fakeHostUpdate{fs, path}, nil
 		},
-		replacePolicy:  fs.replacePolicy,
-		jailConfigPath: "/etc/cellglen/vmm-helper.json",
-		sysctlConfPath: hostSysctlConfPath,
-		systemdUnitDst: "/etc/systemd/system/cellglen-local.service",
+		replacePolicy:   fs.replacePolicy,
+		jailConfigPath:  "/etc/cellglen/vmm-helper.json",
+		sysctlConfPath:  hostSysctlConfPath,
+		kvmHaltPollPath: filepath.Join(initDir, "sys", "halt_poll_ns"),
+		kvmModprobePath: filepath.Join(initDir, "modprobe.d", "cellglen-kvm.conf"),
+		systemdUnitDst:  "/etc/systemd/system/cellglen-local.service",
 	}
 	return env, fs
 }
@@ -1404,6 +1406,85 @@ func TestBundledSystemdUnitUpgradeCompatibility(t *testing.T) {
 	}
 }
 
+func TestHostKVMHaltPoll(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "deploy")
+	var diag bytes.Buffer
+	if code := Run(t.Context(), []string{"init", "--dir", dir}, nil, io.Discard, &diag); code != 0 {
+		t.Fatalf("init: %s", &diag)
+	}
+
+	for _, tc := range []struct {
+		name, live, wantLive, status, code string
+		dry, unsafeConfig                  bool
+		readErr, writeErr                  error
+	}{
+		{name: "present", live: "200000\n", wantLive: "0\n", status: "applied"},
+		{name: "missing", status: "applied"},
+		{name: "dry run", dry: true, live: "200000\n", wantLive: "200000\n", status: "planned"},
+		{name: "unsafe persistent target", live: "200000\n", wantLive: "200000\n", unsafeConfig: true, status: "failed", code: "kvm_modprobe_install_failed"},
+		{name: "live read denied", readErr: os.ErrPermission, status: "failed", code: "kvm_halt_poll_apply_failed"},
+		{name: "live write denied", live: "200000\n", wantLive: "200000\n", writeErr: os.ErrPermission, status: "failed", code: "kvm_halt_poll_apply_failed"},
+		{name: "module unloads before write", live: "200000\n", writeErr: os.ErrNotExist, status: "applied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, fs := newFakeHostEnv(t, dir, 0)
+			if tc.live != "" {
+				fs.files[env.kvmHaltPollPath] = []byte(tc.live)
+			}
+			if tc.unsafeConfig {
+				fs.metas[env.kvmModprobePath] = fileMeta{Exists: true, IsLink: true}
+			}
+			readFile := env.readFile
+			env.readFile = func(path string) ([]byte, error) {
+				if path == env.kvmHaltPollPath {
+					if tc.dry {
+						t.Fatal("dry run accessed live KVM state")
+					}
+					if tc.readErr != nil {
+						return nil, tc.readErr
+					}
+				}
+				return readFile(path)
+			}
+			writeFile := env.writeFile
+			env.writeFile = func(path string, data []byte, mode os.FileMode) error {
+				if tc.dry {
+					t.Fatal("dry run attempted a write")
+				}
+				if path == env.kvmHaltPollPath && tc.writeErr != nil {
+					if errors.Is(tc.writeErr, os.ErrNotExist) {
+						delete(fs.files, path)
+					}
+					return tc.writeErr
+				}
+				return writeFile(path, data, mode)
+			}
+
+			var res hostSetupResult
+			code, exit := installHostKVMHaltPoll(env, tc.dry, &res)
+			if code != tc.code || (exit != 0) != (tc.code != "") {
+				t.Fatalf("KVM tuning: code=%q exit=%d steps=%+v", code, exit, res.Steps)
+			}
+			hostStep(t, res, "kvm_halt_poll", tc.status)
+			if got := string(fs.files[env.kvmHaltPollPath]); got != tc.wantLive {
+				t.Errorf("live halt_poll_ns = %q, want %q", got, tc.wantLive)
+			}
+			if tc.dry || tc.unsafeConfig {
+				if _, exists := fs.files[env.kvmModprobePath]; exists {
+					t.Fatal("unexpected modprobe config")
+				}
+				return
+			}
+			if got := string(fs.files[env.kvmModprobePath]); got != "options kvm halt_poll_ns=0\n" {
+				t.Errorf("modprobe config = %q", got)
+			}
+			if m := fs.metas[env.kvmModprobePath]; !m.IsReg || m.UID != 0 || m.GID != 0 || m.Mode != 0644 {
+				t.Errorf("unsafe modprobe config: %+v", m)
+			}
+		})
+	}
+}
+
 func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	parent := t.TempDir()
 	_ = os.Chmod(parent, 0700)
@@ -1427,6 +1508,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	hostStep(t, dryRes, "helper_systemd_unit", "planned")
 	hostStep(t, dryRes, "systemd_unit", "planned")
 	hostStep(t, dryRes, "sysctl", "planned")
+	hostStep(t, dryRes, "kvm_halt_poll", "planned")
 	hostStep(t, dryRes, "host_boot_config", "planned")
 	if step := hostStep(t, dryRes, "udev_net_rules", "planned"); !strings.Contains(step.Command, udevNetRulesPath) || !strings.Contains(step.Command, "udevadm control --reload-rules") {
 		t.Fatalf("incomplete udev plan: %+v", step)
@@ -1459,6 +1541,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	if exit != 0 || code != "" || len(res.Steps) != len(dryRes.Steps) {
 		t.Fatalf("root host setup failed: exit=%d code=%s res=%+v", exit, code, res)
 	}
+	hostStep(t, res, "kvm_halt_poll", "applied")
 	sudoersContent := string(rootFS.files["/etc/sudoers.d/cellglen"])
 	if !strings.Contains(sudoersContent, "NOPASSWD: NOSETENV: /usr/local/bin/vmm-helper, !/usr/local/bin/vmm-helper boot-prepare, !/usr/local/bin/vmm-helper boot-prepare *\n") || !strings.Contains(sudoersContent, "!fqdn, !syslog, !pam_session, !use_pty") {
 		t.Fatalf("sudoers does not restrict the helper to non-boot preparation or lacks !fqdn/!use_pty: %q", sudoersContent)
@@ -2091,6 +2174,7 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 	if exit != 0 || code != "" || nodeRes.Role != "node-agent" || !nodeFS.metas[udevNetRulesPath].Exists {
 		t.Fatalf("node-agent host setup failed: exit=%d code=%s res=%+v", exit, code, nodeRes)
 	}
+	hostStep(t, nodeRes, "kvm_halt_poll", "applied")
 	if !nodeFS.metas["/etc/systemd/system/cellglen-vmm-helper.service"].Exists {
 		t.Fatal("cellglen-vmm-helper.service not installed on node-agent")
 	}
@@ -2118,6 +2202,7 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 
 	// 2. host setup on controller dir skips KVM steps and installs ONLY cellglen-controller.service!
 	ctrlHostEnv, ctrlFS := loadRoleFakeHost(ctrlDir, []string{"config/controller.json", "config/cellglen-controller.service"}, 0)
+	ctrlFS.files[ctrlHostEnv.kvmHaltPollPath] = []byte("200000\n")
 	ctrlRes, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
 		dir:            ctrlDir,
 		installSystemd: true,
@@ -2129,12 +2214,16 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 	if ctrlFS.metas[udevNetRulesPath].Exists || !ctrlFS.metas["/etc/systemd/system/cellglen-controller.service"].Exists || ctrlFS.metas["/etc/sudoers.d/cellglen"].Exists || ctrlFS.metas["/etc/systemd/system/cellglen-vmm-helper.service"].Exists {
 		t.Fatal("controller host setup should install controller unit and skip sudoers/KVM/helper-daemon unit")
 	}
+	if string(ctrlFS.files[ctrlHostEnv.kvmHaltPollPath]) != "200000\n" || ctrlFS.metas[ctrlHostEnv.kvmModprobePath].Exists {
+		t.Fatal("controller host setup must not tune KVM halt polling")
+	}
 	if strings.Contains(string(ctrlFS.files["/etc/systemd/system/cellglen-controller.service"]), "cellglen-vmm-helper.service") {
 		t.Fatal("controller unit must not depend on cellglen-vmm-helper.service")
 	}
 
 	// 3. host setup on data-gateway dir skips KVM steps and installs ONLY cellglen-data-gateway.service!
 	gwHostEnv, gwFS := loadRoleFakeHost(gwDir, []string{"config/data-gateway.json", "config/cellglen-data-gateway.service"}, 0)
+	gwFS.files[gwHostEnv.kvmHaltPollPath] = []byte("200000\n")
 	gwFS.padConfig(filepath.Join(gwDir, "config", "data-gateway.json"), 1536<<10)
 	gwRes, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
 		dir:            gwDir,
@@ -2146,6 +2235,9 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 	}
 	if gwFS.metas[udevNetRulesPath].Exists || !gwFS.metas["/etc/systemd/system/cellglen-data-gateway.service"].Exists || gwFS.metas["/etc/sudoers.d/cellglen"].Exists || gwFS.metas["/etc/systemd/system/cellglen-vmm-helper.service"].Exists {
 		t.Fatal("gateway host setup should install data-gateway unit and skip sudoers/KVM/helper-daemon unit")
+	}
+	if string(gwFS.files[gwHostEnv.kvmHaltPollPath]) != "200000\n" || gwFS.metas[gwHostEnv.kvmModprobePath].Exists {
+		t.Fatal("gateway host setup must not tune KVM halt polling")
 	}
 	if strings.Contains(string(gwFS.files["/etc/systemd/system/cellglen-data-gateway.service"]), "cellglen-vmm-helper.service") {
 		t.Fatal("data-gateway unit must not depend on cellglen-vmm-helper.service")

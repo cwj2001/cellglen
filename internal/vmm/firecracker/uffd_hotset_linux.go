@@ -27,7 +27,6 @@ var uffdDemand struct {
 	active atomic.Int32
 	mu     sync.Mutex
 	idle   chan struct{}
-	parked map[*uffdPoller]struct{} // only while blocked in epoll for local demand
 }
 
 func AcquireUFFDDemand() { uffdDemand.active.Add(1) }
@@ -38,10 +37,6 @@ func ReleaseUFFDDemand() {
 		if uffdDemand.idle != nil {
 			close(uffdDemand.idle)
 			uffdDemand.idle = nil
-		}
-		for p := range uffdDemand.parked {
-			p.signal()
-			delete(uffdDemand.parked, p)
 		}
 		uffdDemand.mu.Unlock()
 	}
@@ -76,28 +71,6 @@ func WaitUFFDDemandIdle(stop <-chan struct{}) bool {
 		case <-idle:
 		}
 	}
-}
-
-// waitPrefill sleeps on the existing eventfd until demand drains or another
-// event takes priority. The poller owns the fd through this call: it removes
-// itself under the broadcast lock before it can process any teardown.
-func (p *uffdPoller) waitPrefill(events []unix.EpollEvent, ms int) (int, error) {
-	uffdDemand.mu.Lock()
-	if !UFFDDemandActive() {
-		uffdDemand.mu.Unlock()
-		return unix.EpollWait(p.epollFD, events, 0)
-	}
-	if uffdDemand.parked == nil {
-		uffdDemand.parked = make(map[*uffdPoller]struct{})
-	}
-	uffdDemand.parked[p] = struct{}{}
-	uffdDemand.mu.Unlock()
-
-	n, err := unix.EpollWait(p.epollFD, events, ms)
-	uffdDemand.mu.Lock()
-	delete(uffdDemand.parked, p)
-	uffdDemand.mu.Unlock()
-	return n, err
 }
 
 // UFFDHotSpan maps a page-aligned interval of guest backing to the profile slab.
@@ -342,7 +315,7 @@ func (l *uffdSession) prefillTurn() (yield bool, err error) {
 	}
 	at := int64(span.SlabAt) + s.spanDone
 	data := s.profile.slab[at : at+n*page]
-	if s.sealed.Load() || l.closing.Load() || UFFDDemandActive() {
+	if s.sealed.Load() || l.closing.Load() || (l.poller != nil && l.poller.localWorkersActive.Load() != 0) {
 		return false, nil
 	}
 	l.stats.copyIoctls.Add(1)

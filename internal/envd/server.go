@@ -16,11 +16,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/http2"
@@ -241,14 +243,16 @@ func NewServer(cfg Config) *Server {
 }
 
 func (s *Server) pid1ReapLoop() {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGCHLD)
+	defer signal.Stop(sigCh)
 	for {
+		s.procs.reapOrphanedZombies()
 		select {
 		case <-s.reapStop:
 			return
-		case <-ticker.C:
-			s.procs.reapOrphanedZombies()
+		case <-sigCh:
+		case <-s.procs.reapWake:
 		}
 	}
 }

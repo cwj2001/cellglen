@@ -5,13 +5,16 @@ package envd
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -44,6 +47,7 @@ type FreezeResult struct {
 
 type cgroupManager struct {
 	root       string
+	protected  atomic.Bool
 	mu         sync.Mutex // TryLock enforces 503 on concurrent freeze/unfreeze
 	frozenDirs map[string]struct{}
 }
@@ -81,25 +85,108 @@ func (c *cgroupManager) ensureLegacyDirs() error {
 	return nil
 }
 
-// openCgroupFD opens the target cgroup directory for atomic CLONE_INTO_CGROUP placement.
-// Returns fd=-1 if cgroup v2 placement is unavailable (e.g. non-root test host).
-func (c *cgroupManager) openCgroupFD(kind cgroupKind) (int, string, func()) {
+// ConfigureWorkloadCgroupProtection configures the guest's cgroup v2 root
+// before PID 1 serves requests. envd itself stays in the root cgroup.
+func (s *Server) ConfigureWorkloadCgroupProtection() error {
+	c := s.cgroups
+	var fs unix.Statfs_t
+	if unix.Statfs(c.root, &fs) != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC {
+		return nil
+	}
+	if err := c.configureWorkloadLimits("/proc/sys/kernel"); err != nil {
+		return err
+	}
+	c.protected.Store(true)
+	return nil
+}
+
+func (c *cgroupManager) configureWorkloadLimits(kernelDir string) error {
+	if err := c.ensureLegacyDirs(); err != nil {
+		return err
+	}
+	// Minimal kernels may expose only one controller. Enable them separately.
+	control := filepath.Join(c.root, "cgroup.subtree_control")
+	enable := func(controller string) (bool, error) {
+		err := os.WriteFile(control, []byte(controller), 0o644)
+		if errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.EROFS) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	set := func(kind cgroupKind, file string, value int) error {
+		return os.WriteFile(filepath.Join(c.root, string(kind), file), []byte(strconv.Itoa(value)), 0o644)
+	}
+	pids, pidsErr := enable("+pids")
+	cpu, cpuErr := enable("+cpu")
+	if pids {
+		if avail := c.workloadPIDBudget(kernelDir); avail >= 32 {
+			userMax := (avail * 2) / 3
+			pidsErr = errors.Join(set(cgroupUser, "pids.max", userMax), set(cgroupPTY, "pids.max", avail-userMax))
+		}
+	}
+	if cpu {
+		cpuErr = errors.Join(set(cgroupUser, "cpu.weight", 20), set(cgroupPTY, "cpu.weight", 20))
+	}
+	return errors.Join(pidsErr, cpuErr)
+}
+
+func (c *cgroupManager) workloadPIDBudget(kernelDir string) int {
+	// The cgroup v2 root lacks pids.current. Count only its own live tasks.
+	threads, err := os.ReadFile(filepath.Join(c.root, "cgroup.threads"))
+	if err != nil {
+		return 0
+	}
+	rootTasks := 0
+	for line := range bytes.Lines(threads) {
+		if len(bytes.TrimSpace(line)) != 0 {
+			rootTasks++
+		}
+	}
+	if rootTasks == 0 {
+		return 0
+	}
+
+	sysMax := 0
+	for _, name := range []string{"threads-max", "pid_max"} {
+		raw, err := os.ReadFile(filepath.Join(kernelDir, name))
+		if err != nil {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if err == nil && n > 0 && (sysMax == 0 || n < sysMax) {
+			sysMax = n
+		}
+	}
+	if sysMax == 0 {
+		sysMax = 4096
+	}
+	reserve := min(256, max(64, sysMax/4))
+	return sysMax - reserve - rootTasks
+}
+
+// Only unprotected hosts may start without atomic CLONE_INTO_CGROUP placement.
+func (c *cgroupManager) openCgroupFD(kind cgroupKind) (int, string, func(), error) {
+	unavailable := func(err error) (int, string, func(), error) {
+		if !c.protected.Load() {
+			err = nil
+		}
+		return -1, "", func() {}, err
+	}
 	if c.root == "" {
-		return -1, "", func() {}
+		return unavailable(errors.New("cgroup root not configured"))
 	}
 	dir := filepath.Join(c.root, string(kind))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return -1, "", func() {}
+		return unavailable(err)
 	}
-	// Verify cgroup.procs exists so we only attempt CLONE_INTO_CGROUP on real cgroup v2.
 	if _, err := os.Stat(filepath.Join(dir, "cgroup.procs")); err != nil {
-		return -1, "", func() {}
+		return unavailable(err)
 	}
 	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return -1, dir, func() {}
+		return unavailable(err)
 	}
-	return fd, dir, func() { _ = unix.Close(fd) }
+	return fd, dir, func() { _ = unix.Close(fd) }, nil
 }
 
 func readCgroupFrozenState(dir string) (frozen bool, exists bool, err error) {

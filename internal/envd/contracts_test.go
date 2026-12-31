@@ -384,6 +384,136 @@ func TestSignedFileURLsOmittedAndExplicitUsername(t *testing.T) {
 	}
 }
 
+func TestWorkloadCgroupLimits(t *testing.T) {
+	const tasks = "1\n\n  \n42\n"
+	for _, tc := range []struct {
+		name, threadsMax, pidMax, threads string
+		userMax, ptyMax                   string
+	}{
+		{"too small", "80", "4096", tasks, "", ""},
+		{"below minimum", "97", "4096", tasks, "", ""},
+		{"minimum split", "4096", "98", tasks, "21", "11"},
+		{"quarter reserve", "400", "0", tasks, "198", "100"},
+		{"capped reserve", "8192", "4096", tasks, "2558", "1280"},
+		{"fallback", "-1", "0", tasks, "2558", "1280"},
+		{"no root tasks", "4096", "4096", "\n", "", ""},
+		{"missing cgroup.threads", "4096", "4096", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCgroupManager(t.TempDir())
+			kernel := t.TempDir()
+			requireOK(t, os.WriteFile(filepath.Join(kernel, "threads-max"), []byte(tc.threadsMax+"\n"), 0o644))
+			requireOK(t, os.WriteFile(filepath.Join(kernel, "pid_max"), []byte(tc.pidMax+"\n"), 0o644))
+			if tc.threads != "" {
+				requireOK(t, os.WriteFile(filepath.Join(c.root, "cgroup.threads"), []byte(tc.threads), 0o644))
+			}
+			requireOK(t, c.configureWorkloadLimits(kernel))
+			for file, want := range map[string]string{
+				"user/pids.max": tc.userMax, "pty/pids.max": tc.ptyMax,
+				"user/cpu.weight": "20", "pty/cpu.weight": "20",
+			} {
+				raw, err := os.ReadFile(filepath.Join(c.root, file))
+				if want == "" && os.IsNotExist(err) {
+					continue
+				}
+				if err != nil || want == "" || strings.TrimSpace(string(raw)) != want {
+					t.Errorf("%s = %q, %v; want %q (empty means absent)", file, raw, err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestWorkloadCgroupProtectionRequiresCgroup2(t *testing.T) {
+	c := newCgroupManager(t.TempDir())
+	requireOK(t, (&Server{cgroups: c}).ConfigureWorkloadCgroupProtection())
+	if c.protected.Load() {
+		t.Fatal("ordinary directory activated protected placement")
+	}
+	if _, err := os.Stat(filepath.Join(c.root, "user")); !os.IsNotExist(err) {
+		t.Fatalf("non-cgroup root modified: %v", err)
+	}
+}
+
+func TestOpenCgroupFDFailsClosedOnlyWhenProtected(t *testing.T) {
+	for _, failure := range []string{"unconfigured", "mkdir", "missing procs", "open"} {
+		t.Run(failure, func(t *testing.T) {
+			c := newCgroupManager(t.TempDir())
+			dir := filepath.Join(c.root, "pty")
+			switch failure {
+			case "unconfigured":
+				c.root = ""
+			case "mkdir":
+				requireOK(t, os.WriteFile(dir, nil, 0o600))
+			case "open":
+				if os.Geteuid() == 0 {
+					t.Skip("root can open a search-only directory")
+				}
+				requireOK(t, os.Mkdir(dir, 0o755))
+				requireOK(t, os.WriteFile(filepath.Join(dir, "cgroup.procs"), nil, 0o644))
+				requireOK(t, os.Chmod(dir, 0o111))
+				defer os.Chmod(dir, 0o755)
+			}
+			for _, protected := range []bool{false, true} {
+				c.protected.Store(protected)
+				fd, path, cleanup, err := c.openCgroupFD(cgroupPTY)
+				cleanup()
+				if fd != -1 || path != "" || (err != nil) != protected {
+					t.Fatalf("protected=%t: fd=%d path=%q err=%v", protected, fd, path, err)
+				}
+			}
+		})
+	}
+}
+
+func TestCgroupStartFallbackPolicy(t *testing.T) {
+	c := newCgroupManager(t.TempDir())
+	for _, protected := range []bool{false, true} {
+		c.protected.Store(protected)
+		for errno, unsupported := range map[syscall.Errno]bool{
+			unix.ENOSYS: true, unix.EINVAL: true, unix.EPERM: true, unix.EACCES: true,
+			unix.EOPNOTSUPP: true, unix.ENOENT: true, unix.EBADF: true,
+			unix.EAGAIN: false, unix.ENOMEM: false, unix.ENOSPC: false, unix.EBUSY: false, unix.EIO: false,
+		} {
+			err := &os.PathError{Op: "fork/exec", Path: "/bin/true", Err: errno}
+			if got := c.allowCgroupFallback(err); got != (!protected && unsupported) {
+				t.Errorf("protected=%t: %v fallback=%t", protected, errno, got)
+			}
+		}
+	}
+}
+
+func TestProtectedStartProcessNeverEscapesToRoot(t *testing.T) {
+	root := t.TempDir()
+	s, _, username := newTestServer(t, func(cfg *Config) { cfg.CgroupRoot = root })
+	user, err := s.users.lookupUser(username)
+	requireOK(t, err)
+	s.cgroups.protected.Store(true)
+	req := &StartRequest{Process: &ProcessConfig{Cmd: "/bin/true"}}
+	opts := startProcessOpts{user: user, defaultDirs: root, req: req, procCtx: t.Context()}
+	if _, _, err := s.procs.startProcess(opts); err == nil {
+		t.Fatal("workload launched without cgroup.procs")
+	}
+	// A real directory FD outside cgroupfs makes CLONE_INTO_CGROUP fail.
+	procs := filepath.Join(root, "user", "cgroup.procs")
+	requireOK(t, os.WriteFile(procs, nil, 0o644))
+	if _, _, err := s.procs.startProcess(opts); err == nil {
+		t.Fatal("protected workload retried without atomic placement")
+	}
+	if raw, err := os.ReadFile(procs); err != nil || len(raw) != 0 {
+		t.Fatalf("unexpected post-start migration: %q, %v", raw, err)
+	}
+
+	req.Tag = new("_system")
+	proc, sub, err := s.procs.startProcess(opts)
+	requireOK(t, err)
+	defer proc.unsubscribe(sub)
+	<-proc.doneCh
+	if proc.endEvent.ExitCode != 0 {
+		t.Fatalf("system command failed: %+v", proc.endEvent)
+	}
+}
+
 func TestStartProcessCgroupFDFallbackWithStdin(t *testing.T) {
 	// Point CgroupRoot at a regular temp dir (not cgroupfs) so openCgroupFD
 	// returns a real dir FD and Linux clone3(CLONE_INTO_CGROUP) fails,
@@ -484,7 +614,7 @@ func TestPID1ZombieReaperSynchronizedWithSpawn(t *testing.T) {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		stat := strconv.Itoa(pid) + " (fast-child) Z 1 1 1 0 -1 0\n"
+		stat := strconv.Itoa(pid) + " (fast-child) Z " + strconv.Itoa(os.Getpid()) + " 1 1 0 -1 0\n"
 		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -531,6 +661,12 @@ func TestPID1ZombieReaperSynchronizedWithSpawn(t *testing.T) {
 	defer mu.Unlock()
 	if len(reaped) != 1 || reaped[0] != 4243 {
 		t.Fatalf("expected only untracked orphan 4243 reaped, got %v", reaped)
+	}
+	pm.remove(pm.byPID[4242])
+	select {
+	case <-pm.reapWake:
+	default:
+		t.Fatal("releasing a managed PID did not wake the reaper")
 	}
 }
 

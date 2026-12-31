@@ -50,9 +50,4 @@ cat /proc/filesystems > /dev/ttyS0
 # A fork can replace these exports on tmpfs while the workload is frozen.
 # Non-interactive Bash (including SDK commands) does not read /etc/profile.
 export BASH_ENV=/run/cellglen-rollout.sh
-set -- /usr/local/bin/envd -isnotfc -port 49983 -cgroup-root /sys/fs/cgroup
-if [ -e /dev/vsock ]; then
-    # Some kernels expose the device without a usable AF_VSOCK transport.
-    "$@" -vsock-port 49983 && exit 0
-fi
-exec "$@"
+exec /usr/local/bin/envd -isnotfc -port 49983 -cgroup-root /sys/fs/cgroup
