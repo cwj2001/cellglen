@@ -1,0 +1,359 @@
+go.mod
+  s_de5bcf1484524f::t_7fc0cafbc7f5dd 12
+go.sum
+  s_de5bcf1484524f::t_42066e274a48fb 59-60
+internal/fleet/resource_error.go
+  s_21ad8743acff21::t_0beb23b61c1286 1-35
+internal/server/fleet_v03_schema_test.go
+  s_21ad8743acff21::t_6be20738da9ce9 1-367
+internal/server/testdata/fleet-operator/v2/capabilities.schema.json
+  s_a89da1666f69a0::t_4dd3022ebd5810 1-141
+internal/server/testdata/fleet-operator/v2/common.schema.json
+  s_a89da1666f69a0::t_9558ce45239eae 1-327
+internal/server/testdata/fleet-operator/v2/delete.schema.json
+  s_a89da1666f69a0::t_d7944e8ed663ab 1-57
+internal/server/testdata/fleet-operator/v2/error.schema.json
+  s_a89da1666f69a0::t_b0dd11a89271da 1-166
+internal/server/testdata/fleet-operator/v2/invalid/capabilities.admin-partial.json
+  s_de5bcf1484524f::t_e3c064ffc18262 1-20
+internal/server/testdata/fleet-operator/v2/invalid/capabilities.disabled-backend.json
+  s_de5bcf1484524f::t_8be6ed2cfe7314 1-20
+internal/server/testdata/fleet-operator/v2/invalid/capabilities.enabled-null-backend.json
+  s_de5bcf1484524f::t_e150163367d14f 1-20
+internal/server/testdata/fleet-operator/v2/invalid/capabilities.features-wrapper.json
+  s_de5bcf1484524f::t_c5666e2a2761ca 1-21
+internal/server/testdata/fleet-operator/v2/invalid/capabilities.null-actions.json
+  s_de5bcf1484524f::t_28e181e5b43752 1-20
+internal/server/testdata/fleet-operator/v2/invalid/capabilities.observer-grants.json
+  s_de5bcf1484524f::t_11c620abc6766a 1-20
+internal/server/testdata/fleet-operator/v2/invalid/capabilities.operator-duplicate.json
+  s_de5bcf1484524f::t_3f36390f1af8c7 1-20
+internal/server/testdata/fleet-operator/v2/invalid/capabilities.operator-empty.json
+  s_de5bcf1484524f::t_f6a6b18857edbc 1-20
+internal/server/testdata/fleet-operator/v2/invalid/capabilities.operator-unknown.json
+  s_de5bcf1484524f::t_3e7e28b78edda4 1-20
+internal/server/testdata/fleet-operator/v2/invalid/capabilities.operator-unsorted.json
+  s_de5bcf1484524f::t_d76399d819f4ce 1-20
+internal/server/testdata/fleet-operator/v2/invalid/capabilities.semantic-timeout-order.json
+  s_de5bcf1484524f::t_c4f510b7136070 1-20
+internal/server/testdata/fleet-operator/v2/invalid/common.empty-cluster.json
+  s_de5bcf1484524f::t_e9d63c5f152556 1-8
+internal/server/testdata/fleet-operator/v2/invalid/common.envelope-v2.json
+  s_de5bcf1484524f::t_6f89df63c8bddf 1-8
+internal/server/testdata/fleet-operator/v2/invalid/delete.sandbox.multiple-targets.json
+  s_de5bcf1484524f::t_8b1b9fb320c50d 1-11
+internal/server/testdata/fleet-operator/v2/invalid/delete.snapshot.wrong-target-kind.json
+  s_de5bcf1484524f::t_0f57d8f71bed8b 1-10
+internal/server/testdata/fleet-operator/v2/invalid/delete.volume.not-deleted.json
+  s_de5bcf1484524f::t_d4d0fb1501a71c 1-10
+internal/server/testdata/fleet-operator/v2/invalid/error.node-plan-reason.json
+  s_de5bcf1484524f::t_21b13a6ff5701c 1-5
+internal/server/testdata/fleet-operator/v2/invalid/error.raw-error-detail.json
+  s_de5bcf1484524f::t_32d3a81ee10b77 1-6
+internal/server/testdata/fleet-operator/v2/invalid/error.unknown-reason.json
+  s_de5bcf1484524f::t_cd02fbb6b85455 1-5
+internal/server/testdata/fleet-operator/v2/invalid/error.wrong-code.json
+  s_de5bcf1484524f::t_e36bfc0f689866 1-5
+internal/server/testdata/fleet-operator/v2/invalid/pair.empty-actions.json
+  s_de5bcf1484524f::t_0ef1a804bee77f 1-12
+internal/server/testdata/fleet-operator/v2/invalid/pair.insecure-origin.json
+  s_de5bcf1484524f::t_f250964b82c30f 1-12
+internal/server/testdata/fleet-operator/v2/invalid/pair.mixed-token-sources.json
+  s_de5bcf1484524f::t_904014b0b9863b 1-13
+internal/server/testdata/fleet-operator/v2/invalid/pair.mixed-trust-sources.json
+  s_de5bcf1484524f::t_d56fb557330e9b 1-13
+internal/server/testdata/fleet-operator/v2/invalid/pair.node-only-v2.json
+  s_de5bcf1484524f::t_43b9fa65e60ebe 1-12
+internal/server/testdata/fleet-operator/v2/invalid/pair.noncanonical-path.json
+  s_de5bcf1484524f::t_4e55e86cec65d4 1-12
+internal/server/testdata/fleet-operator/v2/invalid/pair.noncanonical-token.json
+  s_de5bcf1484524f::t_e6852db2b655f2 1-12
+internal/server/testdata/fleet-operator/v2/invalid/pair.repeated-actions.json
+  s_de5bcf1484524f::t_e28b163fd7125f 1-12
+internal/server/testdata/fleet-operator/v2/invalid/pair.unsorted-actions.json
+  s_de5bcf1484524f::t_5899c6a4a92dd5 1-12
+internal/server/testdata/fleet-operator/v2/invalid/requests.empty.extra.json
+  s_de5bcf1484524f::t_6cfb210557aeea 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxCreate.decode-duplicate-field.json
+  s_de5bcf1484524f::t_0c6e9a7f7a1a56 1
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxCreate.decode-nested-duplicate.json
+  s_de5bcf1484524f::t_9b588f387a7cc5 1
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxCreate.extra-placement.json
+  s_de5bcf1484524f::t_1a28c17e540461 1-18
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxCreate.invalid-network-mode.json
+  s_de5bcf1484524f::t_dddcd100862bcb 1-17
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxCreate.mount-count.json
+  s_de5bcf1484524f::t_450e2e493773d7 1-44
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxCreate.mount-extra-key.json
+  s_de5bcf1484524f::t_331dec91b26ad6 1-12
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxCreate.null-mounts.json
+  s_de5bcf1484524f::t_0b5c1f1903dd83 1-7
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxCreate.secret-fields.json
+  s_de5bcf1484524f::t_4fd9f0283e58ad 1-20
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxCreate.semantic-duplicate-volume.json
+  s_de5bcf1484524f::t_943c9cefdfd6bc 1-17
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxCreate.semantic-overlapping-defaults.json
+  s_de5bcf1484524f::t_aa6cd6db7b523b 1-14
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxCreate.semantic-overlapping-mounts.json
+  s_de5bcf1484524f::t_a2fd0131251e13 1-17
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxCreate.snapshot-template.json
+  s_de5bcf1484524f::t_9d8ba498b4ad29 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxCreate.wrong-field-case.json
+  s_de5bcf1484524f::t_a2d6c52db13c52 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxPause.null-mode.json
+  s_de5bcf1484524f::t_6dbff4535d37b4 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxPause.unknown-mode.json
+  s_de5bcf1484524f::t_34340dcdec79bc 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxTimeout.above-cap.json
+  s_de5bcf1484524f::t_c8163f4391e7fe 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxTimeout.decimal-string.json
+  s_de5bcf1484524f::t_4a9701ce510eb4 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxTimeout.decode-fractional-encoding.json
+  s_de5bcf1484524f::t_aa07f674e71ee7 1
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxTimeout.decode-trailing-object.json
+  s_de5bcf1484524f::t_7ef82505057c1c 1
+internal/server/testdata/fleet-operator/v2/invalid/requests.sandboxTimeout.zero.json
+  s_de5bcf1484524f::t_85e0eff52c7ef6 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.snapshotListQuery.above-cap.json
+  s_de5bcf1484524f::t_dcc45745a79988 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.snapshotListQuery.invalid-source-id.json
+  s_de5bcf1484524f::t_007dae8d61b445 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.snapshotListQuery.noncanonical-limit.json
+  s_de5bcf1484524f::t_25104bcef37503 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.snapshotRestore.null-option.json
+  s_de5bcf1484524f::t_69607dab0a4775 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.snapshotRestore.storage-override.json
+  s_de5bcf1484524f::t_174b37e3a27211 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.volumeCreate.above-cap.json
+  s_de5bcf1484524f::t_943547b6dd0fc2 1-5
+internal/server/testdata/fleet-operator/v2/invalid/requests.volumeCreate.decode-exponent-encoding.json
+  s_de5bcf1484524f::t_ba625786a96b30 1
+internal/server/testdata/fleet-operator/v2/invalid/requests.volumeCreate.empty-mount.json
+  s_de5bcf1484524f::t_f3e1edc815484c 1-5
+internal/server/testdata/fleet-operator/v2/invalid/requests.volumeCreate.invalid-name.json
+  s_de5bcf1484524f::t_03da3e480a132d 1-5
+internal/server/testdata/fleet-operator/v2/invalid/requests.volumeCreate.reserved-mount.json
+  s_de5bcf1484524f::t_4915685837d46e 1-5
+internal/server/testdata/fleet-operator/v2/invalid/requests.volumeCreate.traversal-mount.json
+  s_de5bcf1484524f::t_91627a12d0a6b6 1-5
+internal/server/testdata/fleet-operator/v2/invalid/requests.volumeDeleteQuery.decode-repeated-key.json
+  s_de5bcf1484524f::t_14b11a3540925d 1
+internal/server/testdata/fleet-operator/v2/invalid/requests.volumeDeleteQuery.numeric-revision.json
+  s_de5bcf1484524f::t_74ec9f95cf76e7 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.volumeDeleteQuery.revision-overflow.json
+  s_de5bcf1484524f::t_6952223ece84ec 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.volumeDeleteQuery.zero-revision.json
+  s_de5bcf1484524f::t_5c9d62ddb8349a 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.volumeListQuery.above-cap.json
+  s_de5bcf1484524f::t_9c1fb6f67b2068 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.volumeListQuery.empty-cursor.json
+  s_de5bcf1484524f::t_ba98417f5ea8a2 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.volumeListQuery.label-filter.json
+  s_de5bcf1484524f::t_37570677541378 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.volumeListQuery.long-cursor.json
+  s_de5bcf1484524f::t_5bf3a3aa94d9c5 1-3
+internal/server/testdata/fleet-operator/v2/invalid/requests.volumeListQuery.unsafe-cursor.json
+  s_de5bcf1484524f::t_17922c6c27c4da 1-3
+internal/server/testdata/fleet-operator/v2/invalid/sandbox.access-credential.json
+  s_de5bcf1484524f::t_aee11c3b612f81 1-25
+internal/server/testdata/fleet-operator/v2/invalid/sandbox.bad-decimal.json
+  s_de5bcf1484524f::t_82e524c646f444 1-24
+internal/server/testdata/fleet-operator/v2/invalid/sandbox.bad-padding.json
+  s_de5bcf1484524f::t_17828e7fb0e2dc 1-24
+internal/server/testdata/fleet-operator/v2/invalid/sandbox.null-running-timestamp.json
+  s_de5bcf1484524f::t_2273f989bc70a5 1-24
+internal/server/testdata/fleet-operator/v2/invalid/sandbox.null-volumes.json
+  s_de5bcf1484524f::t_f6b8b76d9a7b36 1-24
+internal/server/testdata/fleet-operator/v2/invalid/sandbox.unknown-volumes-nonempty.json
+  s_de5bcf1484524f::t_64db4d56b3ba21 1-31
+internal/server/testdata/fleet-operator/v2/invalid/snapshot.invalid-calendar-date.json
+  s_de5bcf1484524f::t_8bc50c61ef4811 1-15
+internal/server/testdata/fleet-operator/v2/invalid/snapshot.non-ready.json
+  s_de5bcf1484524f::t_9c75c6295aa1bb 1-15
+internal/server/testdata/fleet-operator/v2/invalid/snapshot.non-utc-date.json
+  s_de5bcf1484524f::t_c48c5c7da32a19 1-15
+internal/server/testdata/fleet-operator/v2/invalid/snapshot.sandbox-id-used-as-snapshot.json
+  s_de5bcf1484524f::t_1030a20cf2096b 1-15
+internal/server/testdata/fleet-operator/v2/invalid/snapshot.unexpected-name.json
+  s_de5bcf1484524f::t_da02d68bb3b3d1 1-16
+internal/server/testdata/fleet-operator/v2/invalid/snapshots.complete-unreachable.json
+  s_de5bcf1484524f::t_37736f31143362 1-28
+internal/server/testdata/fleet-operator/v2/invalid/snapshots.null-items.json
+  s_de5bcf1484524f::t_5960e1e275acf3 1-13
+internal/server/testdata/fleet-operator/v2/invalid/snapshots.semantic-count-too-low.json
+  s_de5bcf1484524f::t_490aaee06c5fd2 1-28
+internal/server/testdata/fleet-operator/v2/invalid/snapshots.semantic-duplicate.json
+  s_de5bcf1484524f::t_30f8d0fde514ff 1-28
+internal/server/testdata/fleet-operator/v2/invalid/snapshots.semantic-unsorted.json
+  s_de5bcf1484524f::t_2a0c67e90f5e1e 1-28
+internal/server/testdata/fleet-operator/v2/invalid/volume.lease-authority.json
+  s_de5bcf1484524f::t_908ed7164ad0ac 1-30
+internal/server/testdata/fleet-operator/v2/invalid/volume.numeric-size.json
+  s_de5bcf1484524f::t_750d1aa5d8c883 1-29
+internal/server/testdata/fleet-operator/v2/invalid/volume.overflow-revision.json
+  s_de5bcf1484524f::t_ef7635fd4f2dc0 1-29
+internal/server/testdata/fleet-operator/v2/invalid/volume.too-many-attachments.json
+  s_de5bcf1484524f::t_19e50a34366e8c 1-477
+internal/server/testdata/fleet-operator/v2/invalid/volumes.configured-null-backend.json
+  s_de5bcf1484524f::t_2a90835a8a3700 1-12
+internal/server/testdata/fleet-operator/v2/invalid/volumes.disabled-backend.json
+  s_de5bcf1484524f::t_3e6cf50d94d69a 1-12
+internal/server/testdata/fleet-operator/v2/invalid/volumes.disabled-cursor.json
+  s_de5bcf1484524f::t_b5be5c98bdbb85 1-12
+internal/server/testdata/fleet-operator/v2/invalid/volumes.disabled-items.json
+  s_de5bcf1484524f::t_66d6f7394d3a1a 1-34
+internal/server/testdata/fleet-operator/v2/pair.schema.json
+  s_a89da1666f69a0::t_19b462c335994b 1-124
+internal/server/testdata/fleet-operator/v2/requests.schema.json
+  s_a89da1666f69a0::t_d04555ee154820 1-170
+internal/server/testdata/fleet-operator/v2/sandbox.schema.json
+  s_a89da1666f69a0::t_d235a316907eb4 1-152
+internal/server/testdata/fleet-operator/v2/snapshot.schema.json
+  s_a89da1666f69a0::t_e80bd978d13a01 1-37
+internal/server/testdata/fleet-operator/v2/snapshots.schema.json
+  s_a89da1666f69a0::t_5be056c7889739 1-48
+internal/server/testdata/fleet-operator/v2/valid/capabilities.admin.json
+  s_de5bcf1484524f::t_56f027901b8825 1-28
+internal/server/testdata/fleet-operator/v2/valid/capabilities.full-operator.json
+  s_de5bcf1484524f::t_fb86334acd77ad 1-28
+internal/server/testdata/fleet-operator/v2/valid/capabilities.mixed.json
+  s_de5bcf1484524f::t_7d3dfea58560b6 1-20
+internal/server/testdata/fleet-operator/v2/valid/capabilities.node-only.json
+  s_de5bcf1484524f::t_5029a41f4472e5 1-20
+internal/server/testdata/fleet-operator/v2/valid/capabilities.observer.json
+  s_de5bcf1484524f::t_02697b30ef3f33 1-20
+internal/server/testdata/fleet-operator/v2/valid/capabilities.workloads.json
+  s_de5bcf1484524f::t_1a5191c7193505 1-20
+internal/server/testdata/fleet-operator/v2/valid/common.observer.json
+  s_de5bcf1484524f::t_828332cb937aa0 1-8
+internal/server/testdata/fleet-operator/v2/valid/delete.sandbox.deleted.json
+  s_de5bcf1484524f::t_972390875fb19e 1-10
+internal/server/testdata/fleet-operator/v2/valid/delete.snapshot.deleted.json
+  s_de5bcf1484524f::t_9f74593e3065a6 1-10
+internal/server/testdata/fleet-operator/v2/valid/delete.volume.deleted.json
+  s_de5bcf1484524f::t_45d151b8874b8d 1-10
+internal/server/testdata/fleet-operator/v2/valid/error.mount-authorization-denied.json
+  s_de5bcf1484524f::t_75307494cd4d7a 1-5
+internal/server/testdata/fleet-operator/v2/valid/error.observer-forbidden.json
+  s_de5bcf1484524f::t_02b138e6719e54 1-5
+internal/server/testdata/fleet-operator/v2/valid/error.outcome-unknown.json
+  s_de5bcf1484524f::t_004c4b627001c4 1-5
+internal/server/testdata/fleet-operator/v2/valid/error.snapshot-attached.json
+  s_de5bcf1484524f::t_fef469cd72689f 1-5
+internal/server/testdata/fleet-operator/v2/valid/error.snapshot-scan-busy.json
+  s_de5bcf1484524f::t_1028cc24bb6d59 1-5
+internal/server/testdata/fleet-operator/v2/valid/error.volume-disabled.json
+  s_de5bcf1484524f::t_002c2045955eb7 1-5
+internal/server/testdata/fleet-operator/v2/valid/error.volume-revision-conflict.json
+  s_de5bcf1484524f::t_061008f0564407 1-5
+internal/server/testdata/fleet-operator/v2/valid/error.workload-scope-denied.json
+  s_de5bcf1484524f::t_5106229a327166 1-5
+internal/server/testdata/fleet-operator/v2/valid/pair.full.json
+  s_de5bcf1484524f::t_2f3d96d45da867 1-20
+internal/server/testdata/fleet-operator/v2/valid/pair.mixed.json
+  s_de5bcf1484524f::t_308d71f9b70e82 1-12
+internal/server/testdata/fleet-operator/v2/valid/pair.workloads.json
+  s_de5bcf1484524f::t_4e472f5a07f74a 1-12
+internal/server/testdata/fleet-operator/v2/valid/requests.empty.resume-or-capture.json
+  s_de5bcf1484524f::t_2bd63ba09980fb 1
+internal/server/testdata/fleet-operator/v2/valid/requests.sandboxCreate.default-deny.json
+  s_de5bcf1484524f::t_e549b235fb7580 1-9
+internal/server/testdata/fleet-operator/v2/valid/requests.sandboxCreate.minimal.json
+  s_de5bcf1484524f::t_4381872f55892b 1-3
+internal/server/testdata/fleet-operator/v2/valid/requests.sandboxCreate.mounted.json
+  s_de5bcf1484524f::t_37e2c6bb89bc5d 1-17
+internal/server/testdata/fleet-operator/v2/valid/requests.sandboxPause.default.json
+  s_de5bcf1484524f::t_7d711dc1252a97 1
+internal/server/testdata/fleet-operator/v2/valid/requests.sandboxPause.hibernate.json
+  s_de5bcf1484524f::t_a6a2411bc5c790 1-3
+internal/server/testdata/fleet-operator/v2/valid/requests.sandboxPause.pause.json
+  s_de5bcf1484524f::t_3483f81b276c74 1-3
+internal/server/testdata/fleet-operator/v2/valid/requests.sandboxPause.remote.json
+  s_de5bcf1484524f::t_8d61e9b7bbf538 1-3
+internal/server/testdata/fleet-operator/v2/valid/requests.sandboxTimeout.extend.json
+  s_de5bcf1484524f::t_b3dec8a0107380 1-3
+internal/server/testdata/fleet-operator/v2/valid/requests.sandboxTimeout.minimum.json
+  s_de5bcf1484524f::t_9e5e580b580900 1-3
+internal/server/testdata/fleet-operator/v2/valid/requests.snapshotListQuery.defaults.json
+  s_de5bcf1484524f::t_98ad69c52621e4 1
+internal/server/testdata/fleet-operator/v2/valid/requests.snapshotListQuery.filters.json
+  s_de5bcf1484524f::t_67f7bf6f21c6ec 1-5
+internal/server/testdata/fleet-operator/v2/valid/requests.snapshotRestore.defaults.json
+  s_de5bcf1484524f::t_1b6df043bc0fcf 1
+internal/server/testdata/fleet-operator/v2/valid/requests.snapshotRestore.options.json
+  s_de5bcf1484524f::t_b3392ff2c12be0 1-4
+internal/server/testdata/fleet-operator/v2/valid/requests.volumeCreate.default-path.json
+  s_de5bcf1484524f::t_d374af376424ce 1-4
+internal/server/testdata/fleet-operator/v2/valid/requests.volumeCreate.maximum.json
+  s_de5bcf1484524f::t_57c2ea6eb8d055 1-5
+internal/server/testdata/fleet-operator/v2/valid/requests.volumeDeleteQuery.revision.json
+  s_de5bcf1484524f::t_a8fbf5e5c33c28 1-3
+internal/server/testdata/fleet-operator/v2/valid/requests.volumeDeleteQuery.unconditional.json
+  s_de5bcf1484524f::t_e98dc85c0ff5dc 1
+internal/server/testdata/fleet-operator/v2/valid/requests.volumeListQuery.defaults.json
+  s_de5bcf1484524f::t_64eb3885a02df5 1
+internal/server/testdata/fleet-operator/v2/valid/requests.volumeListQuery.filters.json
+  s_de5bcf1484524f::t_6d7f6e6e5bfd8b 1-5
+internal/server/testdata/fleet-operator/v2/valid/sandbox.hibernated.json
+  s_de5bcf1484524f::t_e8a2419fabfbeb 1-31
+internal/server/testdata/fleet-operator/v2/valid/sandbox.paused.json
+  s_de5bcf1484524f::t_77ef051fdcc9a5 1-31
+internal/server/testdata/fleet-operator/v2/valid/sandbox.queued.json
+  s_de5bcf1484524f::t_58ccac59fbe649 1-24
+internal/server/testdata/fleet-operator/v2/valid/sandbox.remote-hibernated.json
+  s_de5bcf1484524f::t_0007f80b9c5654 1-24
+internal/server/testdata/fleet-operator/v2/valid/sandbox.running.json
+  s_de5bcf1484524f::t_b424fc003b2f3c 1-24
+internal/server/testdata/fleet-operator/v2/valid/sandbox.starting.json
+  s_de5bcf1484524f::t_f6a8c3706b2b03 1-24
+internal/server/testdata/fleet-operator/v2/valid/snapshot.capture.json
+  s_de5bcf1484524f::t_abd8d201f6ee76 1-15
+internal/server/testdata/fleet-operator/v2/valid/snapshots.complete.json
+  s_de5bcf1484524f::t_ccd0f7eb15fe5f 1-21
+internal/server/testdata/fleet-operator/v2/valid/snapshots.partial-empty.json
+  s_de5bcf1484524f::t_8fe93de659c662 1-13
+internal/server/testdata/fleet-operator/v2/valid/snapshots.partial-truncated.json
+  s_de5bcf1484524f::t_468b2e8826c2ad 1-28
+internal/server/testdata/fleet-operator/v2/valid/volume.create.json
+  s_de5bcf1484524f::t_a4ee7db1b46755 1-21
+internal/server/testdata/fleet-operator/v2/valid/volumes.disabled.json
+  s_de5bcf1484524f::t_19dde42cc4e2ce 1-12
+internal/server/testdata/fleet-operator/v2/valid/volumes.suspended-bound.json
+  s_de5bcf1484524f::t_0104d9a9da3342 1-34
+internal/server/testdata/fleet-operator/v2/volume.schema.json
+  s_a89da1666f69a0::t_bc2e4d51804d62 1-107
+internal/server/testdata/fleet-operator/v2/volumes.schema.json
+  s_a89da1666f69a0::t_6bf487ebb399c9 1-67
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "95904ecd3b7a385e6b9e807c1a3d5dcfeb7221a0",
+  "prompts": {},
+  "sessions": {
+    "s_21ad8743acff21": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "4c5f6a77-b48b-49bb-a4a7-a32b965a88e3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_de5bcf1484524f": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "960afa5b-9f2f-4e1a-881b-1bbfb7cf71fa",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
