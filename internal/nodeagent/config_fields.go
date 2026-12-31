@@ -3,9 +3,11 @@ package nodeagent
 import (
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
@@ -53,6 +55,45 @@ func (p *NodeConditionConfig) Validate() error {
 	if p != nil && (!(0 <= p.MemoryPressurePercent && p.MemoryPressurePercent <= 100 &&
 		0 <= p.DiskPressurePercent && p.DiskPressurePercent <= 100) || strings.ContainsRune(p.KVMDevicePath, 0)) {
 		return errors.New("invalid node conditions configuration")
+	}
+	return nil
+}
+
+func (p *StandbyPoolConfig) validate() error {
+	if p == nil || !p.Enabled {
+		return nil
+	}
+	if p.MaxTotalStandbys < 1 || p.MaxTotalStandbys > 32767 {
+		return errors.New("standbyPool.maxTotalStandbys must be between 1 and 32767")
+	}
+	if p.MaxMemoryBytes < 1 {
+		return errors.New("standbyPool.maxMemoryBytes must be positive")
+	}
+	if p.IdleTTLSeconds < 1 || int64(p.IdleTTLSeconds) > math.MaxInt64/int64(time.Second) {
+		return errors.New("standbyPool.idleTTLSeconds must be positive and fit a duration")
+	}
+	if len(p.Templates) == 0 || len(p.Templates) > p.MaxTotalStandbys {
+		return errors.New("standbyPool.templates must contain between 1 and maxTotalStandbys entries")
+	}
+
+	// Configured IDs include managed IDs that may not have been published locally yet.
+	seen := make(map[string]struct{}, len(p.Templates))
+	remaining := p.MaxTotalStandbys
+	for i, t := range p.Templates {
+		if !core.ValidStaticTemplateID(t.TemplateID) {
+			return fmt.Errorf("invalid standbyPool.templates[%d].templateId", i)
+		}
+		if _, duplicate := seen[t.TemplateID]; duplicate {
+			return fmt.Errorf("duplicate standbyPool.templates[%d].templateId", i)
+		}
+		seen[t.TemplateID] = struct{}{}
+		if t.TargetCount < 1 {
+			return fmt.Errorf("standbyPool.templates[%d].targetCount must be positive", i)
+		}
+		if t.TargetCount > remaining {
+			return errors.New("standbyPool total targetCount exceeds maxTotalStandbys")
+		}
+		remaining -= t.TargetCount
 	}
 	return nil
 }
@@ -241,6 +282,14 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 	}
 	if c.BalloonReclaim != nil && (c.BalloonReclaim.SweepIntervalSeconds < 0 || c.BalloonReclaim.SweepIntervalSeconds > (1<<63-1)/1_000_000_000) {
 		return c, errors.New("invalid balloon reclaim sweep interval")
+	}
+	if err := c.StandbyPool.validate(); err != nil {
+		return c, err
+	}
+	if pool := c.StandbyPool; pool != nil && pool.Enabled {
+		cloned := *pool
+		cloned.Templates = slices.Clone(pool.Templates)
+		c.StandbyPool = &cloned
 	}
 	if c.Volumes != nil {
 		cfg := *c.Volumes

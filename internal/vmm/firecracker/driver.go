@@ -157,6 +157,14 @@ type startOptions struct {
 	standby       bool
 }
 
+type standbySpawnACKKey struct{}
+
+// WithStandbySpawnACKContext bounds standby spawn transmission and receipt
+// independently of foreground preemption. Other helper verbs use ctx.
+func WithStandbySpawnACKContext(ctx, ackCtx context.Context) context.Context {
+	return context.WithValue(ctx, standbySpawnACKKey{}, ackCtx)
+}
+
 // A path is not an image identity. Include ctime even when the caller restores
 // the original mtime, and never follow a symlink to obtain a cache key.
 type rootfsStamp struct {
@@ -545,7 +553,11 @@ func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Plac
 	if err != nil {
 		return RunIdentity{}, err
 	}
-	out, err := d.helperInput(ctx, payload, args...)
+	var ackCtx context.Context
+	if opts.standby {
+		ackCtx, _ = ctx.Value(standbySpawnACKKey{}).(context.Context)
+	}
+	out, err := d.helperInputWithACK(ctx, ackCtx, payload, args...)
 	if err != nil {
 		return RunIdentity{}, err
 	}
@@ -560,6 +572,9 @@ func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Plac
 	// execution under current-policy authorization and hands the socket over.
 	args = append(args[:0], "boot", "--id", id, "--slot", strconv.Itoa(index), "--mode", mode)
 	if opts.standby {
+		if err = ctx.Err(); err != nil {
+			return r, err
+		}
 		args = r.appendBirthFlags(args)
 	}
 	_, err = d.helper(ctx, args...)
@@ -998,10 +1013,14 @@ func (d *Driver) helper(ctx context.Context, args ...string) ([]byte, error) {
 }
 
 func (d *Driver) helperInput(ctx context.Context, input []byte, args ...string) ([]byte, error) {
+	return d.helperInputWithACK(ctx, nil, input, args...)
+}
+
+func (d *Driver) helperInputWithACK(ctx, ackCtx context.Context, input []byte, args ...string) ([]byte, error) {
 	spawn := len(args) > 0 && args[0] == "spawn"
 	claim := len(args) > 0 && args[0] == "claim-resume"
 	if len(args) > 0 {
-		res, used, dispatched, err := callHelperDaemon(WithHelperSocket(ctx, d.HelperSocket), d.Helper, args[0], args[1:], input, false)
+		res, used, dispatched, err := callHelperDaemonWithACK(WithHelperSocket(ctx, d.HelperSocket), d.Helper, args[0], args[1:], input, false, ackCtx)
 		if used {
 			if res.FD != nil {
 				_ = res.FD.Close()
@@ -1019,14 +1038,23 @@ func (d *Driver) helperInput(ctx context.Context, input []byte, args ...string) 
 			return res.Output, nil
 		}
 	}
-	command := exec.CommandContext(ctx, "sudo", append([]string{"-n", d.Helper}, args...)...)
-	if len(args) > 0 && (spawn || claim || args[0] == "boot" || args[0] == "status") && ctx.Done() != nil {
+	guardACK := ackCtx != nil
+	if !guardACK {
+		ackCtx = ctx
+	}
+	command := exec.CommandContext(ackCtx, "sudo", append([]string{"-n", d.Helper}, args...)...)
+	if len(args) > 0 && (spawn || claim || args[0] == "boot" || args[0] == "status") && ackCtx.Done() != nil {
 		// A cancelled sudo process may leave a descendant holding the output
 		// pipes. Bound the wait for those pipes as well as the process itself.
 		command.WaitDelay = time.Second
 	}
 	if input != nil {
 		command.Stdin = bytes.NewReader(input)
+	}
+	if guardACK {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	out, err := command.Output()
 	if err != nil {

@@ -229,6 +229,7 @@ type resourceWaiter struct {
 	probeCancel      context.CancelFunc
 	waitWriter       bool
 	existingChecked  bool
+	standbyWait      bool
 	credit, previous residentReservation
 	native           nativeOwner
 	done             chan struct{}
@@ -273,6 +274,18 @@ type NodeResources struct {
 	native                      map[string]nativeOwner // both keys of each committed ownership record
 	nativeSync                  func(*os.File) error
 	knownResidents              map[string]bool
+	fillingStandbys             map[string]standbyCharge // preparations still owned by the filler
+	standbyFillPending          standbyCharge            // subset of pending resource amounts
+	standbyFillCPU              int64
+	standbyFillClaims           int64
+	readyStandbys               map[string]evictableStandbyCharge
+	evictableStandbys           map[string]evictableStandbyCharge
+	evictableCharge             standbyCharge
+	withdrawnStandbys           map[string]standbyCharge
+	standbyRetirementOnly       map[string]bool // Anonymous retirement must retry; only proven settlement clears it.
+	standbySettledAt            time.Time
+	standbyEvictionSignal       func(error)
+	standbySampleChanged        chan struct{}
 	removing                    map[string]*residentRemoval
 	indeterminateCustody        map[string]int64 // SID fenced; nonzero is the full RAM charge already accounted for in memory.
 	rebootRetiredUnknownCustody map[string]bool
@@ -382,6 +395,9 @@ func StartupMemoryDemand(declaredBytes int64, percent int) int64 {
 
 // StartupMemoryPercent is the node-authoritative normalized startup forecast.
 func (n *NodeResources) StartupMemoryPercent() int { return n.cfg.StartupMemoryPercent }
+
+// MemoryPoolBytes returns the assigned pool fixed by the persisted memory policy at open.
+func (n *NodeResources) MemoryPoolBytes() int64 { return n.cfg.MemoryPoolBytes }
 
 // StartupOverflow returns the normalized node-authoritative queue policy.
 func (n *NodeResources) StartupOverflow() StartupOverflowConfig {
@@ -1103,6 +1119,16 @@ func (n *NodeResources) observeSample() {
 		}
 	}
 	n.publishCapacityLocked()
+	if !n.standbySettledAt.IsZero() {
+		s := n.capacitySnapshot.Load()
+		if s.at.After(n.standbySettledAt) && s.standbyPhysicalFresh() {
+			n.standbySettledAt = time.Time{}
+		}
+	}
+	if n.standbySampleChanged != nil {
+		close(n.standbySampleChanged)
+		n.standbySampleChanged = nil
+	}
 	n.drainLocked()
 	n.startupMu.Lock()
 	n.drainStartupLocked()
@@ -1253,9 +1279,13 @@ func (n *NodeResources) acquireRun(ctx context.Context, native nativeOwner, sid,
 		n.mu.Unlock()
 		return nil, errIndeterminateCustody
 	}
-	if cpu > max(0, saturatingSub(n.frame.capacity, n.fencedCPU)) || memory > n.cfg.MemoryPoolBytes {
+	if cpu > max(0, saturatingSub(n.frame.capacity, n.fencedCPU)) {
 		n.mu.Unlock()
-		return nil, fmt.Errorf("%w: demand exceeds assigned node CPU or memory pool", ErrResourceUnavailable)
+		return nil, ErrStartupCPUCapacity
+	}
+	if memory > n.cfg.MemoryPoolBytes {
+		n.mu.Unlock()
+		return nil, fmt.Errorf("%w: demand exceeds assigned node memory pool", ErrResourceUnavailable)
 	}
 	if n.cfg.Disk != nil {
 		if rootfsBytes > n.cfg.Disk.MaxSandboxDiskBytes {
@@ -1266,6 +1296,19 @@ func (n *NodeResources) acquireRun(ctx context.Context, native nativeOwner, sid,
 			n.mu.Unlock()
 			return nil, fmt.Errorf("%w: demand exceeds assigned node disk or inode pool", ErrResourceUnavailable)
 		}
+	}
+	if native.State == nativeFilling {
+		w := resourceWaiter{
+			ctx: ctx, trace: trace, native: native, sid: sid, owner: owner, vcpus: vcpus,
+			cpu: cpu, memory: memory, declaredMemory: declaredMemory, diskBytes: diskBytes, diskInodes: diskInodes, guestInodes: guest,
+			externalPersist: true,
+		}
+		err := n.tryStandbyReservationLocked(&w, waitWriter)
+		n.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return n.persistAdmission(&w)
 	}
 	policy := n.StartupOverflow()
 	if policy.Mode == "queue" && (len(n.queue) >= policy.MaxQueued || len(n.queue) > 0 && policy.overTarget(n.queue[0].deadline)) {
@@ -1392,6 +1435,7 @@ func (indeterminateCustodyError) IndeterminateCustody() bool { return true }
 var errIndeterminateCustody = indeterminateCustodyError{}
 
 func (n *NodeResources) fenceCustodyLocked(sid string, declared, charged int64) {
+	n.dropStandbyLocked(sid)
 	if n.indeterminateCustody == nil {
 		n.indeterminateCustody = make(map[string]int64)
 	}
@@ -1431,8 +1475,16 @@ func (n *NodeResources) markNativeCustodyUnknown(sid string, cause error) error 
 	}
 	c := n.claims[sid]
 	if c != nil {
-		// Do not publish a fence against tentative native admission or either
-		// side of a transfer until the commit has been resolved.
+		// Latch under the same lock that publishes the transfer. Waiting
+		// for opMu first could let publication authorize a lost birth.
+		if c.transferring && c.native.State == nativeClaiming {
+			loss := errors.Join(errIndeterminateCustody, cause)
+			if c.transferCustodyLost == nil {
+				c.transferCustodyLost = loss
+			}
+			n.mu.Unlock()
+			return loss
+		}
 		if !c.transferring {
 			n.fenceCustodyLocked(sid, 0, 0)
 		}
@@ -1563,33 +1615,36 @@ func (w *resourceWaiter) memoryDebit(charged int64) int64 {
 }
 
 func (n *NodeResources) hardLimitLocked(w *resourceWaiter) error {
-	if n.frame.stateObserved && stateReserveLow(n.frame.stateAvailBytes, n.frame.stateFreeInodes, n.frame.stateTotalInodes) {
-		return fmt.Errorf("%w: %s", ErrResourceUnavailable, stateReserveReason)
+	if err := stateStandbyDeficit(n.frame.stateObserved, n.frame.stateAvailBytes, n.frame.stateFreeInodes, n.frame.stateTotalInodes); err != nil {
+		return err
 	}
 	r := w.credit
 	if w.memory-r.charge > n.cfg.MemoryPoolBytes-n.committed {
-		return fmt.Errorf("%w: resident maximum RAM commitments fill assigned pool", ErrResourceUnavailable)
+		return fmt.Errorf("%w: resident maximum RAM commitments fill assigned pool", ErrMemoryDeficit)
 	}
 	cfg, df := n.cfg.Disk, n.frame.disk
 	if cfg == nil {
 		return nil
 	}
 	if w.diskBytes-r.diskBytes > saturatingSub(cfg.PoolBytes, n.committedDiskBytes) {
-		return fmt.Errorf("%w: resident disk commitments fill assigned pool", ErrResourceUnavailable)
+		return fmt.Errorf("%w: resident disk commitments fill assigned pool", ErrDiskDeficit)
 	}
 	if w.diskInodes-r.diskInodes > saturatingSub(cfg.InodePool, n.committedDiskInodes) {
-		return fmt.Errorf("%w: resident host inode commitments fill assigned pool", ErrResourceUnavailable)
+		return fmt.Errorf("%w: resident host inode commitments fill assigned pool", ErrInodeDeficit)
 	}
 	if df.observed {
 		if diskLimitShrank(cfg, df) {
 			return fmt.Errorf("%w: assigned disk or inode limit shrank below persisted pool", ErrResourceUnavailable)
 		}
-		if diskStateReserveLow(cfg, df) {
-			return fmt.Errorf("%w: state filesystem below disk recovery reserve", ErrResourceUnavailable)
+		if err := diskStateStandbyDeficit(cfg, df); err != nil {
+			return err
 		}
 		ab, ai := prospectiveDiskBudget(cfg, df, n.committedDiskBytes, n.committedDiskInodes, n.unconsumedDiskBytes, n.unconsumedDiskInodes, r.diskBytes, r.diskBytes-r.allocatedBytes, r.diskInodes, r.diskInodes-r.allocatedInodes)
-		if w.diskBytes > ab || w.diskInodes > ai {
-			return fmt.Errorf("%w: insufficient physical disk byte or inode headroom", ErrResourceUnavailable)
+		if w.diskBytes > ab {
+			return ErrDiskDeficit
+		}
+		if w.diskInodes > ai {
+			return ErrInodeDeficit
 		}
 	}
 	return nil
@@ -1607,7 +1662,7 @@ func (n *NodeResources) drainLocked() {
 		case n.nativeCustodyFencedLocked(w.sid) || n.rebootRetiredUnknownCustody[w.sid]:
 			w.err = errIndeterminateCustody
 		case w.cpu > max(0, saturatingSub(n.frame.capacity, n.fencedCPU)):
-			w.err = fmt.Errorf("%w: demand exceeds current assigned CPU capacity", ErrResourceUnavailable)
+			w.err = ErrStartupCPUCapacity
 		case n.claims[w.sid] != nil || n.removingLocked(w.sid):
 			w.err = errors.New("startup claim already active for sandbox")
 		case !n.nativeAdmissionLocked(w):
@@ -1630,15 +1685,22 @@ func (n *NodeResources) drainLocked() {
 				close(w.probe)
 				return
 			}
-			if limit != nil {
+			// Grants use raw live accounting, including any changes not yet published.
+			current := n.capacityLocked()
+			if limit != nil || !n.admissionWithDisk(&current, w.cpu, w.memory, w.diskBytes, w.diskInodes, &w.credit).Accepting {
+				if n.awaitStandbyEvictionLocked(w, &current) {
+					return
+				}
+				if limit == nil {
+					// Signal even when the block isn't currently actionable (e.g.
+					// CPU only). The coordinator rechecks the head before eviction.
+					if len(n.evictableStandbys) > 0 && n.standbyEvictionSignal != nil {
+						n.standbyEvictionSignal(nil)
+					}
+					return
+				}
 				w.err = limit
 				break
-			}
-			r := w.credit
-			// Grants use live accounting, including any changes not yet published.
-			current := n.capacityLocked()
-			if !n.admissionWithDisk(&current, w.cpu, w.memory, w.diskBytes, w.diskInodes, &r).Accepting {
-				return
 			}
 			if w.externalPersist {
 				if w.err = n.beginWorkLocked(); w.err != nil {
@@ -1648,15 +1710,7 @@ func (n *NodeResources) drainLocked() {
 				n.reservationErrorLocked(w, err)
 				break
 			}
-			c := &StartupClaim{node: n, trace: w.trace, native: w.native, sid: w.sid, vcpus: w.vcpus, cpu: w.cpu, memory: w.memory, declaredMemory: w.declaredMemory, diskBytes: w.diskBytes, diskInodes: w.diskInodes, guestInodes: w.guestInodes}
-			c.transferring = w.externalPersist && w.native.NativeID != ""
-			w.lease, n.claims[w.sid] = c, c
-			n.cpu += w.cpu
-			n.activeClaims++
-			n.pending += w.memory
-			n.pendingDiskBytes += w.diskBytes
-			n.pendingDiskInodes += w.diskInodes
-			n.adjustCommitmentLocked(w.memoryDebit(r.charge), w.diskBytes-r.diskBytes, w.diskInodes-r.diskInodes, 0, 0)
+			n.reserveStartupLocked(w)
 			if !w.externalPersist {
 				n.acceptReservationLocked(w)
 			}
@@ -1670,6 +1724,19 @@ func (n *NodeResources) drainLocked() {
 			close(w.done)
 		}
 	}
+}
+
+func (n *NodeResources) reserveStartupLocked(w *resourceWaiter) {
+	c := &StartupClaim{node: n, trace: w.trace, native: w.native, sid: w.sid, vcpus: w.vcpus, cpu: w.cpu, memory: w.memory, declaredMemory: w.declaredMemory, diskBytes: w.diskBytes, diskInodes: w.diskInodes, guestInodes: w.guestInodes}
+	c.transferring = w.externalPersist && w.native.NativeID != ""
+	w.lease, n.claims[w.sid] = c, c
+	n.cpu += w.cpu
+	n.activeClaims++
+	n.pending += w.memory
+	n.pendingDiskBytes += w.diskBytes
+	n.pendingDiskInodes += w.diskInodes
+	r := w.credit
+	n.adjustCommitmentLocked(w.memoryDebit(r.charge), w.diskBytes-r.diskBytes, w.diskInodes-r.diskInodes, 0, 0)
 }
 
 func (w *resourceWaiter) persist(tx *sql.Tx) error {
@@ -1776,6 +1843,7 @@ func (n *NodeResources) persistAdmission(w *resourceWaiter) (*StartupClaim, erro
 	if !committed {
 		delete(n.claims, w.sid)
 		n.releasePendingLocked(c)
+		delete(n.fillingStandbys, w.sid)
 		r := w.credit
 		n.adjustCommitmentLocked(-w.memoryDebit(r.charge), r.diskBytes-w.diskBytes, r.diskInodes-w.diskInodes, 0, 0)
 		n.reservationErrorLocked(w, writeErr)
@@ -1821,10 +1889,13 @@ type StartupClaim struct {
 	newReservation                  bool
 	previous                        residentReservation
 	native                          nativeOwner
-	transferring                    bool // native admission or transfer has not handed off custody
+	transferring                    bool  // native admission or transfer has not handed off custody
+	takeoverPending                 bool  // opMu: one consumer may claim or refund the reserved transfer
+	transferCustodyLost             error // latched under node.mu until ownership is resolved
 	retryOwned, retryReady          bool
 	nativeIntent                    bool
 	finished                        bool
+	finishSettled                   bool // Durable Finish outcome, protected by NodeResources.mu.
 	startAttempted                  bool
 	custodyUnknown                  bool
 	runtimeCPUUnknown               bool
@@ -2111,6 +2182,11 @@ func (n *NodeResources) releasePendingLocked(c *StartupClaim) {
 	n.pending -= c.memory
 	n.pendingDiskBytes -= c.diskBytes
 	n.pendingDiskInodes -= c.diskInodes
+	if c.native.State == nativeFilling {
+		n.standbyFillPending.add(standbyCharge{memory: -c.memory, diskBytes: -c.diskBytes, diskInodes: -c.diskInodes})
+		n.standbyFillCPU -= c.cpu
+		n.standbyFillClaims--
+	}
 }
 
 // Finish releases startup CPU. Unknown cleanup keeps RAM; only a successful
@@ -2150,7 +2226,7 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 			n.mu.Unlock()
 			return nil
 		}
-		// Retry precisely the SQLite settlement, never the native effects.
+		// Retry only the latched SQLite settlement, never the native effects.
 		owned, ready = c.retryOwned, c.retryReady
 	} else {
 		if ready && c.native.NativeID != "" && (!owned || n.starting[c.sid] == nil) {
@@ -2185,10 +2261,10 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 	retain := owned || c.nativeIntent
 	remove := !retain && c.newReservation
 	var removed residentReservation
-	var chargeDelta int64
+	var chargeDelta, settledCharge int64
 	var err error
 	next := c.native
-	if owned && ready {
+	if owned && ready && !c.runtimeCPURetirementPending {
 		switch c.native.State {
 		case nativeFilling:
 			next.State = nativeStandby
@@ -2227,7 +2303,7 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 			if unknown {
 				charge = declared
 			}
-			chargeDelta = charge - old
+			chargeDelta, settledCharge = charge-old, charge
 			err = requireResidentUpdate(tx.Exec("UPDATE resident SET phase=?,charged=?,reason=? WHERE sid=?", phase, charge, reason, c.sid))
 			if err == nil && n.cfg.Disk != nil {
 				err = requireResidentUpdate(tx.Exec("UPDATE disk_resident SET phase=?,reason=?,guest_inodes=COALESCE(NULLIF(?,0),guest_inodes) WHERE sid=?", diskPhase, diskReason, c.pendingGuestInodes, c.sid))
@@ -2245,7 +2321,9 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 	custodyUnknown := IsIndeterminateCustody(err)
 	c.retryFinish = (!retain || unknown || c.native.NativeID != "") &&
 		!retirementPending && !custodyUnknown && isRetryableLedgerError(err)
-	c.retryOwned, c.retryReady = owned, ready
+	// A proven rollback of anonymous readiness leaves only a cleanup
+	// obligation. Retrying must not make a failed fill claimable.
+	c.retryOwned, c.retryReady = owned, ready && c.native.State != nativeFilling
 	// Admission cleanup never handed a claim to the caller. If its own
 	// settlement is unproven, keep excluding removal rather than allowing
 	// a second teardown based on the failed admission.
@@ -2254,10 +2332,17 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 		delete(n.claims, c.sid)
 	}
 	if err != nil {
+		// The caller cannot continue normal fill cleanup after a failed
+		// settlement. A ledger retry holds the claim and raw commitments,
+		// not an active fill for foreground work to cancel or reclaim.
+		if c.native.State == nativeFilling {
+			delete(n.fillingStandbys, c.sid)
+		}
 		if c.transferring || !retirementPending && !custodyUnknown {
 			n.latchLedgerErrLocked(err)
 		}
 	} else {
+		c.finishSettled = !c.runtimeCPURetirementPending
 		delete(n.pendingCustodyPromotions, c.sid)
 		if next != c.native {
 			n.publishNativeLocked(c.native, next)
@@ -2266,6 +2351,9 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 			n.forgetResidentLocked(c.sid, removed)
 		} else if n.indeterminateCustody[c.sid] == 0 {
 			n.committed += chargeDelta
+			if c.native.State == nativeFilling && next.State == nativeStandby {
+				n.recordReadyStandbyLocked(c, settledCharge)
+			}
 		}
 	}
 	n.publishCapacityLocked()
@@ -2421,6 +2509,11 @@ func (n *NodeResources) removeResident(ctx context.Context, sid, owner string, f
 }
 
 func (n *NodeResources) forgetResidentLocked(sid string, r residentReservation) {
+	if _, withdrawn := n.withdrawnStandbys[sid]; withdrawn {
+		n.standbySettledAt = time.Now()
+	}
+	n.dropStandbyLocked(sid)
+	delete(n.standbyRetirementOnly, sid)
 	delete(n.knownResidents, sid)
 	r.charge = max(r.charge, n.indeterminateCustody[sid])
 	delete(n.indeterminateCustody, sid)
@@ -2470,7 +2563,8 @@ func (n *NodeResources) AdmissionWithDisk(cpuMilli, memoryBytes, rootfsBytes, di
 	if queue {
 		cpuMilli = 0 // CPU headroom can become available while queued.
 	}
-	a := n.admissionWithDisk(s, cpuMilli, StartupMemoryDemand(memoryBytes, n.cfg.StartupMemoryPercent), rootfsBytes, diskInodes, &residentReservation{})
+	advisory := s.standbyAdvisory()
+	a := n.admissionWithDisk(&advisory, cpuMilli, StartupMemoryDemand(memoryBytes, n.cfg.StartupMemoryPercent), rootfsBytes, diskInodes, &residentReservation{})
 	if s.diskEnabled && rootfsBytes > s.diskConfig.MaxSandboxDiskBytes {
 		a.Accepting = false
 		a.Reason = "sandbox disk demand exceeds configured maxSandboxDiskBytes"
@@ -2733,7 +2827,13 @@ func (n *NodeResources) beginResidentRemoval(sid, owner string, slotDirected boo
 	if n.claims[sid] != nil || n.removingLocked(sid) {
 		return errors.New("cannot release resident memory while startup claim remains active")
 	}
-	return n.startResidentGuardLocked(sid, slotDirected)
+	if err := n.startResidentGuardLocked(sid, slotDirected); err != nil {
+		return err
+	}
+	if n.withdrawStandbyLocked(sid) {
+		n.publishCapacityLocked()
+	}
+	return nil
 }
 
 func (n *NodeResources) beginResidentProof(sid string) error {
@@ -2757,6 +2857,7 @@ func (n *NodeResources) endResidentRemoval(sid string) {
 	defer n.inflight.Done()
 	n.mu.Lock()
 	n.releaseRemovalLocked(sid)
+	delete(n.withdrawnStandbys, sid)
 	n.publishCapacityLocked()
 	n.drainLocked()
 	n.mu.Unlock()

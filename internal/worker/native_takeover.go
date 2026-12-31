@@ -19,13 +19,52 @@ type StandbyGeometry struct {
 }
 
 // AcquireStandby records anonymous custody in the reservation transaction,
-// before any native mutation. Only a registered, ready run becomes standby.
+// before any native mutation. It never queues or joins foreground planning.
+// Only a registered, ready run becomes standby.
 func (n *NodeResources) AcquireStandby(ctx context.Context, standbyID, home string, g StandbyGeometry) (*StartupClaim, error) {
 	o := nativeOwner{NativeID: standbyID, Home: home, PoolUUID: n.identity, VCPUs: g.VCPUs, State: nativeFilling}
 	if !o.valid(n.identity) {
 		return nil, errNativeBinding
 	}
 	return n.acquireRun(ctx, o, standbyID, home, g.VCPUs, n.StartupCPUDemand(g.VCPUs), g.MemoryBytes, g.DiskBytes, 0, g.DiskInodes, g.GuestInodes)
+}
+
+func (n *NodeResources) takeoverDemand(g StandbyGeometry) (int64, residentReservation) {
+	credit := residentReservation{exists: true, diskBytes: g.DiskBytes, diskInodes: g.DiskInodes}
+	if n.cfg.MemoryPolicy == MeasuredHeadroom {
+		return StartupMemoryDemand(g.MemoryBytes, n.cfg.StartupMemoryPercent), credit
+	}
+	credit.charge = g.MemoryBytes
+	return 0, credit
+}
+
+func (n *NodeResources) takeoverFitsLocked(cpu, memory int64, credit *residentReservation) bool {
+	if len(n.queue) != 0 || cpu <= 0 {
+		return false
+	}
+	frame := n.capacityLocked()
+	return n.admissionWithDisk(&frame, cpu, memory, credit.diskBytes, credit.diskInodes, credit).Accepting
+}
+
+// TryReserveStandby consumes a published birth only with an actual startup
+// grant. The caller holds the pool lock; no claim lock or I/O is needed here.
+// On success pass the reservation to ProvisionStandby or release it off-lock.
+func (n *NodeResources) TryReserveStandby(ctx context.Context, standby *Standby, sandboxID string) (*StandbyReservation, bool) {
+	if standby == nil || standby.retireFill != nil {
+		return nil, false
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	id := standby.NativeID
+	ready, ok := n.evictableStandbys[id]
+	if !ok || ready.geometry != standby.Geometry {
+		return nil, false
+	}
+	if owner := standby.preparedBy; owner != nil && (owner.w.resources != n || owner.w.config.Home != n.native[id].Home) {
+		return nil, false
+	}
+	x, err := n.reserveStandbyLocked(ctx, n.native[id].Home, standby, sandboxID)
+	return x, err == nil
 }
 
 // TakeoverClaim deliberately has no BeginNative or Register: the exact birth
@@ -37,167 +76,350 @@ func (t *TakeoverClaim) Finish(owned, ready bool) error { return t.lease.Finish(
 
 // ClaimStandby transfers custody only. It neither resumes a monitor nor makes
 // a failed activation reusable. As for cold launches the agent holds its
-// planning slot; the resource authority grants the actual startup budget here.
+// planning slot. Direct callers acquire their startup grant here.
 func (f *Firecracker) ClaimStandby(ctx context.Context, standbyID, sandboxID string, g StandbyGeometry, birth RunIdentity) (*TakeoverClaim, error) {
-	return f.claimStandby(ctx, standbyID, sandboxID, g, birth, (*sql.Tx).Commit)
+	return f.claimStandby(ctx, standbyID, sandboxID, g, birth, nil, (*sql.Tx).Commit)
 }
 
-type nativeTransfer struct {
+type standbyTransferDisposition uint8
+
+const (
+	transferUnresolved standbyTransferDisposition = iota
+	transferNotAttempted
+	transferRolledBack
+	transferRemoved
+)
+
+// This disposition concerns the logical ID, not whether anonymous cleanup
+// succeeded. Its proof comes from the transfer authority, never from absence
+// in the in-memory owner index after a failed acknowledgement.
+type standbyTransferFailure struct {
+	error
+	disposition standbyTransferDisposition
+}
+
+func (e *standbyTransferFailure) Unwrap() error { return e.error }
+
+// StandbyReservation excludes both owners and the exact birth until the
+// transfer is resolved. It grants no authority to resume the guest.
+type StandbyReservation struct {
 	from, to  nativeOwner
-	geometry  StandbyGeometry
-	birth     RunIdentity
+	standby   Standby // immutable retirement receipt, independent of the caller's descriptor
+	slot      int
 	exe       executableIdentity
 	group     *RuntimeCPURun
 	cpuRecord runtimeCPUResourceRun
 	lease     *StartupClaim
 }
 
-func (f *Firecracker) claimStandby(ctx context.Context, standbyID, sandboxID string, g StandbyGeometry, birth RunIdentity, commit func(*sql.Tx) error) (*TakeoverClaim, error) {
-	n := f.w.resources
-	o := nativeOwner{NativeID: standbyID, Home: f.w.config.Home, PoolUUID: n.identity, VCPUs: g.VCPUs, State: nativeStandby}
-	x := nativeTransfer{from: o, to: o.withState(nativeClaiming), geometry: g, birth: birth}
-	x.to.LogicalSID = sandboxID
-	if !x.to.valid(n.identity) || g.MemoryBytes <= 0 || birth.PID <= 1 || birth.StartTicks == 0 ||
-		g.GuestInodes < 0 || n.cfg.Disk == nil && g.GuestInodes != 0 {
-		return nil, errNativeBinding
-	}
-	c := &StartupClaim{node: n, trace: phasetrace.FromContext(ctx), sid: sandboxID, native: x.to,
-		vcpus: g.VCPUs, cpu: n.StartupCPUDemand(g.VCPUs), declaredMemory: g.MemoryBytes, nativeIntent: true, transferring: true}
-	x.lease = c
-	c.previous = residentReservation{exists: true, charge: g.MemoryBytes, diskBytes: g.DiskBytes, diskInodes: g.DiskInodes}
-	if n.cfg.MemoryPolicy == MeasuredHeadroom {
-		c.previous.charge = 0
-		c.memory = StartupMemoryDemand(g.MemoryBytes, n.cfg.StartupMemoryPercent)
-	}
+// Keep single-use state on the shared lease, not a copy of the handle.
+func (x *StandbyReservation) consume() bool {
+	c := x.lease
 	c.opMu.Lock()
-	if err := x.reserve(ctx); err != nil {
-		c.opMu.Unlock()
-		return nil, err
+	defer c.opMu.Unlock()
+	if !c.takeoverPending {
+		return false
+	}
+	c.takeoverPending = false
+	return true
+}
+
+func (x *StandbyReservation) custodyLost() bool {
+	n := x.lease.node
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return x.lease.transferCustodyLost != nil
+}
+
+// Release refunds an unconsumed grant, not the standby's resident charge.
+// The popped birth is retirement-only even between the refund and teardown.
+func (x *StandbyReservation) Release() {
+	if !x.consume() {
+		return
+	}
+	defer x.lease.node.inflight.Done()
+	x.refund(true, nil)
+}
+
+// Refund only a proven non-transfer. Fence the source before giving either
+// ID back, then notify and persist outside both locks.
+func (x *StandbyReservation) refund(retirementOnly bool, retireErr error) (lost error) {
+	c := x.lease
+	n := c.node
+	// Receipt takes the run lock; never nest it under the resource lock.
+	var ceiling int64
+	if x.group != nil {
+		ceiling = x.group.Receipt().Spec.Limit.milli()
+	}
+	defer func() {
+		if lost != nil {
+			lost = errors.Join(lost, n.markNativeCustodyUnknown(x.from.NativeID, lost))
+		}
+	}()
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	lost = c.transferCustodyLost
+	switch {
+	case lost != nil:
+		n.fenceCustodyLocked(x.from.NativeID, c.declaredMemory, c.previous.charge)
+	case retirementOnly:
+		n.markStandbyRetirementOnlyLocked(x.from.NativeID)
+	case retireErr != nil:
+		n.fenceCustodyLocked(x.from.NativeID, 0, 0)
+	}
+	c.transferring = false
+	delete(n.startingIdentities, x.standby.Birth)
+	delete(n.claims, x.from.NativeID)
+	delete(n.claims, c.sid)
+	if lost != nil {
+		// With the source exclusion gone, charge its ceiling directly,
+		// not to the destination lease being refunded.
+		n.fenceCPULocked(x.from.NativeID, max(ceiling, c.runtimeCPUMilli))
+	}
+	n.releasePendingLocked(c)
+	n.committed -= c.memory
+	n.publishCapacityLocked()
+	n.drainLocked()
+	return lost
+}
+
+// Preserve both exclusions and the debit when a commit cannot be proved.
+func (x *StandbyReservation) fenceUnresolved(cause error) {
+	n := x.lease.node
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.fenceCustodyLocked(x.from.NativeID, 0, 0)
+	n.fenceCustodyLocked(x.to.LogicalSID, 0, 0)
+	n.latchLedgerErrLocked(cause)
+	n.publishCapacityLocked()
+	n.drainLocked()
+}
+
+func (x *StandbyReservation) publishTransfer(executable string) error {
+	c := x.lease
+	n, source, dest := c.node, x.from.NativeID, x.to.LogicalSID
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	c.transferring = false
+	n.publishNativeLocked(x.from, x.to)
+	if x.group != nil {
+		delete(n.runtimeCPU.runs, source)
+		n.runtimeCPU.runs[dest] = x.group
+	}
+	delete(n.knownResidents, source)
+	n.knownResidents[dest] = true
+	n.starting[dest] = &startingRun{identity: x.standby.Birth, executable: executable, runtimeCPU: x.group, claimCPU: c.cpu}
+	delete(n.claims, source)
+	if c.transferCustodyLost != nil {
+		c.custodyUnknown = true
+		c.runtimeCPUUnknown = n.runtimeCPU != nil
+		c.fenceCustodyLocked()
+	}
+	n.publishCapacityLocked()
+	n.drainLocked()
+	return c.transferCustodyLost
+}
+
+func (f *Firecracker) claimStandby(ctx context.Context, standbyID, sandboxID string, g StandbyGeometry, birth RunIdentity, x *StandbyReservation, commit func(*sql.Tx) error) (_ *TakeoverClaim, err error) {
+	n := f.w.resources
+	preReserved := x != nil
+	if !preReserved {
+		n.mu.Lock()
+		vm := Standby{NativeID: standbyID, Geometry: g, Birth: birth}
+		x, err = n.reserveStandbyLocked(ctx, f.w.config.Home, &vm, sandboxID)
+		n.mu.Unlock()
+		if err != nil {
+			return nil, &standbyTransferFailure{err, transferNotAttempted}
+		}
+	}
+	c, o := x.lease, x.from
+	if !x.consume() {
+		return nil, &standbyTransferFailure{errNativeBinding, transferNotAttempted}
 	}
 	defer n.inflight.Done()
 
-	// Never hold n.mu during a helper, cgroup or SQLite operation.
-	err := x.authenticate(ctx, f)
+	// A panic before dispatch can refund the grant. Once commit has been
+	// dispatched, only conclusive readback permits releasing either ID.
+	var commitPending, resolved bool
+	defer func() {
+		if !resolved {
+			if commitPending {
+				x.fenceUnresolved(errLedgerCommitUnproven)
+			} else {
+				x.refund(true, nil)
+			}
+		}
+	}()
+
+	// Neither the resource nor the lease mutex spans helper or SQLite I/O.
 	var attempted, committed bool
-	if err == nil {
-		committed, attempted, err = x.transfer(ctx, commit)
+	if !x.custodyLost() {
+		err = x.authenticate(ctx, f)
+	}
+	if err == nil && !x.custodyLost() {
+		committed, attempted, err = x.transfer(ctx, func(tx *sql.Tx) error {
+			commitPending = true
+			return commit(tx)
+		})
 	}
 	if err != nil && attempted {
-		// A lost acknowledgement can mean either side owns the VM. Cancellation
-		// cannot shorten this proof or permit release of either exclusion.
 		var proofErr error
 		committed, proofErr = x.readback()
 		if proofErr != nil {
-			n.mu.Lock()
-			n.latchLedgerErrLocked(errors.Join(errLedgerCommitUnproven, err, proofErr))
-			n.publishCapacityLocked()
-			n.drainLocked()
-			n.mu.Unlock()
-			c.opMu.Unlock()
-			return nil, errors.Join(errIndeterminateCustody, err, proofErr)
+			err = errors.Join(errLedgerCommitUnproven, err, proofErr)
+			resolved = true
+			x.fenceUnresolved(err)
+			return nil, errors.Join(errIndeterminateCustody, err)
 		}
+		commitPending = committed
 	}
 	if err == nil {
 		err = ctx.Err()
 	}
 	var retireErr error
+	var retireRetry bool
 	if attempted && !committed {
 		// A second caller must not take the original while cleanup starts.
 		retireErr = n.transitionNative(context.Background(), o, nativeRetiring, nil)
+		retireRetry = retryableRetirementTransition(retireErr)
 	}
 	// Resolve the WAL outcome before giving either ID back. An interrupted
 	// transfer must never be returned to a caller as authority to resume.
-	n.mu.Lock()
-	c.transferring = false
+	resolved = true
 	if committed {
-		n.publishNativeLocked(o, x.to)
-		if x.group != nil {
-			delete(n.runtimeCPU.runs, standbyID)
-			n.runtimeCPU.runs[sandboxID] = x.group
+		if lost := x.publishTransfer(f.w.config.Firecracker); lost != nil {
+			defer func() { err = errors.Join(err, c.Finish(true, false)) }()
+			return nil, errors.Join(lost, err, n.persistNativeCustodyLoss(sandboxID, lost))
 		}
-		delete(n.knownResidents, standbyID)
-		n.knownResidents[sandboxID] = true
-		n.starting[sandboxID] = &startingRun{identity: birth, executable: f.w.config.Firecracker, runtimeCPU: x.group, claimCPU: c.cpu}
-	} else {
-		delete(n.startingIdentities, birth)
-		delete(n.claims, sandboxID)
-		n.releasePendingLocked(c)
-		n.committed -= c.memory
+	} else if lost := x.refund(retireRetry || preReserved && !attempted, retireErr); lost != nil {
+		disposition := transferNotAttempted
+		if attempted {
+			disposition = transferRolledBack
+		}
+		return nil, &standbyTransferFailure{errors.Join(lost, err, retireErr), disposition}
 	}
-	delete(n.claims, standbyID)
-	n.publishCapacityLocked()
-	n.drainLocked()
-	n.mu.Unlock()
-	c.opMu.Unlock()
 	if err == nil {
 		return &TakeoverClaim{lease: c}, nil
 	}
 	if !attempted {
-		return nil, err
+		return nil, &standbyTransferFailure{err, transferNotAttempted}
+	}
+	if retireErr != nil {
+		if retireRetry {
+			err = errors.Join(err, ErrStandbyRetirementRetry, retireErr)
+		} else {
+			err = errors.Join(err, retireErr, n.markNativeCustodyUnknown(standbyID, retireErr))
+		}
+		return nil, &standbyTransferFailure{err, transferRolledBack}
 	}
 	cleanup, cancel := f.w.operation(context.WithoutCancel(ctx))
 	defer cancel()
-	id := sandboxID
-	if committed {
-		if settleErr := c.Finish(true, false); settleErr != nil {
-			return nil, errors.Join(err, settleErr, n.markNativeCustodyUnknown(sandboxID, settleErr))
+	if !committed {
+		i := core.Instance{ID: standbyID}
+		if _, ok := f.driver.(fcStandbyDriver); ok {
+			standby := Standby{NativeID: standbyID, Geometry: g, Birth: birth, Slot: x.slot}
+			run := fcRun{PID: int(birth.PID), StartTicks: birth.StartTicks}
+			retireErr = f.retireStandby(cleanup, i, standby, run, nativeRetiring, true, nil)
+		} else {
+			dispatched, removeErr := f.removeVM(cleanup, i, nil)
+			switch {
+			case removeErr == nil:
+			case !dispatched && !IsIndeterminateCustody(removeErr) && !errors.Is(removeErr, errLedgerCommitUnproven) &&
+				!errors.Is(removeErr, errResidentOwner) && !errors.Is(removeErr, errNativeBinding) && nativeObservationError(removeErr) != nil:
+				retireErr = errors.Join(ErrStandbyRetirementRetry, removeErr)
+			default:
+				retireErr = errors.Join(errIndeterminateCustody, removeErr, n.markNativeCustodyUnknown(standbyID, removeErr))
+			}
 		}
-	} else {
-		id = standbyID
-		if retireErr != nil {
-			return nil, errors.Join(err, retireErr, n.markNativeCustodyUnknown(id, retireErr))
+		if retireErr == nil {
+			retireErr = ErrStandbyNotTransferred
 		}
+		return nil, &standbyTransferFailure{errors.Join(err, retireErr), transferRolledBack}
 	}
-	if removeErr := f.Remove(cleanup, core.Instance{ID: id}); removeErr != nil {
-		return nil, errors.Join(err, removeErr, n.markNativeCustodyUnknown(id, removeErr))
+	if settleErr := c.Finish(true, false); settleErr != nil {
+		return nil, errors.Join(err, settleErr, n.markNativeCustodyUnknown(sandboxID, settleErr))
 	}
-	return nil, err
+	if removeErr := f.Remove(cleanup, core.Instance{ID: sandboxID}); removeErr != nil {
+		return nil, errors.Join(err, removeErr, n.markNativeCustodyUnknown(sandboxID, removeErr))
+	}
+	return nil, &standbyTransferFailure{err, transferRemoved}
 }
 
-func (x *nativeTransfer) reserve(ctx context.Context) error {
-	c := x.lease
-	n, source, dest := c.node, x.from.NativeID, c.sid
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
+func (n *NodeResources) markStandbyRetirementOnlyLocked(id string) {
+	if n.standbyRetirementOnly == nil {
+		n.standbyRetirementOnly = make(map[string]bool)
 	}
-	if n.native[source] != x.from || n.native[dest].NativeID != "" || !n.knownResidents[source] || n.knownResidents[dest] || n.startingIdentities[x.birth] {
-		return errNativeBinding
+	n.standbyRetirementOnly[id] = true
+}
+
+// All refusal paths precede the first mutation. Publish as transferring so
+// a concurrent loss can be latched without guessing which ID owns the birth.
+func (n *NodeResources) reserveStandbyLocked(ctx context.Context, home string, vm *Standby, dest string) (*StandbyReservation, error) {
+	source, g, birth := vm.NativeID, vm.Geometry, vm.Birth
+	from := nativeOwner{NativeID: source, Home: home, PoolUUID: n.identity, VCPUs: g.VCPUs, State: nativeStandby}
+	to := from.withState(nativeClaiming)
+	to.LogicalSID = dest
+	if !to.valid(n.identity) || g.MemoryBytes <= 0 || birth.PID <= 1 || birth.StartTicks == 0 ||
+		g.GuestInodes < 0 || n.cfg.Disk == nil && g.GuestInodes != 0 {
+		return nil, errNativeBinding
 	}
-	for _, id := range [...]string{source, dest} {
-		if n.nativeCustodyFencedLocked(id) || n.rebootRetiredUnknownCustody[id] || n.fencedCPUMilli[id] != 0 ||
-			n.claims[id] != nil || n.removingLocked(id) || n.starting[id] != nil {
-			return errIndeterminateCustody
-		}
+	conflict := func(id string) bool {
+		return n.nativeCustodyFencedLocked(id) || n.rebootRetiredUnknownCustody[id] || n.fencedCPUMilli[id] != 0 ||
+			n.claims[id] != nil || n.removingLocked(id) || n.starting[id] != nil
 	}
+	if n.native[dest].NativeID != "" || n.knownResidents[dest] {
+		return nil, errNativeBinding
+	}
+	if conflict(dest) || n.runtimeCPU != nil && n.runtimeCPU.runs[dest] != nil {
+		return nil, errIndeterminateCustody
+	}
+	if n.native[source] != from || !n.knownResidents[source] || n.startingIdentities[birth] || n.standbyRetirementOnly[source] {
+		return nil, errNativeBinding
+	}
+	if conflict(source) {
+		return nil, errIndeterminateCustody
+	}
+	var group *RuntimeCPURun
 	if n.runtimeCPU != nil {
-		x.group = n.runtimeCPU.runs[source]
-		if x.group == nil || n.runtimeCPU.runs[dest] != nil {
-			return errIndeterminateCustody
+		group = n.runtimeCPU.runs[source]
+		if group == nil {
+			return nil, errIndeterminateCustody
 		}
 	}
-	frame := n.capacityLocked()
-	if len(n.queue) != 0 || c.cpu <= 0 || !n.admissionWithDisk(&frame, c.cpu, c.memory, x.geometry.DiskBytes, x.geometry.DiskInodes, &c.previous).Accepting {
-		return ErrResourceUnavailable
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	cpu := n.StartupCPUDemand(g.VCPUs)
+	memory, credit := n.takeoverDemand(g)
+	if !n.takeoverFitsLocked(cpu, memory, &credit) {
+		return nil, ErrResourceUnavailable
+	}
+	trace := phasetrace.FromContext(ctx)
 	if err := n.beginWorkLocked(); err != nil {
-		return err
+		return nil, err
 	}
+	c := &StartupClaim{node: n, trace: trace, sid: dest, native: to,
+		vcpus: g.VCPUs, cpu: cpu, memory: memory, declaredMemory: g.MemoryBytes,
+		previous: credit, nativeIntent: true, transferring: true, takeoverPending: true}
 	if n.startingIdentities == nil {
 		n.startingIdentities = make(map[RunIdentity]bool)
 	}
-	n.startingIdentities[x.birth] = true
+	n.startingIdentities[birth] = true
+	n.dropStandbyLocked(source)
 	n.claims[source], n.claims[dest] = c, c
 	n.activeClaims++
 	n.cpu += c.cpu
 	n.pending += c.memory
 	n.committed += c.memory
 	n.publishCapacityLocked()
-	return nil
+	return &StandbyReservation{from: from, to: to, standby: *vm, group: group, lease: c}, nil
 }
 
-func (x *nativeTransfer) authenticate(ctx context.Context, f *Firecracker) error {
+func (x *StandbyReservation) authenticate(ctx context.Context, f *Firecracker) error {
 	n, source, dest := x.lease.node, x.from.NativeID, x.to.LogicalSID
 	for _, path := range [...]string{f.netPathByNativeID(dest), f.vmDirByNativeID(dest), f.materializedSnapshotDir(dest)} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
@@ -227,9 +449,10 @@ func (x *nativeTransfer) authenticate(ctx context.Context, f *Firecracker) error
 		return err
 	}
 	if !status.Alive || !status.AirGapped || status.UFFD || status.Slot != network.Index ||
-		status.Run != (firecracker.RunIdentity{PID: int(x.birth.PID), StartTicks: x.birth.StartTicks}) {
+		status.Run != (firecracker.RunIdentity{PID: int(x.standby.Birth.PID), StartTicks: x.standby.Birth.StartTicks}) {
 		return errIndeterminateCustody
 	}
+	x.slot = network.Index
 	if x.group != nil {
 		if err := n.verifyRuntimeCPUBoundary(); err != nil {
 			return err
@@ -243,7 +466,7 @@ func (x *nativeTransfer) authenticate(ctx context.Context, f *Firecracker) error
 		}
 		x.lease.runtimeCPUOperation = x.cpuRecord.operation
 	}
-	x.exe, err = n.verifyNativeBirth(x.birth, f.w.config.Firecracker, x.group)
+	x.exe, err = n.verifyNativeBirth(x.standby.Birth, f.w.config.Firecracker, x.group)
 	return err
 }
 
@@ -262,7 +485,7 @@ func (n *NodeResources) verifyNativeBirth(birth RunIdentity, executable string, 
 
 // The ledger DSN uses _txlock=immediate and foreign keys. Do not rename a
 // parent in place: both child tables reference resident and cascade on delete.
-func (x *nativeTransfer) transfer(ctx context.Context, commit func(*sql.Tx) error) (committed, attempted bool, err error) {
+func (x *StandbyReservation) transfer(ctx context.Context, commit func(*sql.Tx) error) (committed, attempted bool, err error) {
 	c, source, dest := x.lease, x.from.NativeID, x.to.LogicalSID
 	n := c.node
 	tx, err := n.db.BeginTx(ctx, nil)
@@ -292,12 +515,12 @@ func (x *nativeTransfer) transfer(ctx context.Context, commit func(*sql.Tx) erro
 		SELECT ?,bytes,charged+?,phase,reason,owner,pid,start_ticks,uid,exe_dev,exe_ino FROM resident
 		WHERE sid=? AND owner=? AND phase='resident' AND reason='' AND bytes=? AND charged=?
 		AND pid=? AND start_ticks=? AND uid=? AND exe_dev=? AND exe_ino=?`, dest, c.memory, source, x.from.Home,
-		c.declaredMemory, c.previous.charge, x.birth.PID, x.birth.StartTicks, x.birth.UID, x.exe.device, x.exe.inode))
+		c.declaredMemory, c.previous.charge, x.standby.Birth.PID, x.standby.Birth.StartTicks, x.standby.Birth.UID, x.exe.device, x.exe.inode))
 	if err != nil {
 		return false, false, err
 	}
 	if n.cfg.Disk != nil {
-		g := x.geometry
+		g := x.standby.Geometry
 		err = requireResidentUpdate(tx.Exec(`UPDATE disk_resident SET sid=? WHERE sid=? AND owner=? AND phase='resident'
 			AND reason='' AND disk_bytes=? AND disk_inodes=? AND guest_inodes=?`, dest, source, x.from.Home, g.DiskBytes, g.DiskInodes, g.GuestInodes))
 		if err != nil {
@@ -323,7 +546,7 @@ func (x *nativeTransfer) transfer(ctx context.Context, commit func(*sql.Tx) erro
 
 // A single fresh SQLite snapshot must prove exactly one complete disposition.
 // Never infer rollback from a missing destination alone.
-func (x *nativeTransfer) readback() (bool, error) {
+func (x *StandbyReservation) readback() (bool, error) {
 	var sid, owner, binding string
 	var birth RunIdentity
 	var exe executableIdentity
@@ -335,7 +558,7 @@ func (x *nativeTransfer) readback() (bool, error) {
 		AND (SELECT COUNT(*) FROM resident WHERE sid IN (?,?))=1`, nativeOwnerKey+x.from.NativeID, nativeBindingKey+x.to.LogicalSID,
 		x.from.NativeID, x.to.LogicalSID, x.from.Home, x.from.NativeID, x.to.LogicalSID).
 		Scan(&owner, &binding, &sid, &memory, &charge, &birth.PID, &birth.StartTicks, &birth.UID, &exe.device, &exe.inode)
-	if err != nil || birth != x.birth || exe != x.exe || memory != x.geometry.MemoryBytes {
+	if err != nil || birth != x.standby.Birth || exe != x.exe || memory != x.standby.Geometry.MemoryBytes {
 		return false, errors.Join(errNativeBinding, err)
 	}
 	if sid == x.to.LogicalSID && owner == x.to.encoded() && binding == owner && charge == x.lease.previous.charge+x.lease.memory {

@@ -186,7 +186,7 @@ func (f *Firecracker) aliasStatus(ctx context.Context, b runBinding, retained *f
 	n := f.w.resources
 	o := n.nativeFor(b.resourceSID)
 	driver, ok := f.driver.(fcStatusDriver)
-	if !ok || o.LogicalSID != b.resourceSID || o.NativeID != b.nativeID || o.Home != f.w.config.Home ||
+	if !ok || o.sid() != b.resourceSID || o.NativeID != b.nativeID || o.Home != f.w.config.Home ||
 		n.NativeCustodyUnknown(b.resourceSID) || n.RebootRetiredUnknownCustody(b.resourceSID) {
 		return firecracker.Status{}, recoveryResident{}, errIndeterminateCustody
 	}

@@ -7,9 +7,37 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/cwj2001/cellglen/internal/diagnostics"
 )
+
+func TestStandbyPressureFreshnessAfterWallClockRollback(t *testing.T) {
+	n, _ := diagnosticResourcePool(t)
+	sample := time.Now()
+	settled := sample.Add(-time.Second)
+	// Go exposes no wall-only clock adjustment. Copy just the packed wall
+	// word of this local time.Time, leaving its monotonic reading intact.
+	earlier := sample.Add(-time.Minute)
+	*(*uint64)(unsafe.Pointer(&sample)) = *(*uint64)(unsafe.Pointer(&earlier))
+	if !sample.After(settled) || !sample.UTC().Before(settled) {
+		t.Fatal("test clock did not step back independently of monotonic time")
+	}
+	n.mu.Lock()
+	n.frame.at = sample
+	n.publishCapacityLocked()
+	n.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := n.AwaitStandbySample(ctx, settled); err != nil {
+		t.Fatal(err)
+	}
+	ram, ok := n.ObservePhysicalMemory(ctx)
+	capacity := n.ObserveCapacity(ctx)
+	if !ok || !ram.ObservedAt.After(settled) || !capacity.ObservedAt.After(settled) {
+		t.Fatalf("consumers disagreed with the sample waiter: balloon=%v demoter=%v", ram.ObservedAt, capacity.ObservedAt)
+	}
+}
 
 func TestPlacementTracksStartupPipelineWithoutDoubleChargingClaims(t *testing.T) {
 	n, _ := diagnosticResourcePool(t)

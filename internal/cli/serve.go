@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"reflect"
 	"syscall"
 	"time"
 
@@ -34,8 +35,12 @@ func watchCredentials(ctx context.Context, log *slog.Logger, watch func(context.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		watch(ctx, time.Minute, hup, func(error) {
-			log.Warn("local credential or configuration reload failed")
+		watch(ctx, time.Minute, hup, func(err error) {
+			if errors.Is(err, errNodeStandbyPoolRestart) {
+				log.Warn("local credential or configuration reload failed", "reason", errNodeStandbyPoolRestart.Error())
+			} else {
+				log.Warn("local credential or configuration reload failed")
+			}
 		})
 	}()
 	return func() {
@@ -362,11 +367,19 @@ func serveNodeAgentConfig(ctx context.Context, path string) error {
 	return agent.Run(ctx)
 }
 
-func loadNodeReloadConfig(path string, startup nodeagent.Config) (nodeagent.Config, error) {
+var errNodeStandbyPoolRestart = errors.New("standbyPool changes require restarting the node agent")
+
+func loadNodeReloadConfig(path string, startup nodeagent.Config, reloadHostPolicy bool) (nodeagent.Config, error) {
 	cfg, err := nodeagent.Load(path)
 	if err != nil || cfg.ID != startup.ID || cfg.ClusterID != startup.ClusterID ||
 		cfg.ControllerIdentity != startup.ControllerIdentity && !controlstreams.AllowsName(startup.ControllerIdentities, cfg.ControllerIdentity) {
 		return nodeagent.Config{}, errors.New("invalid node reload configuration")
+	}
+	if reloadHostPolicy {
+		current, next := startup.StandbyPool, cfg.StandbyPool
+		if (current != nil && current.Enabled || next != nil && next.Enabled) && !reflect.DeepEqual(current, next) {
+			return nodeagent.Config{}, errNodeStandbyPoolRestart
+		}
 	}
 	return cfg, nil
 }
@@ -375,7 +388,7 @@ func reloadNodeStreamVerifyKeys(path string, startup nodeagent.Config, agent *no
 	if len(startup.StreamVerifyKeys) == 0 {
 		return nil
 	}
-	cfg, err := loadNodeReloadConfig(path, startup)
+	cfg, err := loadNodeReloadConfig(path, startup, false)
 	if err != nil {
 		return err
 	}
@@ -383,7 +396,7 @@ func reloadNodeStreamVerifyKeys(path string, startup nodeagent.Config, agent *no
 }
 
 func reloadNodeSharedFS(path string, startup nodeagent.Config, agent *nodeagent.Agent) error {
-	cfg, err := loadNodeReloadConfig(path, startup)
+	cfg, err := loadNodeReloadConfig(path, startup, true)
 	if err != nil {
 		return err
 	}

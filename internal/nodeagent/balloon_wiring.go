@@ -116,13 +116,12 @@ func (a *Agent) ReconcileBalloon(ctx context.Context) (BalloonReconcileReport, e
 		syncBalloonGauge(a.redMetrics.Load(), controller)
 		return BalloonReconcileReport{}, err
 	}
-	pressure, ok := HostMemoryPressureFromResources(ctx, a.resources)
-	if !ok {
-		return BalloonReconcileReport{}, errors.New("host memory pressure unavailable")
+	pressure, err := a.balloonPressure(ctx)
+	if err != nil {
+		return BalloonReconcileReport{}, err
 	}
-	pressure.PSI, _ = a.samplePSI()
 	var candidates []SandboxBalloonCandidate
-	err := a.visitResourceCandidates(ctx, true, func(i instanceDTO, _ string, activity sandboxActivity) {
+	err = a.visitResourceCandidates(ctx, true, func(i instanceDTO, _ string, activity sandboxActivity) {
 		candidates = append(candidates, SandboxBalloonCandidate{
 			SandboxID: i.ID, State: "running", AssignedMemoryMiB: int64(i.MemoryMB),
 			ActivelyExecuting: activity.inflight > 0, LastActiveAt: activity.lastActiveAt,
@@ -137,9 +136,20 @@ func (a *Agent) ReconcileBalloon(ctx context.Context) (BalloonReconcileReport, e
 		candidates = slices.DeleteFunc(candidates, func(c SandboxBalloonCandidate) bool { return a.custodyUnknown[c.SandboxID] })
 	}
 	a.mu.Unlock()
-	report, err := controller.Reconcile(ctx, pressure, candidates)
+	report, err := controller.reconcile(ctx, pressure, candidates, a.standbyPool.pressureReclaimer(evictBalloon), a.balloonPressure)
 	syncBalloonGauge(a.redMetrics.Load(), controller)
 	return report, err
+}
+
+func (a *Agent) balloonPressure(ctx context.Context) (HostMemoryPressure, error) {
+	pressure, ok := HostMemoryPressureFromResources(ctx, a.resources)
+	if !ok {
+		return HostMemoryPressure{}, errors.New("host memory pressure unavailable")
+	}
+	var psi PSISnapshot
+	pressure.PSI, psi = a.samplePSI()
+	pressure.psiStale = pressure.PSI.Supported && !psi.Supported
+	return pressure, nil
 }
 
 func (a *Agent) configureBalloon(ctx context.Context, i core.Instance) {

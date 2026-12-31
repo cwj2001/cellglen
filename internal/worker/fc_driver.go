@@ -25,6 +25,7 @@ var _ fcUFFDRestoreDriver = fcDriverAdapter{}
 var _ fcCustodyDriver = fcDriverAdapter{}
 var _ fcRewindStopper = fcDriverAdapter{}
 var _ fcLiveVolumeDriver = fcDriverAdapter{}
+var _ fcStandbyDriver = fcDriverAdapter{}
 
 func (n fcNetwork) driverNetwork() firecracker.Network {
 	if n.Vsock {
@@ -40,6 +41,11 @@ func (d fcDriverAdapter) Boot(ctx context.Context, id string, m firecracker.Mach
 
 func (d fcDriverAdapter) Restore(ctx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement) (fcRun, error) {
 	r, err := d.Driver.Restore(ctx, id, s, disk, n.driverNetwork(), firecracker.Placement{Name: p.Name})
+	return fcRun(r), err
+}
+
+func (d fcDriverAdapter) PrepareStandby(ctx, ackCtx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement) (fcRun, error) {
+	r, err := d.Driver.PrepareStandby(firecracker.WithStandbySpawnACKContext(ctx, ackCtx), id, s, disk, n.driverNetwork(), firecracker.Placement{Name: p.Name})
 	return fcRun(r), err
 }
 

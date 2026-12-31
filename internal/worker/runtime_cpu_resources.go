@@ -853,7 +853,11 @@ func (c *StartupClaim) beginRuntimeCPUNative() error {
 	p := n.cfg.RuntimeCPU
 	receipt := n.runtimeCPU.receipt
 	quota := p.runQuota(receipt.ParentLimit, c.vcpus)
-	receipt.Spec = RuntimeCPURunSpec{Name: "run-" + operation, PoolID: n.identity, Home: owner, OperationID: operation, Limit: RuntimeCPULimit{QuotaUS: quota, PeriodUS: p.PeriodUS}, Weight: p.Weight, StartupWeight: p.StartupWeight}
+	startupWeight := p.StartupWeight
+	if c.native.State == nativeFilling {
+		startupWeight = 0
+	}
+	receipt.Spec = RuntimeCPURunSpec{Name: "run-" + operation, PoolID: n.identity, Home: owner, OperationID: operation, Limit: RuntimeCPULimit{QuotaUS: quota, PeriodUS: p.PeriodUS}, Weight: p.Weight, StartupWeight: startupWeight}
 	encoded, err := runtimeCPUEncodeReceipt(receipt)
 	if err != nil {
 		return err

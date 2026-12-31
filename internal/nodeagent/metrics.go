@@ -89,6 +89,11 @@ func (a *Agent) WriteRuntimeMetrics(ctx context.Context, w io.Writer) error {
 	if err := a.writeSQLiteBatchMetrics(w); err != nil {
 		return err
 	}
+	if p := a.standbyPool; p != nil {
+		if err := p.writeMetrics(w); err != nil {
+			return err
+		}
+	}
 	return a.writeHelperMetrics(ctx, w)
 }
 

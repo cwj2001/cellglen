@@ -5,11 +5,13 @@ package worker
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"math"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -25,11 +27,11 @@ var testStandbyBirth = RunIdentity{PID: math.MaxInt32, StartTicks: 410, UID: 100
 
 type nativeInventoryDriver struct {
 	exitCustodyDriver
-	killErr          error
-	beforeKill       func()
-	destination      firecracker.Status
-	destinationErr   error
-	checkDestination func(string)
+	killErr, statusErr error
+	beforeKill         func()
+	destination        firecracker.Status
+	destinationErr     error
+	checkDestination   func(string)
 }
 
 func (d *nativeInventoryDriver) Status(ctx context.Context, id string) (firecracker.Status, error) {
@@ -38,6 +40,9 @@ func (d *nativeInventoryDriver) Status(ctx context.Context, id string) (firecrac
 			d.checkDestination(id)
 		}
 		return d.destination, d.destinationErr
+	}
+	if d.statusErr != nil {
+		return firecracker.Status{}, d.statusErr
 	}
 	return d.exitCustodyDriver.Status(ctx, id)
 }
@@ -102,6 +107,249 @@ func assertNativeState(t *testing.T, n *NodeResources, logical, state string) {
 		logical != "" && (binding != owner || n.nativeFor(logical) != o) || logical == "" && binding != "" {
 		t.Fatalf("want logical=%q state=%q; owner=%q binding=%q index=%+v", logical, state, owner, binding, o)
 	}
+}
+
+func TestStandbyReservationRetainsReadyOnRefusal(t *testing.T) {
+	f, _, g := nativeStandbyFixture(t, MeasuredHeadroom)
+	n, ctx := f.w.resources, t.Context()
+	vm := &Standby{NativeID: testStandbyID, Geometry: g, Birth: testStandbyBirth}
+	if !n.PublishStandby(testStandbyID, g) {
+		t.Fatal("standby was not published")
+	}
+	refused := func(ctx context.Context) {
+		t.Helper()
+		if x, ok := n.TryReserveStandby(ctx, vm, testLogicalSID); ok || x != nil {
+			x.Release()
+			t.Fatal("reservation should have been refused")
+		}
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if _, ready := n.evictableStandbys[vm.NativeID]; !ready || n.claims[vm.NativeID] != nil ||
+			n.claims[testLogicalSID] != nil || n.startingIdentities[vm.Birth] {
+			t.Fatal("refusal consumed an identity or withdrew advisory credit")
+		}
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	refused(cancelled)
+	func() {
+		fcMust(t, n.beginResidentRemoval(testLogicalSID, f.w.config.Home, true))
+		defer n.endResidentRemoval(testLogicalSID)
+		refused(ctx)
+	}()
+	busy, err := n.AcquireWithDisk(ctx, "busy", f.w.config.Home, 3000, 64<<20, 64<<20, 4)
+	fcMust(t, err)
+	refused(ctx)
+	fcMust(t, busy.Finish(false, false))
+
+	x, ok := n.TryReserveStandby(ctx, vm, testLogicalSID)
+	if !ok {
+		t.Fatal("healthy standby unavailable after contention cleared")
+	}
+	defer x.Release()
+	// A cold spillover queues after the pop. Re-running admission here
+	// would reject the reserved transfer and strand the FIFO head.
+	head, _ := queueStandbyTestForeground(t, n, f.w.config.Home, "spillover", 4000, 64<<20, 64<<20, 4)
+	waitResource(t, n, func(s NodeResourceStatus) bool { return s.Waiting == 1 })
+	take, err := f.claimStandby(ctx, vm.NativeID, testLogicalSID, g, vm.Birth, x, (*sql.Tx).Commit)
+	fcMust(t, err)
+	if n.OwnsAnonymousStandby(testStandbyID) || len(n.AnonymousStandbys(f.w.config.Home)) != 0 {
+		t.Fatal("transferred native birth still counts as anonymous")
+	}
+	requireStandbyWaiting(t, head)
+	fcMust(t, take.Finish(true, true))
+	fcMust(t, requireStandbyGranted(t, head).Finish(false, false))
+}
+
+func TestStandbyReservationLatchesCustodyLoss(t *testing.T) {
+	for _, phase := range []string{"pending", "release", "authentication", "rollback", "commit", "publication"} {
+		t.Run(phase, func(t *testing.T) {
+			f, d, i, tpl := standbyEngineWithPolicy(t, "", MeasuredHeadroom)
+			n := f.w.resources
+			vm := mustPrepareStandby(t, f, tpl)
+			x := mustReserveStandby(t, f, vm, i.ID)
+			loss := errors.New("lost registered birth")
+			var notified string
+			n.SetCustodyNotifier(func(id string) { notified = id })
+			lose := func(id string) {
+				t.Helper()
+				err := n.markNativeCustodyUnknown(id, loss)
+				if !IsIndeterminateCustody(err) || !errors.Is(err, loss) || notified != "" ||
+					n.NativeCustodyUnknown(vm.NativeID) || n.NativeCustodyUnknown(i.ID) {
+					t.Fatalf("tentative transfer guessed an owner: %v, notification=%q", err, notified)
+				}
+			}
+			if phase == "pending" || phase == "release" {
+				lose(vm.NativeID)
+			}
+			if phase == "authentication" {
+				d.statusError = func(id string, _ firecracker.Status) error {
+					if id == i.ID {
+						lose(id)
+					}
+					return nil
+				}
+			}
+			commit := func(tx *sql.Tx) error {
+				switch phase {
+				case "rollback":
+					lose(i.ID)
+					fcMust(t, tx.Rollback())
+					return sql.ErrTxDone
+				case "commit":
+					lose(vm.NativeID)
+					return tx.Commit()
+				case "publication":
+					fcMust(t, tx.Commit())
+					// Hold the publisher's lease lock at the WAL boundary. A
+					// concurrent notification must latch without waiting for it.
+					x.lease.opMu.Lock()
+					defer x.lease.opMu.Unlock()
+					latched := make(chan bool, 1)
+					go func() {
+						err := n.markNativeCustodyUnknown(vm.NativeID, loss)
+						latched <- errors.Is(err, loss) && x.custodyLost()
+					}()
+					select {
+					case ok := <-latched:
+						if !ok {
+							t.Fatal("loss was not visible before publication")
+						}
+					case <-time.After(time.Second):
+						t.Fatal("loss notification waited for the publishing lease")
+					}
+					return nil
+				default:
+					t.Fatal("custody loss did not prevent transfer")
+					return nil
+				}
+			}
+			committed := phase == "commit" || phase == "publication"
+			if phase == "release" {
+				x.Release()
+			} else {
+				_, err := f.provisionStandby(t.Context(), i, core.Storage{}, vm, x, commit)
+				if !errors.Is(err, loss) || IsIndeterminateCustody(err) != committed ||
+					errors.Is(err, ErrStandbyRejected) || errors.Is(err, ErrStandbyNotTransferred) {
+					t.Fatalf("wrong logical disposition: %v", err)
+				}
+			}
+			owner, other := vm.NativeID, i.ID
+			if committed {
+				owner, other = i.ID, vm.NativeID
+			}
+			if notified != owner || !n.NativeCustodyUnknown(owner) || n.NativeCustodyUnknown(other) ||
+				d.resumes+d.stops+d.cleans+d.kills != 0 || n.committed != vm.Geometry.MemoryBytes ||
+				n.activeClaims != 0 || n.cpu != 0 || n.pending != 0 || len(n.claims)+len(n.startingIdentities) != 0 {
+				t.Fatalf("loss did not fence only %q: notification=%q, status=%+v", owner, notified, n.Status())
+			}
+			requireLedgerResident(t, n, owner, "unknown", vm.Geometry.MemoryBytes, startupCustodyUnknownReason)
+			requireLedgerResident(t, n, other, "", 0, "")
+		})
+	}
+}
+
+func TestStandbyCommittedLossSettlesOnNotifierPanic(t *testing.T) {
+	f, d, i, tpl := standbyEngineWithPolicy(t, "", MeasuredHeadroom)
+	n := f.w.resources
+	vm := mustPrepareStandby(t, f, tpl)
+	x := mustReserveStandby(t, f, vm, i.ID)
+	fault := errors.New("custody notifier panic")
+	n.SetCustodyNotifier(func(string) { panic(fault) })
+	func() {
+		defer func() {
+			if got := recover(); got != fault {
+				t.Fatalf("lost original notifier panic: %v", got)
+			}
+		}()
+		_, _ = f.provisionStandby(t.Context(), i, core.Storage{}, vm, x, func(tx *sql.Tx) error {
+			fcMust(t, tx.Commit())
+			_ = n.markNativeCustodyUnknown(vm.NativeID, unix.EIO)
+			return nil
+		})
+	}()
+	assertStandbyLeaseReleased(t, x)
+	if d.resumes != 0 || !n.NativeCustodyUnknown(i.ID) || n.NativeCustodyUnknown(vm.NativeID) ||
+		n.activeClaims != 0 || n.cpu != 0 || n.pending != 0 || n.committed != vm.Geometry.MemoryBytes ||
+		len(n.claims)+len(n.starting)+len(n.startingIdentities) != 0 {
+		t.Fatalf("notifier panic stranded startup or lost the committed fence: %+v", n.Status())
+	}
+	requireLedgerResident(t, n, i.ID, "unknown", vm.Geometry.MemoryBytes, startupCustodyUnknownReason)
+}
+
+func TestProvisionStandbyRollbackRetriesRejectedRetirementWrite(t *testing.T) {
+	f, d, i, tpl := standbyEngineFixture(t, "")
+	standby := mustPrepareStandby(t, f, tpl)
+	n := f.w.resources
+	reservation := mustReserveStandby(t, f, standby, i.ID)
+	var unlock func()
+	interruptNativeLedgerAck(t, n, func(_ driver.Conn, tx driver.Tx) error {
+		fcMust(t, tx.Rollback())
+		// The independent WAL reader can prove rollback. The writer cannot
+		// persist nativeRetiring until this second transaction releases it.
+		unlock = runtimeCPULockLedger(t, n, "immediate")
+		return sql.ErrTxDone
+	})
+	_, err := n.db.Exec("PRAGMA busy_timeout=0")
+	fcMust(t, err)
+
+	_, err = f.ProvisionStandby(t.Context(), i, core.Storage{}, standby, reservation)
+	startup, ok := errors.AsType[*StartupError](err)
+	failure, classified := errors.AsType[*standbyTransferFailure](err)
+	n.mu.Lock()
+	writeErr := n.ledgerErr
+	n.mu.Unlock()
+	if !ok || !startup.CleanupComplete() || startup.NativeStarted() || IsIndeterminateCustody(err) ||
+		!classified || failure.disposition != transferRolledBack || !errors.Is(err, sql.ErrTxDone) ||
+		!errors.Is(err, ErrStandbyRetirementRetry) || !isSQLiteContentionError(writeErr) ||
+		errors.Is(err, ErrStandbyNotTransferred) || errors.Is(err, ErrStandbyRejected) || d.resumes != 0 || n.NativeCustodyUnknown(i.ID) {
+		t.Fatalf("rejected retirement did not retain an anonymous-only continuation: %v", err)
+	}
+	assertStandbyRetirementPending(t, f, d, standby, nativeStandby)
+	unlock()
+	n.observeSample()
+
+	// Even after contention clears, the rolled-back standby is retirement-only.
+	take, err := f.ClaimStandby(t.Context(), standby.NativeID, i.ID, standby.Geometry, standby.Birth)
+	if take != nil || !errors.Is(err, errNativeBinding) || n.PublishStandby(standby.NativeID, standby.Geometry) {
+		t.Fatalf("pending retirement became claimable: %v", err)
+	}
+	fcMust(t, f.RetireStandby(t.Context(), standby))
+	assertStandbyRetired(t, f, d, standby)
+}
+
+func TestStandbyRollbackReauthenticatesLiveBirth(t *testing.T) {
+	f, d, g := nativeStandbyFixture(t, Guaranteed)
+	n := f.w.resources
+	commit := func(tx *sql.Tx) error {
+		fcMust(t, tx.Rollback())
+		// The ledger still proves rollback, but the occupant has changed.
+		d.status.Run.StartTicks++
+		return unix.ENOSPC
+	}
+	_, err := f.claimStandby(t.Context(), testStandbyID, testLogicalSID, g, testStandbyBirth, nil, commit)
+	if !IsIndeterminateCustody(err) || d.kills != 0 || !n.NativeCustodyUnknown(testStandbyID) {
+		t.Fatalf("lost transfer ACK authorized a mismatched live stop: kills=%d err=%v", d.kills, err)
+	}
+}
+
+func TestClaimStandbyRollbackRemovalReadFailureIsRetryable(t *testing.T) {
+	f, d, g := nativeStandbyFixture(t, Guaranteed)
+	n := f.w.resources
+	commit := func(tx *sql.Tx) error {
+		fcMust(t, tx.Rollback())
+		d.statusErr = unix.EMFILE
+		return unix.ENOSPC
+	}
+	take, err := f.claimStandby(t.Context(), testStandbyID, testLogicalSID, g, testStandbyBirth, nil, commit)
+	if take != nil || !errors.Is(err, ErrStandbyRetirementRetry) || !errors.Is(err, unix.EMFILE) || IsIndeterminateCustody(err) ||
+		errors.Is(err, ErrStandbyNotTransferred) || d.kills != 0 || n.NativeCustodyUnknown(testStandbyID) {
+		t.Fatalf("read-only rollback cleanup failure fenced direct custody: %v", err)
+	}
+	assertNativeState(t, n, "", nativeRetiring)
+	d.statusErr = nil
+	fcMust(t, f.Remove(t.Context(), core.Instance{ID: testStandbyID}))
+	assertNativeState(t, n, "", "")
 }
 
 func TestClaimStandbyTransfersExactCustody(t *testing.T) {
@@ -185,7 +433,8 @@ func TestClaimStandbyTransfersExactCustody(t *testing.T) {
 	}
 }
 
-func TestClaimStandbyTransfersOriginalRuntimeCPUHandle(t *testing.T) {
+func runtimeCPUStandbyFixture(t *testing.T) (*Firecracker, *RuntimeCPURun, StandbyGeometry) {
+	t.Helper()
 	n := custodyTestAuthority(t, MeasuredHeadroom)
 	n.reader = custodyRegistrationReader{numericReader()}
 	home := t.TempDir()
@@ -204,8 +453,42 @@ func TestClaimStandbyTransfersOriginalRuntimeCPUHandle(t *testing.T) {
 	fcMust(t, n.loadNativeBindings(t.Context()))
 	f, _ := nativeTestEngine(t, n, home)
 	g := StandbyGeometry{VCPUs: 1, MemoryBytes: 1 << 30, DiskBytes: 1 << 30, DiskInodes: n.cfg.Disk.PerSandboxHostInodes}
+	return f, group, g
+}
+
+func TestStandbyRollbackFencesSourceCPUBeforeFIFOGrant(t *testing.T) {
+	f, group, g := runtimeCPUStandbyFixture(t)
+	n := f.w.resources
+	var head <-chan standbyAdmissionResult
+	commit := func(tx *sql.Tx) error {
+		fcMust(t, tx.Rollback())
+		// A four-core waiter fits only if the startup debit disappears
+		// before the original one-core runtime ceiling replaces it.
+		head, _ = queueStandbyTestForeground(t, n, f.w.config.Home, "waiting", 4000, 64<<20, 64<<20, 4)
+		waitBatchCondition(t, func() bool { return n.capacitySnapshot.Load().waiting == 1 })
+		_ = n.markNativeCustodyUnknown(testLogicalSID, unix.EIO)
+		return sql.ErrTxDone
+	}
+	take, err := f.claimStandby(t.Context(), testStandbyID, testLogicalSID, g, testStandbyBirth, nil, commit)
+	if take != nil || !errors.Is(err, unix.EIO) || head == nil {
+		t.Fatalf("expected rollback with lost custody: %v", err)
+	}
+	result := <-head
+	if result.claim != nil {
+		fcMust(t, result.claim.Finish(false, false))
+		t.Fatal("FIFO granted CPU still owned by the fenced source")
+	}
+	if !errors.Is(result.err, ErrStartupCPUCapacity) || n.fencedCPUMilli[testStandbyID] != group.Receipt().Spec.Limit.milli() ||
+		n.fencedCPUMilli[testLogicalSID] != 0 || n.fencedCPU != 1000 || n.cpu != 0 {
+		t.Fatalf("incorrect CPU handoff: waiter=%v fences=%v", result.err, n.fencedCPUMilli)
+	}
+}
+
+func TestClaimStandbyTransfersOriginalRuntimeCPUHandle(t *testing.T) {
+	f, group, g := runtimeCPUStandbyFixture(t)
+	n := f.w.resources
 	original := group.Receipt()
-	_, err = n.db.Exec("CREATE TEMP TRIGGER skip_cpu BEFORE UPDATE ON runtime_cpu_run BEGIN SELECT RAISE(IGNORE); END")
+	_, err := n.db.Exec("CREATE TEMP TRIGGER skip_cpu BEFORE UPDATE ON runtime_cpu_run BEGIN SELECT RAISE(IGNORE); END")
 	fcMust(t, err)
 	if _, err := f.ClaimStandby(t.Context(), testStandbyID, testLogicalSID, g, testStandbyBirth); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("missing CPU transfer accepted: %v", err)
@@ -258,9 +541,12 @@ func TestClaimStandbyExcludesBothIDsUntilReadback(t *testing.T) {
 				}
 				return unix.ENOSPC
 			}
-			take, err := f.claimStandby(t.Context(), testStandbyID, testLogicalSID, g, testStandbyBirth, commit)
+			take, err := f.claimStandby(t.Context(), testStandbyID, testLogicalSID, g, testStandbyBirth, nil, commit)
 			if take != nil || !errors.Is(err, errLedgerCommitUnproven) {
 				t.Fatalf("ambiguous commit authorized activation: %v", err)
+			}
+			if errors.Is(err, ErrStandbyNotTransferred) != (outcome == "rollback") {
+				t.Fatalf("unsafe fallback disposition after %s: %v", outcome, err)
 			}
 			if outcome == "unreadable" {
 				if !IsIndeterminateCustody(err) || d.kills != 0 || n.claims[testStandbyID] == nil || n.claims[testStandbyID] != n.claims[testLogicalSID] || n.ledgerErr == nil || n.ledgerErrRecoverable || n.AdmissionWithDisk(1, 1, 1, 1).Accepting {
@@ -357,8 +643,9 @@ func TestClaimStandbyRejectsConflictingCustody(t *testing.T) {
 				f.retiringNet = map[string]int{testStandbyID: fcFencedSlot}
 			}
 			fcMust(t, err)
-			if take, err := f.ClaimStandby(t.Context(), testStandbyID, testLogicalSID, g, birth); err == nil || take != nil || d.kills != 0 {
-				t.Fatalf("conflict authorized mutation: %v", err)
+			take, err := f.ClaimStandby(t.Context(), testStandbyID, testLogicalSID, g, birth)
+			if failure, ok := errors.AsType[*standbyTransferFailure](err); !ok || failure.disposition != transferNotAttempted || take != nil || d.kills != 0 {
+				t.Fatalf("conflict was not a pre-transfer refusal: %v", err)
 			}
 			assertNativeState(t, n, "", nativeStandby)
 			if !n.knownResidents[testStandbyID] || n.claims[testStandbyID] != nil {

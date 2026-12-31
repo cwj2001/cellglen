@@ -35,6 +35,7 @@ type Agent struct {
 	directPeer                   worker.DirectPeerEngine
 	local                        bool
 	resources                    *worker.NodeResources
+	standbyPool                  *standbyPool
 	journal                      *journal
 	exitSummaries                *exitSummaryWriter
 	outcomeSync                  dirsync.Barrier
@@ -99,6 +100,7 @@ type Agent struct {
 	fencedOps                    map[string]*fencedOp // Reserved together with active, under mu.
 	fencePending                 map[string]*fenceTarget
 	fenceInventoryPending        bool
+	fenceStandbyPending          bool
 	starts                       startupQueue                                 // Admissions, native handoff and readiness are serialized by mu.
 	removals                     map[string]*removalWait                      // Under mu; nil entry until the first exact replay.
 	pendingExits                 map[string]*worker.UnexpectedExitObservation // Under mu; emergency teardown retains active until durable.
@@ -197,6 +199,10 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	if err != nil {
 		return nil, err
 	}
+	standby, supported := e.(standbyEngine)
+	if c.StandbyPool != nil && c.StandbyPool.Enabled && !supported {
+		return nil, errors.New("standbyPool requires a Firecracker standby engine")
+	}
 	p := e.Config()
 	if !p.Equal(c.Worker) || p.CPUCount < 1 || p.MemoryMB < 1 || p.DiskSizeMB < 1 || p.OperationTimeoutSeconds < 1 {
 		return nil, errors.New("engine does not match configured node profile")
@@ -254,6 +260,9 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 		return nil, err
 	}
 	a := &Agent{cfg: c, engine: e, resources: r, journal: j, storageBindings: bindings, active: make(map[string]bool), restoreRefs: make(map[string]int), heartbeatTransport: t, guestTransport: newGuestTransport(c.MaxConcurrentGuestRequests), templates: templates, templateList: templateList, hasCatalog: hasCatalog}
+	if c.StandbyPool != nil && c.StandbyPool.Enabled {
+		a.standbyPool = newStandbyPool(a, standby)
+	}
 	a.streams = streams
 	a.cfg.DynamicRulesKey = nil // Only the broker retains a private key copy.
 	a.sharedFSExports = c.sharedFSExports()
@@ -450,6 +459,11 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	if err == nil {
 		err = a.startSandboxMetrics()
 	}
+	if p := a.standbyPool; p != nil {
+		p.mu.Lock()
+		p.recovered = r.AnonymousStandbys(c.Worker.Home)
+		p.mu.Unlock()
+	}
 	// A recovery RPC may report node fencing before the background listener
 	// exists, including on a path that will fail startup. Finish teardown
 	// while the journal, volume manager, and engine are still usable.
@@ -485,6 +499,12 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	if err := a.restoreStreamRuntime(); err != nil {
 		_ = a.Close()
 		return nil, err
+	}
+	if pool := a.standbyPool; pool != nil {
+		if a.policy.Draining {
+			pool.pause()
+		}
+		pool.start()
 	}
 	a.startRuntimeDemoter()
 	a.wg.Go(a.balloonLoop)
@@ -1102,6 +1122,9 @@ func (a *Agent) Close() error {
 		}
 		a.mu.Lock()
 		a.closed = true
+		if p := a.standbyPool; p != nil {
+			p.pause()
+		}
 		a.publishPlacementGateLocked()
 		a.closeDataStreamsLocked()
 		if a.expiryCancel != nil {
@@ -1138,7 +1161,28 @@ func (a *Agent) Close() error {
 			a.heartbeatTransport.CloseIdleConnections()
 		}
 		a.guestTransport.CloseIdleConnections()
-		a.closeErr = errors.Join(a.closeTelemetry(), a.replaceEventSink(nil), a.closeVolumeStages())
+		if pool := a.standbyPool; pool != nil {
+			pool.resources.SetStandbyEvictionSignal(nil)
+			pool.engine.SetStandbySlotReclaimer(nil)
+			// The monitor has stopped. Give retained births a final proof
+			// attempt even if the previous sweep backed off.
+			pool.mu.Lock()
+			pool.nextProbe = time.Time{}
+			pool.mu.Unlock()
+			drainCtx, cancel := pool.drainContext()
+			a.closeErr = pool.drain(drainCtx)
+			// No monitor remains after Wait. Retry only pre-effect failures,
+			// bounded by the original shutdown deadline.
+			for errors.Is(a.closeErr, worker.ErrStandbyRetirementRetry) && drainCtx.Err() == nil {
+				select {
+				case <-drainCtx.Done():
+				case <-time.After(100 * time.Millisecond):
+					a.closeErr = pool.drain(drainCtx)
+				}
+			}
+			cancel()
+		}
+		a.closeErr = errors.Join(a.closeErr, a.closeTelemetry(), a.replaceEventSink(nil), a.closeVolumeStages())
 		if fc, ok := a.engine.(*worker.Firecracker); ok {
 			a.closeErr = errors.Join(a.closeErr, fc.CloseSharedFS())
 		}

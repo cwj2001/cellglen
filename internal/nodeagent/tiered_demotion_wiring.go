@@ -104,7 +104,7 @@ func (a *Agent) newDemoter(cfg *TieredDemoterConfig) (*TieredDemoter, error) {
 	if c.Now == nil {
 		c.Now = a.wallTime
 	}
-	return NewTieredDemoter(c, a)
+	return newTieredDemoter(c, a, a.standbyPool.pressureReclaimer(evictDemotion))
 }
 
 func utilization(used, total int64) float64 {
@@ -123,17 +123,25 @@ func (a *Agent) PressureSnapshot(ctx context.Context) (NodePressureSnapshot, err
 	var resident int64
 	err := a.journal.reader().QueryRowContext(ctx, `SELECT count(*) FROM bindings WHERE kind='instance'
 		AND phase NOT IN ('removed','cancelled','hibernated','remote-hibernated')`).Scan(&resident)
-	if err != nil {
-		return NodePressureSnapshot{}, err
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return NodePressureSnapshot{}, ctxErr
 	}
-	capacity := a.resources.ObserveCapacity(ctx)
 	s := NodePressureSnapshot{
-		RAMUtilization:            utilization(capacity.MemoryPoolBytes-capacity.AvailableMemoryBytes, capacity.MemoryPoolBytes),
-		ActiveVMSlotsUtilization:  utilization(resident, int64(limit)),
 		RemoteStoreAvailable:      a.checkpoints != nil,
 		ForegroundCreatesInFlight: int(a.foregroundCreates.Load()),
 	}
-	s.PSI, _ = a.samplePSI()
+	var psi PSISnapshot
+	s.PSI, psi = a.samplePSI()
+	if err != nil {
+		return s, err
+	}
+	capacity := a.resources.ObserveCapacity(ctx)
+	// A failed PSI read may return the previous decision. Keep its I/O
+	// gate for dwell, but don't use it to trigger pressure demotion.
+	s.pressureInvalid = capacity.Stale || capacity.Availability != "available" || s.PSI.Supported && !psi.Supported
+	s.observedAt = capacity.ObservedAt
+	s.RAMUtilization = utilization(capacity.MemoryPoolBytes-capacity.AvailableMemoryBytes, capacity.MemoryPoolBytes)
+	s.ActiveVMSlotsUtilization = utilization(resident, int64(limit))
 	if disk := capacity.Disk; disk != nil {
 		s.LocalCacheUtilization = utilization(disk.CacheBudgetBytes-disk.CacheAvailableBytes, disk.CacheBudgetBytes)
 	}

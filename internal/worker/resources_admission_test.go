@@ -173,8 +173,8 @@ func TestResourcePoolReopenWithExplicitMemoryChange(t *testing.T) {
 			}
 			defer reopened.Close()
 			status := reopened.Status()
-			if status.MemoryPoolBytes != wantPool || reopened.Identity() != id {
-				t.Fatalf("memory pool or identity changed on restart: %+v", status)
+			if pool := reopened.MemoryPoolBytes(); pool != wantPool || status.MemoryPoolBytes != wantPool || reopened.Identity() != id {
+				t.Fatalf("memory pool or identity changed on restart: assigned pool %d, status %+v", pool, status)
 			}
 			if tc.custody == "resident" && (status.TrackedResidents != 1 || status.CommittedMemoryBytes != 0) {
 				t.Fatalf("uncharged resident custody lost: %+v", status)

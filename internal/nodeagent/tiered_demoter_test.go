@@ -432,6 +432,167 @@ func TestTieredDemoterIntraSweepReevaluation(t *testing.T) {
 	})
 }
 
+func TestTieredDemoterStandbyFirstResamplesPressure(t *testing.T) {
+	high := NodePressureSnapshot{RAMUtilization: 80}
+	low := NodePressureSnapshot{RAMUtilization: 50}
+	unavailable := errors.New("pressure sample unavailable")
+	evictionFailed := errors.New("standby eviction failed")
+	lostSample := errors.New("standby eviction sample wait failed")
+	for _, tc := range []struct {
+		name           string
+		samples        []NodePressureSnapshot
+		sampleErr      error
+		reclaimErr     error
+		reclaimedOnErr bool
+		want           []string
+	}{
+		{name: "relief after two victims", samples: []NodePressureSnapshot{high, high, low}, want: []string{"sample", "evict", "sample", "evict", "sample"}},
+		{name: "exhaustion under pressure", samples: []NodePressureSnapshot{high, high}, want: []string{"sample", "evict", "sample", "empty", "hibernate"}},
+		{name: "refresh failure prevents hibernation", samples: []NodePressureSnapshot{high, {}}, sampleErr: unavailable, want: []string{"sample", "evict", "sample"}},
+		{name: "stale refresh cannot reuse high watermark", samples: []NodePressureSnapshot{high, {RAMUtilization: 80, pressureInvalid: true}}, want: []string{"sample", "evict", "sample"}},
+		{name: "failed eviction is not exhaustion", samples: []NodePressureSnapshot{high}, reclaimErr: evictionFailed, want: []string{"sample", "evict"}},
+		{name: "failed sample wait is not settlement", samples: []NodePressureSnapshot{high}, reclaimErr: lostSample, reclaimedOnErr: true, want: []string{"sample", "evict"}},
+		{name: "foreground recomputed after eviction", samples: []NodePressureSnapshot{high, {RAMUtilization: 80, ForegroundCreatesInFlight: 1}}, want: []string{"sample", "evict", "sample"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var events []string
+			sampled := 0
+			e := &demoterTestExecutor{
+				candidates: []DemotionCandidate{pausedForDemotion("vm")},
+				snapshot: func() (NodePressureSnapshot, error) {
+					events = append(events, "sample")
+					sampled++
+					if sampled > 1 && tc.sampleErr != nil {
+						return NodePressureSnapshot{}, tc.sampleErr
+					}
+					return tc.samples[sampled-1], nil
+				},
+				demote: func(context.Context, string) error {
+					events = append(events, "hibernate")
+					return nil
+				},
+			}
+			d, err := newTieredDemoter(TieredDemoterConfig{}, e, func(context.Context, time.Time) (bool, error) {
+				if tc.reclaimErr != nil {
+					events = append(events, "evict")
+					return tc.reclaimedOnErr, tc.reclaimErr
+				}
+				if sampled >= len(tc.samples) {
+					events = append(events, "empty")
+					return false, nil
+				}
+				events = append(events, "evict")
+				return true, nil
+			})
+			mustOK(t, err)
+			defer d.Stop()
+			wantErr := tc.sampleErr
+			if tc.reclaimErr != nil {
+				wantErr = tc.reclaimErr
+			}
+			if err := d.Sweep(t.Context()); !errors.Is(err, wantErr) || !slices.Equal(events, tc.want) {
+				t.Fatalf("sweep returned %v, want %v; events %v, want %v", err, wantErr, events, tc.want)
+			}
+		})
+	}
+}
+
+func TestTieredDemoterAgeNotBlockedByStandbyReclaim(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "success"},
+		{name: "failed settlement", err: errors.New("standby did not settle")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				inReclaim, release := make(chan struct{}), make(chan struct{})
+				e := &demoterTestExecutor{
+					pressure: NodePressureSnapshot{RAMUtilization: 80, RemoteStoreAvailable: true},
+					candidates: []DemotionCandidate{
+						// The pressure-only VM would outrank the old one by RSS.
+						{SandboxID: "large", Tier: DemotionTierPaused, IdleDuration: time.Minute, RSSMiB: 10000},
+						{SandboxID: "old-vm", Tier: DemotionTierPaused, IdleDuration: time.Hour},
+						{SandboxID: "old-snapshot", Tier: DemotionTierHibernated, IdleDuration: time.Hour},
+					},
+				}
+				d, err := newTieredDemoter(TieredDemoterConfig{
+					Tier1MaxIdleDuration: time.Hour, Tier2MaxIdleDuration: time.Hour, MaxConcurrentDemotions: 1,
+				}, e, func(ctx context.Context, _ time.Time) (bool, error) {
+					close(inReclaim)
+					select {
+					case <-release:
+						return true, tc.err
+					case <-ctx.Done():
+						return false, ctx.Err()
+					}
+				})
+				mustOK(t, err)
+				defer d.Stop()
+
+				done := sweepDemoterAsync(t.Context(), d)
+				synctest.Wait()
+				select {
+				case <-inReclaim:
+				default:
+					t.Fatal("pressure work did not attempt standby reclaim")
+				}
+				e.checkCalls(t, "local:old-vm", "remote:old-snapshot")
+				e.pressure.RAMUtilization = 50
+				close(release)
+				if err := <-done; !errors.Is(err, tc.err) {
+					t.Fatalf("sweep error = %v, want %v", err, tc.err)
+				}
+				e.checkCalls(t)
+			})
+		})
+	}
+}
+
+func TestTieredDemoterDwellWithInvalidPressure(t *testing.T) {
+	broken := errors.New("pressure observation failed")
+	for _, tc := range []struct {
+		name string
+		edit func(*NodePressureSnapshot)
+		err  error
+		want []string
+	}{
+		{name: "stale", edit: func(s *NodePressureSnapshot) { s.pressureInvalid = true }, want: []string{"local:old-vm", "remote:old-snapshot"}},
+		{name: "failed", err: broken, want: []string{"local:old-vm", "remote:old-snapshot"}},
+		{name: "failed sample cannot override foreground", edit: func(s *NodePressureSnapshot) { s.ForegroundCreatesInFlight = 1 }, err: broken},
+		{name: "stale sample does not bypass I/O or store gates", edit: func(s *NodePressureSnapshot) {
+			s.pressureInvalid = true
+			s.RemoteStoreAvailable = false
+			s.PSI = PSIDecision{Supported: true, IOLevel: PressureLevelHigh}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Latch emergency on a trusted sample, then lose the observation.
+			s := NodePressureSnapshot{RAMUtilization: 99, LocalCacheUtilization: 99, RemoteStoreAvailable: true}
+			e := &demoterTestExecutor{pressure: s}
+			d := newTestTieredDemoter(t, TieredDemoterConfig{
+				Tier1MaxIdleDuration: time.Hour, Tier2MaxIdleDuration: time.Hour, MaxConcurrentDemotions: 1,
+			}, e)
+			e.sweep(t, d, PressureStateEmergency)
+			if tc.edit != nil {
+				tc.edit(&s)
+			}
+			e.snapshot = func() (NodePressureSnapshot, error) { return s, tc.err }
+			e.candidates = []DemotionCandidate{
+				pausedForDemotion("recent-vm"),
+				hibernatedForDemotion("recent-snapshot"),
+				{SandboxID: "old-vm", Tier: DemotionTierPaused, IdleDuration: time.Hour},
+				{SandboxID: "old-snapshot", Tier: DemotionTierHibernated, IdleDuration: time.Hour},
+			}
+			if err := d.Sweep(t.Context()); !errors.Is(err, tc.err) {
+				t.Fatalf("sweep error = %v, want %v", err, tc.err)
+			}
+			e.checkCalls(t, tc.want...)
+		})
+	}
+}
+
 func TestTieredDemoterWakeUpRaceCancellation(t *testing.T) {
 	t.Run("admission", func(t *testing.T) {
 		e := &demoterTestExecutor{

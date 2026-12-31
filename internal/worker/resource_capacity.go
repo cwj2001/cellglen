@@ -40,6 +40,20 @@ type capacitySnapshot struct {
 	committedCacheInodes             int64
 	unconsumedDiskBytes              int64
 	unconsumedDiskInodes             int64
+	evictable                        standbyCharge
+	standbyFillPending               standbyCharge
+	standbyFillCPU                   int64
+	standbyFillClaims                int64
+}
+
+// Only pool commitments are advisory. Physical counters, unconsumed disk
+// promises and pending forecasts still describe the node before any eviction.
+func (s *capacitySnapshot) standbyAdvisory() capacitySnapshot {
+	a := *s
+	a.committed -= s.evictable.memory
+	a.committedDiskBytes -= s.evictable.diskBytes
+	a.committedDiskInodes -= s.evictable.diskInodes
+	return a
 }
 
 // Pending RAM is already committed against the pool, but must also fit
@@ -64,7 +78,11 @@ func (n *NodeResources) capacityLocked() capacitySnapshot {
 		frameReason:     n.frame.reason,
 		stateAvailBytes: n.frame.stateAvailBytes, stateFreeInodes: n.frame.stateFreeInodes,
 		stateTotalInodes: n.frame.stateTotalInodes, stateObserved: n.frame.stateObserved,
-		ledgerUnavailable: n.ledgerErr != nil || n.observeLedgerErr != nil,
+		ledgerUnavailable:  n.ledgerErr != nil || n.observeLedgerErr != nil,
+		evictable:          n.evictableCharge,
+		standbyFillPending: n.standbyFillPending,
+		standbyFillCPU:     n.standbyFillCPU,
+		standbyFillClaims:  n.standbyFillClaims,
 	}
 	if n.frame.err != nil {
 		s.frameReason = "node resource observation unavailable"
@@ -133,6 +151,10 @@ type PlacementCapacityObservation struct {
 	SampleAgeMillis         int64
 	SourceMaxAgeMillis      int64
 	ActiveStartupClaims     int64
+	// Background fill pending amounts do not overlap agent-scheduled starts.
+	StandbyFillPendingMemoryBytes int64
+	StandbyFillPendingDiskBytes   int64
+	StandbyFillPendingDiskInodes  int64
 }
 
 // StartupCPUCapacityMilli reads the published hard ceiling for one start, before
@@ -166,6 +188,7 @@ func (n *NodeResources) ObserveCapacity(parent context.Context) diagnostics.Capa
 type PhysicalMemoryObservation struct {
 	TotalAllocatableBytes int64
 	AvailableBytes        int64
+	ObservedAt            time.Time
 }
 
 func (n *NodeResources) physicalSnapshot(ctx context.Context) *capacitySnapshot {
@@ -198,7 +221,7 @@ func (s *capacitySnapshot) physicalMemory() (PhysicalMemoryObservation, bool) {
 		return PhysicalMemoryObservation{}, false
 	}
 	available := max(int64(0), min(total, saturatingSub(s.effectiveHeadroom(), s.pending)))
-	return PhysicalMemoryObservation{TotalAllocatableBytes: total, AvailableBytes: available}, true
+	return PhysicalMemoryObservation{TotalAllocatableBytes: total, AvailableBytes: available, ObservedAt: s.at}, true
 }
 
 // PhysicalDiskObservation reports the backing filesystem, not the reservation pool.
@@ -254,10 +277,11 @@ retry:
 		s.ReasonCode = "request_cancelled"
 		return observation, nil
 	}
-	cached := n.capacitySnapshot.Load()
-	if cached == nil {
+	raw := n.capacitySnapshot.Load()
+	if raw == nil {
 		return observation, nil
 	}
+	cached := raw.standbyAdvisory()
 	cpu, memory := cached.prospectiveBudget(0)
 	s.MemoryPolicy = string(cached.policy)
 	s.MemoryPoolBytes = cached.pool
@@ -265,7 +289,7 @@ retry:
 	s.PendingMemoryBytes = cached.pending
 	s.ClaimedCPUMilli = cached.cpu
 	s.Waiting = cached.waiting
-	s.ObservedAt = cached.at.UTC()
+	s.ObservedAt = cached.at // Keep the same monotonic reading as AwaitStandbySample.
 	s.AvailableMemoryBytes = max(int64(0), memory)
 	s.AvailableCPUMilli = max(int64(0), cpu)
 	s.CapacityCPUMilli = cached.capacity
@@ -368,16 +392,15 @@ retry:
 		s.Availability, s.ReasonCode = "unavailable", "resource_unavailable"
 		return observation, n.db
 	}
-	// A start keeps its planning slot through reservation and native startup.
-	// These are overlapping views, not additive charges. Neither changes the
-	// actual reservation FIFO's signed budgets, even while that FIFO is full.
+	// Foreground starts keep their planning slots through reservation and
+	// native startup. Only those claims overlap planning; fills add separately.
 	starts := n.startupSnapshot.Load()
 	if starts != nil {
 		s.Waiting += starts.waiting
-		claims = max(claims, starts.active)
-		if starts.cpu > cached.cpu {
-			s.ClaimedCPUMilli = starts.cpu
-			s.AvailableCPUMilli = max(0, s.AvailableCPUMilli-(starts.cpu-cached.cpu))
+		claims = max(claims, saturatingAdd(starts.active, cached.standbyFillClaims))
+		if extraCPU := starts.cpu - (cached.cpu - cached.standbyFillCPU); extraCPU > 0 {
+			s.ClaimedCPUMilli = saturatingAdd(cached.cpu, extraCPU)
+			s.AvailableCPUMilli = max(0, s.AvailableCPUMilli-extraCPU)
 		}
 	}
 	// Ordering belongs to observations, not accounting. Saturate rather than
@@ -395,7 +418,7 @@ retry:
 	}
 	// Both immutable publications must still be current at the sequence
 	// allocation. Discard a raced sequence rather than stamp older evidence.
-	if cached != n.capacitySnapshot.Load() || starts != n.startupSnapshot.Load() {
+	if raw != n.capacitySnapshot.Load() || starts != n.startupSnapshot.Load() {
 		goto retry
 	}
 	observation.StartupCPUCapacityMilli = cached.startupBudget(0)
@@ -403,6 +426,9 @@ retry:
 	observation.SampleAgeMillis = ceilCapacityMillis(age)
 	observation.SourceMaxAgeMillis = ceilCapacityMillis(maxAge)
 	observation.ActiveStartupClaims = claims
+	observation.StandbyFillPendingMemoryBytes = cached.standbyFillPending.memory
+	observation.StandbyFillPendingDiskBytes = cached.standbyFillPending.diskBytes
+	observation.StandbyFillPendingDiskInodes = cached.standbyFillPending.diskInodes
 	return observation, n.db
 }
 

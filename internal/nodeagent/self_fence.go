@@ -225,6 +225,9 @@ func (a *Agent) selfFenceNode(reason string) {
 		pending := a.cancelFencedStartupsLocked()
 		a.mu.Unlock()
 
+		if p := a.standbyPool; p != nil {
+			p.pause()
+		}
 		killCtx, cancel := a.fenceKillContext()
 		defer cancel()
 		slog.WarnContext(killCtx, "node incarnation fenced; terminating local executions", "nodeID", a.cfg.ID, "reason", reason)
@@ -237,9 +240,10 @@ func (a *Agent) selfFenceNode(reason string) {
 		for id := range pending {
 			a.retireSandboxBrokerSession(id)
 		}
+		standbyPending := a.drainStandbys() != nil
 		a.convergeFencedTeardown(killCtx, pending, true)
 		a.mu.Lock()
-		a.fencePending, a.fenceInventoryPending = pending, !complete
+		a.fencePending, a.fenceInventoryPending, a.fenceStandbyPending = pending, !complete, standbyPending
 		a.mu.Unlock()
 	})
 	if persistDone != nil {
@@ -268,6 +272,11 @@ func fenceTargetFor(targets map[string]*fenceTarget, id string) *fenceTarget {
 func (a *Agent) collectFencedInventory(ctx context.Context, targets map[string]*fenceTarget) bool {
 	live, nativeErr := a.engine.RunningIDs(ctx)
 	for id := range live {
+		// The pool joins in-flight preparation and owns anonymous teardown.
+		// Never let a slow fill delay the initial wave of tenant kills.
+		if p := a.standbyPool; p != nil && p.anonymous(id) {
+			continue
+		}
 		fenceTargetFor(targets, id)
 	}
 	ids, journalErr := a.volatileBindingIDs(ctx)
@@ -353,10 +362,10 @@ func (a *Agent) retryFencedTeardown(ctx context.Context) {
 	// Native teardown can converge while the journal writer is still blocked.
 	a.persistFence()
 	a.mu.Lock()
-	targets, incomplete := a.fencePending, a.fenceInventoryPending
+	targets, incomplete, standbyPending := a.fencePending, a.fenceInventoryPending, a.fenceStandbyPending
 	a.fencePending = nil
 	a.mu.Unlock()
-	if len(targets) == 0 && !incomplete {
+	if len(targets) == 0 && !incomplete && !standbyPending {
 		return
 	}
 	if targets == nil {
@@ -368,8 +377,11 @@ func (a *Agent) retryFencedTeardown(ctx context.Context) {
 		incomplete = !a.collectFencedInventory(ctx, targets)
 	}
 	a.convergeFencedTeardown(ctx, targets, false)
+	if standbyPending {
+		standbyPending = a.drainStandbys() != nil
+	}
 	a.mu.Lock()
-	a.fencePending, a.fenceInventoryPending = targets, incomplete
+	a.fencePending, a.fenceInventoryPending, a.fenceStandbyPending = targets, incomplete, standbyPending
 	a.mu.Unlock()
 }
 

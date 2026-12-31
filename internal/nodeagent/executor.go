@@ -554,9 +554,18 @@ recheckAdmission:
 		return out
 	case "policy":
 		previous := a.tieredDemoter()
+		draining := a.policy.Draining
 		out := a.policyLocked(ctx, q.Policy)
 		replaced := previous != nil && previous != a.tieredDemoter()
+		pool := a.standbyPool
+		drain := pool != nil && (draining != a.policy.Draining || out.Code == "" && a.policy.Draining)
+		if drain {
+			pool.pause()
+		}
 		a.mu.Unlock()
+		if drain && a.drainStandbys() != nil && out.Code == "" {
+			out = pending()
+		}
 		if replaced {
 			previous.Stop() // A draining sweep may itself be waiting for a.mu.
 		}
@@ -1101,6 +1110,11 @@ recheckAdmission:
 			}
 		}
 
+		// Foreground planning already inhibits new fills. If this one blocks
+		// admission, join its retirement off-lock and repeat all checks that
+		// can change while we wait, including the idempotency barrier.
+		canYieldFill := async && a.standbyPool != nil && a.standbyPool.hasFill()
+	recheckPlannedAdmission:
 		a.mu.Lock()
 		if code := a.waitAdmissionLocked(ctx, q); code != "" {
 			a.mu.Unlock()
@@ -1177,6 +1191,11 @@ recheckAdmission:
 			demand, ok = a.asyncCapacityLocked(ctx, tpl)
 			if !ok {
 				a.mu.Unlock()
+				if canYieldFill && demand.cpu != 0 {
+					canYieldFill = false
+					a.standbyPool.yieldForAsync(ctx, demand)
+					goto recheckPlannedAdmission
+				}
 				return refused("node_capacity")
 			}
 			demand.hasSlot = releaseStartupSlot != nil
@@ -1951,7 +1970,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		}
 		if q.Operation == "create" {
 			dispatched = true
-			lifecycle, err = a.engine.Provision(a.withLaunchQoS(run, i), i, storage)
+			lifecycle, err = a.provision(run, i, storage, q.Create, op.demand.templateIdentity)
 		} else if imported != nil {
 			if tier := imported.RestoreRequest.RestoreFidelity; tier == checkpointstore.FidelityRootfs || tier == checkpointstore.FidelityVolumesOnly {
 				dispatched = true

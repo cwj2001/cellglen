@@ -190,6 +190,48 @@ func writePrivateNodeServeConfig(t *testing.T, dir, name string, cfg nodeagent.C
 	return p
 }
 
+func TestLoadNodeReloadConfigStandbyPoolRequiresRestart(t *testing.T) {
+	enabled := &nodeagent.StandbyPoolConfig{
+		Enabled: true, MaxTotalStandbys: 2, MaxMemoryBytes: 1 << 30, IdleTTLSeconds: 30,
+		Templates: []nodeagent.StandbyTemplateConfig{{TemplateID: "base", TargetCount: 1}},
+	}
+	disabled := &nodeagent.StandbyPoolConfig{MaxTotalStandbys: 5}
+	changedLimit, changedTargets := *enabled, *enabled
+	changedLimit.MaxMemoryBytes /= 2
+	changedTargets.Templates = []nodeagent.StandbyTemplateConfig{{TemplateID: "base", TargetCount: 2}}
+	for _, tc := range []struct {
+		name          string
+		startup, next *nodeagent.StandbyPoolConfig
+		wantRestart   bool
+	}{
+		{"enabled unchanged", enabled, enabled, false},
+		{"omitted remains off", nil, disabled, false},
+		{"disabled remains off", disabled, nil, false},
+		{"enable", nil, enabled, true},
+		{"disable", enabled, disabled, true},
+		{"change limit", enabled, &changedLimit, true},
+		{"change target", enabled, &changedTargets, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			startup := nodeagent.Config{ID: "node", ClusterID: "cluster", ControllerIdentity: "controller", StandbyPool: tc.startup}
+			next := startup
+			next.StandbyPool = tc.next
+			pub := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)).Public().(ed25519.PublicKey)
+			key := base64.StdEncoding.EncodeToString(pub)
+			next.StreamVerifyKeys = map[string]string{"next": key}
+			path := writePrivateNodeServeConfig(t, t.TempDir(), "node.json", next)
+			_, err := loadNodeReloadConfig(path, startup, true)
+			if tc.wantRestart && !errors.Is(err, errNodeStandbyPoolRestart) || !tc.wantRestart && err != nil {
+				t.Fatalf("host-policy reload error = %v; want restart required = %t", err, tc.wantRestart)
+			}
+			got, err := loadNodeReloadConfig(path, startup, false)
+			if err != nil || got.StreamVerifyKeys["next"] != key {
+				t.Fatalf("periodic reload did not load new stream key: %v", err)
+			}
+		})
+	}
+}
+
 func TestServeNodeAgentPreservesWrappedStartupCauses(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
