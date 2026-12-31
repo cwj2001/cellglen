@@ -429,7 +429,7 @@ func TestFirecrackerFreezeCutVolumeWitness(t *testing.T) {
 			if tc.replayed {
 				// Simulate a crash after the durable freeze ACK but before
 				// pause-intent, when a sync request may have already landed.
-				run, err := f.fcSuspensionRun(i)
+				run, err := f.fcSuspensionRun(t.Context(), i)
 				fcMust(t, err)
 				fcMust(t, f.w.writeSuspension(i, &suspensionWitness{
 					Version: 3, Identity: suspensionIdentity(i), Run: run, Cycle: 1, Phase: "sync-volumes-intent",

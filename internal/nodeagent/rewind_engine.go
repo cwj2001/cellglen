@@ -77,7 +77,7 @@ type RewindBackend interface {
 type durableStepBackend interface {
 	checkStepRestore(snapshotID string) error
 	commitStep(context.Context, StepCheckpoint, StepCheckpoint) error
-	forgetSteps(context.Context, string) error
+	forgetSteps(context.Context, string, bool) error
 	reapSandboxSteps(context.Context, string) error
 }
 
@@ -371,13 +371,17 @@ func (m *RewindManager) Generation(sandboxID string) (uint64, error) {
 // PurgeSandbox forgets the sandbox before cleanup. Failed deletes do not
 // resurrect steps, and the same ID stays busy until all deletes finish.
 func (m *RewindManager) PurgeSandbox(ctx context.Context, sandboxID string) error {
+	return m.purgeSandbox(ctx, sandboxID, false)
+}
+
+func (m *RewindManager) purgeSandbox(ctx context.Context, sandboxID string, guarded bool) error {
 	s, err := m.rewindBegin(sandboxID)
 	if err != nil {
 		return err
 	}
 	defer m.rewindEnd(sandboxID)
 	if m.durable != nil {
-		if err := m.durable.forgetSteps(ctx, sandboxID); err != nil {
+		if err := m.durable.forgetSteps(ctx, sandboxID, guarded); err != nil {
 			return err
 		}
 	}

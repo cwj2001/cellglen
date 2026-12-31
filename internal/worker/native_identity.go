@@ -215,6 +215,69 @@ func changeNative(tx *sql.Tx, before, after nativeOwner) error {
 	return change(nativeOwnerKey, before.NativeID, after.NativeID)
 }
 
+// Read an independent WAL snapshot, not the writer's possibly failed
+// transaction. A matching binding or a missing resident alone proves nothing.
+func (w *resourceWaiter) readNativeAdmission(ctx context.Context, db *sql.DB) (bool, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	o := w.native
+	var count int
+	var exact bool
+	err = tx.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(CASE WHEN sid=? AND owner=?
+		AND bytes=? AND charged=? AND phase='reserved' AND reason=''
+		AND pid=0 AND start_ticks=0 AND uid=0 AND exe_dev=0 AND exe_ino=0 THEN 1 END)=1
+		FROM resident WHERE sid IN (?,?)`, w.sid, w.owner, w.declaredMemory, w.memory, w.sid, o.NativeID).
+		Scan(&count, &exact)
+	if err != nil || count != 0 && (count != 1 || !exact) {
+		return false, errors.Join(errNativeBinding, err)
+	}
+	committed := count == 1
+	var native, binding, pool sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT (SELECT value FROM metadata WHERE key=?),
+		(SELECT value FROM metadata WHERE key=?), (SELECT value FROM metadata WHERE key='pool_uuid')`,
+		nativeOwnerKey+o.NativeID, nativeBindingKey+w.sid).Scan(&native, &binding, &pool)
+	if err != nil {
+		return false, err
+	}
+	encoded := o.encoded()
+	wantOwner, wantBinding := committed || o.LogicalSID != "", o.LogicalSID != ""
+	if pool.String != o.PoolUUID || native.Valid != wantOwner || wantOwner && native.String != encoded ||
+		binding.Valid != wantBinding || wantBinding && binding.String != encoded {
+		return false, errNativeBinding
+	}
+	if w.diskBytes != 0 {
+		err = tx.QueryRowContext(ctx, `SELECT COUNT(*)=? AND COUNT(CASE WHEN sid=? AND owner=?
+			AND disk_bytes=? AND disk_inodes=? AND guest_inodes=? AND allocated_bytes=0 AND allocated_inodes=0
+			AND phase='reserved' AND reason='' THEN 1 END)=?
+			FROM disk_resident WHERE sid IN (?,?)`, count, w.sid, w.owner,
+			w.diskBytes, w.diskInodes, w.guestInodes, count, w.sid, o.NativeID).Scan(&exact)
+		if err != nil || !exact {
+			return false, errors.Join(errNativeBinding, err)
+		}
+	}
+	return committed, nil
+}
+
+func (n *NodeResources) verifyNoNativeResident(tx *sql.Tx, o nativeOwner) error {
+	query := `SELECT NOT EXISTS(SELECT 1 FROM resident WHERE sid IN (?,?))`
+	args := []any{o.sid(), o.NativeID}
+	if n.cfg.Disk != nil {
+		query += ` AND NOT EXISTS(SELECT 1 FROM disk_resident WHERE sid IN (?,?))`
+		args = append(args, o.sid(), o.NativeID)
+	}
+	var absent bool
+	if err := tx.QueryRow(query, args...).Scan(&absent); err != nil {
+		return err
+	}
+	if !absent {
+		return errNativeBinding
+	}
+	return nil
+}
+
 type runBinding struct{ nativeID, resourceSID string }
 
 func (f *Firecracker) resolveRunBinding(id string) runBinding {
@@ -278,11 +341,7 @@ func (n *NodeResources) transitionNative(ctx context.Context, o nativeOwner, sta
 // replacement reservation. It cannot settle a resident or a different alias.
 func (n *NodeResources) RetireOrphanAlias(ctx context.Context, logicalSID, nativeID, home string) error {
 	n.mu.Lock()
-	o := n.native[logicalSID]
-	if logicalSID == "" || o.NativeID != nativeID || o.LogicalSID != logicalSID || o.Home != home ||
-		o.State != nativeRewinding || o.PoolUUID != n.identity || n.native[nativeID] != o ||
-		n.claims[logicalSID] != nil || n.claims[nativeID] != nil || n.nativeCustodyFencedLocked(logicalSID) ||
-		n.rebootRetiredUnknownCustody[logicalSID] || n.runtimeCPU != nil && n.runtimeCPU.runs[logicalSID] != nil {
+	if n.removingLocked(logicalSID) || !n.retirableOrphanAliasLocked(logicalSID, nativeID, home) {
 		n.mu.Unlock()
 		return errNativeBinding
 	}
@@ -293,22 +352,46 @@ func (n *NodeResources) RetireOrphanAlias(ctx context.Context, logicalSID, nativ
 	g := n.guardRemovalLocked(logicalSID)
 	n.mu.Unlock()
 	defer n.endResidentRemoval(logicalSID)
+	return n.retireOrphanAliasGuarded(ctx, logicalSID, nativeID, home, g)
+}
+
+func (n *NodeResources) retirableOrphanAliasLocked(logicalSID, nativeID, home string) bool {
+	o := n.native[logicalSID]
+	return logicalSID != "" && o.NativeID == nativeID && o.LogicalSID == logicalSID && o.Home == home &&
+		o.State == nativeRewinding && o.PoolUUID == n.identity && n.native[nativeID] == o &&
+		n.claims[logicalSID] == nil && n.claims[nativeID] == nil && !n.nativeCustodyFencedLocked(logicalSID) &&
+		!n.rebootRetiredUnknownCustody[logicalSID] && (n.runtimeCPU == nil || n.runtimeCPU.runs[logicalSID] == nil)
+}
+
+func (n *NodeResources) retireOrphanAliasGuarded(ctx context.Context, logicalSID, nativeID, home string, g *residentRemoval) error {
+	o := n.nativeFor(logicalSID)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for _, path := range []string{filepath.Join(home, "vms", nativeID), filepath.Join(home, "networks", nativeID+".json")} {
+	n.mu.Lock()
+	current := n.nativeFor(logicalSID) == o && n.retirableOrphanAliasLocked(logicalSID, nativeID, home)
+	n.mu.Unlock()
+	if !current {
+		return errNativeBinding
+	}
+	for _, path := range [...]string{
+		filepath.Join(home, "vms", nativeID),
+		filepath.Join(home, "networks", nativeID+".json"),
+		nativeMaterializedDir(home, nativeID),
+	} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			return errIndeterminateCustody
 		}
 	}
+	if err := n.syncNativeRemoval(home); err != nil {
+		return err
+	}
 	var written bool
 	err := n.batcher.Do(ctx, n.db, func(tx *sql.Tx) error {
-		var absent bool
-		if err := tx.QueryRow(`SELECT NOT EXISTS(SELECT 1 FROM resident WHERE sid IN (?,?))
-			AND (SELECT value FROM metadata WHERE key='pool_uuid')=?`, logicalSID, nativeID, n.identity).Scan(&absent); err != nil {
+		if err := verifyNative(tx, o); err != nil {
 			return err
 		}
-		if !absent {
-			return errNativeBinding
+		if err := n.verifyNoNativeResident(tx, o); err != nil {
+			return err
 		}
 		err := changeNative(tx, o, nativeOwner{})
 		written = err == nil
@@ -319,7 +402,7 @@ func (n *NodeResources) RetireOrphanAlias(ctx context.Context, logicalSID, nativ
 	defer n.mu.Unlock()
 	if err == nil {
 		n.publishNativeLocked(o, nativeOwner{})
-	} else if !errors.Is(err, errNativeBinding) && ctx.Err() == nil {
+	} else if !errors.Is(err, errNativeBinding) && (ctx.Err() == nil || written) {
 		n.latchLedgerErrLocked(err)
 		n.publishCapacityLocked()
 	}

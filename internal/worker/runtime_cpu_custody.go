@@ -107,10 +107,19 @@ func (n *NodeResources) fencedRemovalSettled(ctx context.Context, sid, home stri
 	return ok && owner != "" && (home == "" || owner == home), nil
 }
 
-// RestoreCustodyFence projects agent-only evidence into resource accounting
-// before admission opens. A completed worker removal may have committed first.
+// RestoreCustodyFence projects startup evidence into resource accounting.
+// A logical alias can first lose custody during the later helper inventory,
+// after the agent has already loaded its journal. Notify outside all guards;
+// the anonymous reaper has no logical operation or agent binding to fence.
 func (n *NodeResources) RestoreCustodyFence(ctx context.Context, sid string) error {
-	return n.fenceResident(ctx, sid, nil)
+	if err := n.fenceResident(ctx, sid, nil); err != nil {
+		return err
+	}
+	if o := n.nativeFor(sid); o.LogicalSID != "" && o.LogicalSID == sid &&
+		(n.NativeCustodyUnknown(sid) || n.RebootRetiredUnknownCustody(sid)) {
+		n.notifyCustodyLoss(sid)
+	}
+	return nil
 }
 
 func (n *NodeResources) fenceResident(ctx context.Context, sid string, cause error) error {

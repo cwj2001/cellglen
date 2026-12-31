@@ -101,14 +101,14 @@ func TestNativeStartupRecoveryMatrix(t *testing.T) {
 }
 
 func TestRecoverClaimingRequiresDispositionAndJournalEvidence(t *testing.T) {
-	for _, scenario := range []string{"witnessed", "prepared-terminal", "started", "claiming", "no-disposition", "wrong-birth"} {
+	for _, scenario := range []string{"witnessed", "completed", "prepared-terminal", "started", "claiming", "no-disposition", "wrong-birth"} {
 		t.Run(scenario, func(t *testing.T) {
 			f, d, g := nativeStandbyFixture(t, Guaranteed)
 			_, err := f.ClaimStandby(t.Context(), testStandbyID, testLogicalSID, g, testStandbyBirth)
 			fcMust(t, err)
 			d.disposition = nativeDisposition{StandbyState: "prepared"}
 			switch scenario {
-			case "started", "witnessed":
+			case "started", "witnessed", "completed":
 				d.disposition.ExecutionStarted = true
 			case "claiming":
 				d.disposition.StandbyState = "claiming"
@@ -119,7 +119,7 @@ func TestRecoverClaimingRequiresDispositionAndJournalEvidence(t *testing.T) {
 			}
 			f = restartNativeEngine(t, f)
 			protected, err := f.RecoverNativeRuns(t.Context(), func(context.Context, string) (NativeOperationEvidence, error) {
-				return NativeOperationEvidence{Pending: scenario == "witnessed", Witnessed: scenario == "witnessed"}, nil
+				return NativeOperationEvidence{Pending: scenario == "witnessed", Witnessed: scenario == "witnessed" || scenario == "completed"}, nil
 			})
 			fcMust(t, err)
 			switch scenario {
@@ -128,9 +128,9 @@ func TestRecoverClaimingRequiresDispositionAndJournalEvidence(t *testing.T) {
 					t.Fatal("did not retire certified unconsumed terminal run")
 				}
 				assertNativeState(t, f.w.resources, "", "")
-			case "witnessed":
+			case "witnessed", "completed":
 				assertNativeState(t, f.w.resources, testLogicalSID, nativeClaimed)
-				if d.kills != 0 || !protected[testLogicalSID] {
+				if d.kills != 0 || protected[testLogicalSID] != (scenario == "witnessed") {
 					t.Fatal("witness recovery failed to preserve binding")
 				}
 			default:

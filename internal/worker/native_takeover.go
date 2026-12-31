@@ -216,6 +216,12 @@ func (x *nativeTransfer) authenticate(ctx context.Context, f *Firecracker) error
 	if !ok || conflict || !network.Vsock {
 		return errIndeterminateCustody
 	}
+	// Status-by-ID consults the helper's synchronized, unique slot index.
+	// Only its empty result proves absence; even a dead slot owns the ID.
+	destination, err := driver.Status(ctx, dest)
+	if err != nil || destination != (firecracker.Status{}) {
+		return errors.Join(errNativeBinding, err)
+	}
 	status, err := driver.Status(ctx, source)
 	if err != nil || !status.Alive || !status.AirGapped || status.UFFD || status.Slot != network.Index ||
 		status.Run != (firecracker.RunIdentity{PID: int(x.birth.PID), StartTicks: x.birth.StartTicks}) {

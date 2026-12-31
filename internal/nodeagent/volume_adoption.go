@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"os"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/volumes"
@@ -181,8 +180,8 @@ func (a *Agent) adoptRelocatedVolumes(ctx context.Context, record checkpointImpo
 			return ctx, err
 		}
 	}
-	dir := a.volumeStageDir(id)
-	if err := protectedDir(dir); err != nil {
+	dir, err := a.createVolumeStageDir(ctx, id, id)
+	if err != nil {
 		return ctx, err
 	}
 	for n, ref := range refs {
@@ -368,6 +367,6 @@ func (a *Agent) abortAdoptedVolumesLocked(ctx context.Context, record checkpoint
 		return err
 	}
 	set.bindings = nil
-	_ = os.Remove(a.volumeStageDir(id))
+	_ = a.removeVolumeStageDirs(ctx, id)
 	return nil
 }

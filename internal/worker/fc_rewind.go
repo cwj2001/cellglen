@@ -116,7 +116,7 @@ func (f *Firecracker) RestoreStepInPlace(ctx context.Context, i core.Instance, s
 	if d.SharedFSGrant != "" {
 		if retained != nil {
 			witness.SharedDirs, witness.SharedFSSlot = retained.SharedDirs, retained.Index
-			witness.Run, err = f.fcSuspensionRun(i)
+			witness.Run, err = f.fcSuspensionRun(ctx, i)
 			if err != nil {
 				return err
 			}

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/worker"
@@ -46,18 +47,24 @@ func (a *Agent) nativeOperationEvidence(ctx context.Context, sid string) (worker
 	}
 	evidence.RewindPending = phase == "rewind-pending"
 
-	rows, err := tx.QueryContext(ctx, `SELECT o.key,o.digest,i.payload FROM operations o
-		LEFT JOIN intents i ON i.key=o.key WHERE o.sid=? AND o.phase='pending'`, sid)
+	rows, err := tx.QueryContext(ctx, `SELECT o.key,o.digest,o.phase,i.payload,o.result FROM operations o
+		LEFT JOIN intents i ON i.key=o.key WHERE o.sid=? AND (o.phase='pending' OR
+		(o.phase='done' AND (o.key GLOB 'create:*' OR o.key GLOB 'restore:*')))`, sid)
 	if err != nil {
 		return evidence, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		evidence.Pending = true
-		var key, acceptedDigest string
-		var intent []byte
-		if err := rows.Scan(&key, &acceptedDigest, &intent); err != nil {
+		var key, acceptedDigest, operationPhase string
+		var intent, result []byte
+		if err := rows.Scan(&key, &acceptedDigest, &operationPhase, &intent, &result); err != nil {
 			return evidence, err
+		}
+		evidence.Pending = evidence.Pending || operationPhase == "pending"
+		// A completed launch predates a pending replacement and cannot
+		// witness it. Still collect pending operations independently.
+		if evidence.Witnessed || evidence.RewindPending && operationPhase == "done" {
+			continue
 		}
 		var q command
 		if json.Unmarshal(intent, &q) != nil || q.Key != key || (q.Operation != "create" && q.Operation != "restore") ||
@@ -65,11 +72,17 @@ func (a *Agent) nativeOperationEvidence(ctx context.Context, sid string) (worker
 			continue
 		}
 		w, err := a.readCompletion(key)
-		if err == nil && w.Entity == sid && w.Operation == q.Operation && w.CommandSHA256 == acceptedDigest &&
-			!w.Result.CustodyUnknown && a.validateCompletionLifetimeInTx(tx, q, w) == nil {
-			evidence.Witnessed = true
-			break
+		if err != nil || w.CommandSHA256 != acceptedDigest || a.authenticateLaunchCompletion(tx, q, w) != nil {
+			continue
 		}
+		if operationPhase == "done" {
+			var settled response
+			if json.Unmarshal(result, &settled) != nil || settled.Pending || settled.CustodyUnknown ||
+				settled.Code != "" || !reflect.DeepEqual(settled.Instance, w.Result.Instance) {
+				continue
+			}
+		}
+		evidence.Witnessed = true
 	}
 	return evidence, errors.Join(rows.Err(), rows.Close(), ctx.Err())
 }

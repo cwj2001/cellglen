@@ -200,6 +200,16 @@ func (f *Firecracker) liveVolumeSlots(templateID string) (fcLiveVolumeDriver, in
 	return nil, 0
 }
 
+// LiveVolumeStageID is the Firecracker helper's directory component for a
+// logical sandbox. A physical ID bound to another owner is not a sandbox ID.
+func (f *Firecracker) LiveVolumeStageID(sid string) string {
+	binding := f.resolveRunBinding(sid)
+	if binding.resourceSID != sid {
+		return ""
+	}
+	return binding.nativeID
+}
+
 func (f *Firecracker) liveVolume(ctx context.Context, i core.Instance, drive FCVolumeDrive) (fcLiveVolumeDriver, FCVolumeDrive, error) {
 	drive, err := validateSingleFCVolumeDrive(drive)
 	if err != nil {

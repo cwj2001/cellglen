@@ -83,10 +83,14 @@ type fcUFFDRestoreDriver interface {
 	RestoreWithUFFD(ctx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement, uffdSock string) (fcRun, error)
 }
 
+type fcStatusDriver interface {
+	Status(context.Context, string) (firecracker.Status, error)
+}
+
 type fcCustodyDriver interface {
 	fcUFFDRunKiller
 	fcSlotKiller
-	Status(context.Context, string) (firecracker.Status, error)
+	fcStatusDriver
 	ListEntries(context.Context) ([]firecracker.ListEntry, error)
 }
 
@@ -289,7 +293,7 @@ func (f *Firecracker) vmDirByNativeID(id string) string {
 }
 func (f *Firecracker) materializedSnapshotDir(sid string) string {
 	id := f.resolveRunBinding(sid).nativeID
-	return filepath.Join(f.Config().Home, "snapshots", "mat-"+digestBytes([]byte(id))[:32])
+	return nativeMaterializedDir(f.w.config.Home, id)
 }
 func (f *Firecracker) netPath(sid string) string {
 	return f.netPathByNativeID(f.resolveRunBinding(sid).nativeID)
@@ -721,17 +725,29 @@ func (f *Firecracker) writeNetwork(id string, n fcNetwork) error {
 		return err
 	}
 	path := f.netPath(id)
+	// Ordinary cold starts do not pay a separate durability barrier. For
+	// transferable custody this one physical file must survive the SQL bind.
+	resources := f.w.resources
+	durable := resources != nil && resources.nativeFor(id).NativeID != ""
 	file, err := os.CreateTemp(filepath.Dir(path), ".network-")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(file.Name())
 	_, err = file.Write(b)
-	err = errors.Join(err, file.Close())
-	if err != nil {
+	if err == nil && durable {
+		err = resources.syncNativeFile(file)
+	}
+	if err := errors.Join(err, file.Close()); err != nil {
 		return err
 	}
-	return os.Rename(file.Name(), path)
+	if err := os.Rename(file.Name(), path); err != nil {
+		return err
+	}
+	if durable {
+		return resources.syncNativeDirectory(filepath.Dir(path))
+	}
+	return nil
 }
 
 func (f *Firecracker) scanNetworksLocked(dir string) error {
@@ -1044,6 +1060,9 @@ func (f *Firecracker) reserveSlot(sid string, n fcNetwork) (fcNetwork, error) {
 		return n, errors.New("Firecracker network already owned")
 	}
 	if err = f.writeNetwork(sid, n); err != nil {
+		// A failed directory sync can leave the new record visible. Force
+		// reconciliation before another allocator may reuse this index.
+		f.netLoaded = false
 		return n, err
 	}
 	f.netUsed[n.Index] = id
@@ -1809,7 +1828,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			}
 		}
 		if cont != nil {
-			run, e := f.fcSuspensionRun(i)
+			run, e := f.fcSuspensionRun(ctx, i)
 			if e != nil {
 				err = e
 				return
@@ -1946,19 +1965,28 @@ func (f *Firecracker) IsRunning(ctx context.Context, i core.Instance) (bool, err
 	if !identifier.MatchString(i.ID) {
 		return false, errors.New("invalid instance ID")
 	}
-	nativeID := f.resolveRunBinding(i.ID).nativeID
-	if driver, ok := f.driver.(fcCustodyDriver); ok {
-		s, err := driver.Status(ctx, nativeID)
-		if err != nil {
-			return false, err
-		}
-		if s.Alive && s.UFFD {
-			return f.checkUFFDRun(ctx, driver, nativeID, s.Slot, s.Run, s.Pager)
-		}
-		return s.Alive, nil
+	b := f.resolveRunBinding(i.ID)
+	var st firecracker.Status
+	var err error
+	if b.nativeID != b.resourceSID {
+		st, _, err = f.aliasStatus(ctx, b, nil)
+	} else if driver, ok := f.driver.(fcCustodyDriver); ok {
+		st, err = driver.Status(ctx, b.nativeID)
+	} else {
+		_, alive, err := f.driver.Alive(b.nativeID)
+		return alive, err
 	}
-	_, alive, err := f.driver.Alive(nativeID)
-	return alive, err
+	if err != nil {
+		return false, err
+	}
+	if st.Alive && st.UFFD {
+		driver, ok := f.driver.(fcUFFDRunKiller)
+		if !ok {
+			return false, errIndeterminateCustody
+		}
+		return f.checkUFFDRun(ctx, driver, b.nativeID, st.Slot, st.Run, st.Pager)
+	}
+	return st.Alive, nil
 }
 func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
 	if driver, ok := f.driver.(fcCustodyDriver); ok {
@@ -1971,13 +1999,28 @@ func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
 			if !entry.Alive || f.isReservedBuilderEntry(entry.ID, entry.Slot) {
 				continue
 			}
-			sid := f.resourceSID(entry.ID)
-			if entry.UFFD {
-				resources := f.w.resources
-				if resources != nil && (resources.NativeCustodyUnknown(sid) || resources.RebootRetiredUnknownCustody(sid)) {
-					out[sid] = true
-					continue
+			b := f.resolveRunBinding(entry.ID)
+			sid, resources := b.resourceSID, f.w.resources
+			if (entry.UFFD || b.nativeID != sid) && resources != nil && (resources.NativeCustodyUnknown(sid) || resources.RebootRetiredUnknownCustody(sid)) {
+				out[sid] = true // retained inventory, not a serving or kill authorization
+				continue
+			}
+			if b.nativeID != sid {
+				o := resources.nativeFor(sid)
+				r, receiptErr := resources.recoveryResident(ctx, o)
+				if receiptErr != nil {
+					return nil, receiptErr
 				}
+				if !f.verifiedLiveNative(ctx, o, r, entry) {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					_ = resources.markNativeCustodyUnknown(sid, errNativeBinding)
+					out[sid] = true
+					continue // In particular never issue an orphan pager kill.
+				}
+			}
+			if entry.UFFD {
 				alive, fenceErr := f.checkUFFDRun(ctx, driver, entry.ID, entry.Slot, entry.Run, entry.Pager)
 				if !alive {
 					if fenceErr == nil {
@@ -2006,7 +2049,14 @@ func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
 	ids, e := f.driver.List()
 	out := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		out[f.resourceSID(id)] = true
+		b := f.resolveRunBinding(id)
+		if b.nativeID != b.resourceSID {
+			st, _, err := f.aliasStatus(ctx, b, nil)
+			if err != nil || !st.Alive {
+				return nil, errors.Join(errIndeterminateCustody, err)
+			}
+		}
+		out[b.resourceSID] = true
 	}
 	return out, e
 }
@@ -2029,8 +2079,20 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 		return err
 	}
 	defer resources.endResidentRemoval(i.ID)
-	if f.resolveRunBinding(i.ID).nativeID != nativeID {
+	b := f.resolveRunBinding(i.ID)
+	if b.nativeID != nativeID || b.resourceSID != i.ID {
 		return errIndeterminateCustody
+	}
+	if b.nativeID != b.resourceSID {
+		st, r, err := f.aliasStatus(ctx, b, retained)
+		if err != nil {
+			return err
+		}
+		if retained != nil && !st.Alive && !r.found {
+			// A retry after source settlement has no birth left to stop.
+			// Re-authenticate both durable keys, never dispatch another kill.
+			return resources.settleResidentRemoval(i.ID, home, false, true)
+		}
 	}
 	if retained == nil {
 		if err := resources.beginNativeRetirement(ctx, i.ID, home); err != nil {

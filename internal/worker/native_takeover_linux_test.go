@@ -25,15 +25,21 @@ var testStandbyBirth = RunIdentity{PID: math.MaxInt32, StartTicks: 410, UID: 100
 
 type nativeInventoryDriver struct {
 	exitCustodyDriver
-	disposition nativeDisposition
-	lookups     int
-	killErr     error
-	beforeKill  func()
+	disposition      nativeDisposition
+	lookups          int
+	killErr          error
+	beforeKill       func()
+	destination      firecracker.Status
+	destinationErr   error
+	checkDestination func(string)
 }
 
 func (d *nativeInventoryDriver) Status(ctx context.Context, id string) (firecracker.Status, error) {
 	if id != testStandbyID {
-		return firecracker.Status{}, errors.New("status on logical ID")
+		if d.checkDestination != nil {
+			d.checkDestination(id)
+		}
+		return d.destination, d.destinationErr
 	}
 	return d.exitCustodyDriver.Status(ctx, id)
 }
@@ -276,6 +282,47 @@ func TestClaimStandbyExcludesBothIDsUntilReadback(t *testing.T) {
 				t.Fatalf("readback did not settle: %+v", n.Status())
 			}
 			assertNativeState(t, n, "", "")
+		})
+	}
+}
+
+func TestClaimStandbyRequiresHelperOnlyDestinationAbsent(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status firecracker.Status
+		err    error
+	}{
+		{"reserved-slot", firecracker.Status{Slot: 5}, nil},
+		{"live", firecracker.Status{Slot: 6, Alive: true, Run: fcFencedBirth}, nil},
+		{"partial-status", firecracker.Status{Run: fcFencedBirth}, nil},
+		{"inconclusive", firecracker.Status{}, unix.EIO},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, d, g := nativeStandbyFixture(t, MeasuredHeadroom)
+			n := f.w.resources
+			d.destination, d.destinationErr = tc.status, tc.err
+			checked := false
+			d.checkDestination = func(id string) {
+				checked = true
+				if id != testLogicalSID {
+					t.Fatal("wrong destination", id)
+				}
+				for _, sid := range []string{testLogicalSID, testStandbyID} {
+					if err := n.beginResidentRemoval(sid, f.w.config.Home, true); err == nil {
+						n.endResidentRemoval(sid)
+						t.Fatalf("missing exclusion during destination proof for %s", sid)
+					}
+				}
+			}
+			if take, err := f.ClaimStandby(t.Context(), testStandbyID, testLogicalSID, g, testStandbyBirth); !checked || err == nil || take != nil || d.kills != 0 {
+				t.Fatalf("destination conflict did not stop transfer: checked=%v take=%v err=%v", checked, take, err)
+			}
+			assertNativeState(t, n, "", nativeStandby)
+			requireLedgerResident(t, n, testStandbyID, "resident", 0, "")
+			requireLedgerResident(t, n, testLogicalSID, "", 0, "")
+			if n.pending != 0 || n.cpu != 0 || n.committed != 0 || len(n.claims)+len(n.startingIdentities) != 0 {
+				t.Fatal("refused claim leaked a reservation")
+			}
 		})
 	}
 }

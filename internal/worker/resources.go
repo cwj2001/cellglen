@@ -271,6 +271,7 @@ type NodeResources struct {
 	claims                      map[string]*StartupClaim
 	nativeMu                    sync.RWMutex           // readers need not join admission; writers also hold mu
 	native                      map[string]nativeOwner // both keys of each committed ownership record
+	nativeSync                  func(*os.File) error
 	knownResidents              map[string]bool
 	removing                    map[string]*residentRemoval
 	indeterminateCustody        map[string]int64 // SID fenced; nonzero is the full RAM charge already accounted for in memory.
@@ -686,6 +687,9 @@ func (n *NodeResources) openResourceLedger() (err error) {
 		return n.prepareResourcePolicies(tx, initialDiskFrame)
 	})
 	if err != nil {
+		return err
+	}
+	if err = n.loadNativeBindings(context.Background()); err != nil {
 		return err
 	}
 	if c.Disk != nil {
@@ -1427,8 +1431,8 @@ func (n *NodeResources) markNativeCustodyUnknown(sid string, cause error) error 
 	}
 	c := n.claims[sid]
 	if c != nil {
-		// Both IDs point at the same locked claim during transfer. Do not
-		// publish a fence against either until the commit has been resolved.
+		// Do not publish a fence against tentative native admission or either
+		// side of a transfer until the commit has been resolved.
 		if !c.transferring {
 			n.fenceCustodyLocked(sid, 0, 0)
 		}
@@ -1645,6 +1649,7 @@ func (n *NodeResources) drainLocked() {
 				break
 			}
 			c := &StartupClaim{node: n, trace: w.trace, native: w.native, sid: w.sid, vcpus: w.vcpus, cpu: w.cpu, memory: w.memory, declaredMemory: w.declaredMemory, diskBytes: w.diskBytes, diskInodes: w.diskInodes, guestInodes: w.guestInodes}
+			c.transferring = w.externalPersist && w.native.NativeID != ""
 			w.lease, n.claims[w.sid] = c, c
 			n.cpu += w.cpu
 			n.activeClaims++
@@ -1690,9 +1695,9 @@ func (w *resourceWaiter) persist(tx *sql.Tx) error {
 		if _, err = tx.Exec("DELETE FROM metadata WHERE key=?", fencedSettlementKey+w.sid); err != nil {
 			return err
 		}
-		_, err = tx.Exec("INSERT INTO resident(sid,bytes,charged,phase,owner) VALUES(?,?,?,'reserved',?)", w.sid, w.declaredMemory, w.memory, w.owner)
+		err = requireResidentUpdate(tx.Exec("INSERT INTO resident(sid,bytes,charged,phase,owner) VALUES(?,?,?,'reserved',?)", w.sid, w.declaredMemory, w.memory, w.owner))
 		if err == nil && w.diskBytes != 0 {
-			_, err = tx.Exec("INSERT INTO disk_resident(sid,owner,disk_bytes,disk_inodes,allocated_bytes,allocated_inodes,guest_inodes,phase,reason) VALUES(?,?,?,?,0,0,?,'reserved','')", w.sid, w.owner, w.diskBytes, w.diskInodes, w.guestInodes)
+			err = requireResidentUpdate(tx.Exec("INSERT INTO disk_resident(sid,owner,disk_bytes,disk_inodes,allocated_bytes,allocated_inodes,guest_inodes,phase,reason) VALUES(?,?,?,?,0,0,?,'reserved','')", w.sid, w.owner, w.diskBytes, w.diskInodes, w.guestInodes))
 		}
 	} else if r.charge > w.memory {
 		// The larger durable charge already covers startup. Keep both custody
@@ -1736,31 +1741,69 @@ func (n *NodeResources) acceptReservationLocked(w *resourceWaiter) {
 
 func (n *NodeResources) persistAdmission(w *resourceWaiter) (*StartupClaim, error) {
 	defer n.inflight.Done()
-	err := n.batcher.Do(w.lease.writeContext(), n.db, w.persist)
+	c := w.lease
+	native := w.native.NativeID != ""
+	if native {
+		c.opMu.Lock()
+		defer c.opMu.Unlock()
+	}
+	ctx := c.writeContext()
+	var written bool
+	writeErr := n.batcher.Do(ctx, n.db, func(tx *sql.Tx) error {
+		err := w.persist(tx)
+		written = err == nil
+		return err
+	})
+	err := writeErr
+	committed := err == nil
+	if native {
+		err = ledgerCommitOutcome(err, written)
+		if written && err != nil && !isSQLiteFullResult(writeErr) && !isSQLiteContentionError(writeErr) {
+			var proofErr error
+			committed, proofErr = w.readNativeAdmission(ctx, n.readHandle())
+			if proofErr != nil {
+				cause := errors.Join(errLedgerCommitUnproven, writeErr, proofErr)
+				n.mu.Lock()
+				n.latchLedgerErrLocked(cause)
+				n.publishCapacityLocked()
+				n.drainLocked()
+				n.mu.Unlock()
+				return nil, errors.Join(errIndeterminateCustody, cause)
+			}
+		}
+	}
 	n.mu.Lock()
-	if err != nil {
+	if !committed {
 		delete(n.claims, w.sid)
-		n.releasePendingLocked(w.lease)
+		n.releasePendingLocked(c)
 		r := w.credit
 		n.adjustCommitmentLocked(-w.memoryDebit(r.charge), r.diskBytes-w.diskBytes, r.diskInodes-w.diskInodes, 0, 0)
-		n.reservationErrorLocked(w, err)
+		n.reservationErrorLocked(w, writeErr)
 	} else {
 		n.acceptReservationLocked(w)
+		// Readback proved the reservation but did not erase the I/O error.
+		if writeErr != nil {
+			n.latchLedgerErrLocked(writeErr)
+		} else {
+			err = w.ctx.Err()
+		}
+		if err != nil {
+			// No caller has received the reservation or entered native
+			// intent. Settle it under the same claim and shutdown reference.
+			if settleErr := c.finishLocked(false, false); native && settleErr != nil {
+				return nil, errors.Join(errIndeterminateCustody, err, settleErr)
+			}
+			return nil, err
+		}
 	}
+	c.transferring = false
 	n.publishCapacityLocked()
 	n.drainLocked()
 	n.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	if err := w.ctx.Err(); err != nil {
-		// Still protected by the admission's in-flight reference, even if
-		// shutdown has begun. No caller has observed this claim yet.
-		n.mu.Lock()
-		_ = w.lease.finishLocked(false, false)
-		return nil, err
-	}
-	return w.lease, nil
+	return c, nil
 }
 
 // StartupClaim is one exact-once startup lease, including guest init/storage/health.
@@ -1778,7 +1821,7 @@ type StartupClaim struct {
 	newReservation                  bool
 	previous                        residentReservation
 	native                          nativeOwner
-	transferring                    bool
+	transferring                    bool // native admission or transfer has not handed off custody
 	retryOwned, retryReady          bool
 	nativeIntent                    bool
 	finished                        bool
@@ -2203,11 +2246,15 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 	c.retryFinish = (!retain || unknown || c.native.NativeID != "") &&
 		!retirementPending && !custodyUnknown && isRetryableLedgerError(err)
 	c.retryOwned, c.retryReady = owned, ready
-	if !c.retryFinish {
+	// Admission cleanup never handed a claim to the caller. If its own
+	// settlement is unproven, keep excluding removal rather than allowing
+	// a second teardown based on the failed admission.
+	if !c.retryFinish && (err == nil || !c.transferring) {
+		c.transferring = false
 		delete(n.claims, c.sid)
 	}
 	if err != nil {
-		if !retirementPending && !custodyUnknown {
+		if c.transferring || !retirementPending && !custodyUnknown {
 			n.latchLedgerErrLocked(err)
 		}
 	} else {
@@ -2277,6 +2324,12 @@ func (n *NodeResources) removeResident(ctx context.Context, sid, owner string, f
 				return errRuntimeCPUDeleteReceiptChanged
 			}
 			if o.NativeID != "" {
+				if o.State == nativeRewinding && preserveAlias && !fenced {
+					if err := verifyNative(tx, o); err != nil {
+						return err
+					}
+					return n.verifyNoNativeResident(tx, o)
+				}
 				if o.State != nativeRetiring || preserveAlias || fenced {
 					return errNativeBinding
 				}
@@ -2296,6 +2349,12 @@ func (n *NodeResources) removeResident(ctx context.Context, sid, owner string, f
 		}
 		if owner != "" && actual != owner || o.NativeID != "" && o.Home != actual {
 			return errResidentOwner
+		}
+		r.exists = true
+		if preserveAlias && o.NativeID != "" && o == next {
+			if err := verifyNative(tx, o); err != nil {
+				return err
+			}
 		}
 		if retired != nil {
 			result, err := tx.Exec(`DELETE FROM runtime_cpu_run
@@ -2709,17 +2768,24 @@ func (n *NodeResources) settleResidentRemoval(sid, owner string, fenced, preserv
 	o := n.native[sid]
 	n.mu.Unlock()
 	if !preserveAlias && !fenced && o.State == nativeRewinding {
-		return n.RetireOrphanAlias(context.Background(), sid, o.NativeID, owner)
+		return n.retireOrphanAliasGuarded(context.Background(), sid, o.NativeID, owner, g)
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.slotDirected && n.NativeCustodyUnknown(sid) {
 		return errIndeterminateCustody
 	}
+	if o.NativeID != "" {
+		if err := n.syncNativeRemoval(owner); err != nil {
+			return err
+		}
+	}
 	removed, err := n.removeResident(context.Background(), sid, owner, fenced, preserveAlias)
 	n.mu.Lock()
 	if err == nil {
-		n.forgetResidentLocked(sid, removed)
+		if !preserveAlias || o.State != nativeRewinding || removed.exists {
+			n.forgetResidentLocked(sid, removed)
+		}
 	} else if _, pending := errors.AsType[*runtimeCPURetirementPendingError](err); err != errResidentOwner && !pending && !IsIndeterminateCustody(err) {
 		n.latchLedgerErrLocked(err)
 	}

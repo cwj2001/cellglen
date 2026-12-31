@@ -125,6 +125,24 @@ func (f *Firecracker) RecoverNativeRuns(ctx context.Context, evidence func(conte
 			if !r.found {
 				return nil, errNativeBinding
 			}
+			// A witness authenticates the launch operation, never the current
+			// slot occupant. Fence contradictions before consulting disposition
+			// or permitting normal witness adoption (including on reboot).
+			if entry.Alive && !f.verifiedLiveNative(ctx, o, r, entry) ||
+				!entry.Alive && (entry.Run.PID != 0 && !r.matches(entry) ||
+					r.birth.PID != 0 && acceptedRunState(r.birth) != "run-ended") {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				protected[sid] = true
+				if err := f.retainRecoveryFence(ctx, o, r); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if n.NativeCustodyUnknown(sid) || n.RebootRetiredUnknownCustody(sid) {
+				continue
+			}
 			var disposition nativeDisposition
 			if hook, ok := driver.(nativeDispositionDriver); ok && r.matches(entry) {
 				disposition, err = hook.NativeDisposition(ctx, entry)
@@ -171,27 +189,8 @@ func (f *Firecracker) RecoverNativeRuns(ctx context.Context, evidence func(conte
 }
 
 func (f *Firecracker) verifiedReplacement(ctx context.Context, o nativeOwner, r recoveryResident, entry firecracker.ListEntry) bool {
-	n := f.w.resources
-	if !entry.Alive || !r.matches(entry) || n.NativeCustodyUnknown(o.sid()) || n.RebootRetiredUnknownCustody(o.sid()) ||
-		!(r.phase == "native-starting" && r.reason == startupCustodyPendingReason || r.phase == "resident" && r.reason == "") {
-		return false
-	}
-	network, err := f.readNetwork(o.sid())
-	if err != nil || network.Index != entry.Slot {
-		return false
-	}
-	var group *RuntimeCPURun
-	if n.runtimeCPU != nil {
-		n.mu.Lock()
-		group = n.runtimeCPU.runs[o.sid()]
-		n.mu.Unlock()
-		record, err := n.readRuntimeCPURunContext(ctx, o.sid())
-		if err != nil || group == nil || record.state != "configured" || group.Receipt() != record.receipt {
-			return false
-		}
-	}
-	exe, err := n.verifyNativeBirth(r.birth, f.w.config.Firecracker, group)
-	return err == nil && exe == r.exe && exe.inode != 0
+	registered := r.phase == "native-starting" && r.reason == startupCustodyPendingReason || r.phase == "resident" && r.reason == ""
+	return registered && f.verifiedLiveNative(ctx, o, r, entry)
 }
 
 func (f *Firecracker) reapNativeOwner(ctx context.Context, o nativeOwner, r recoveryResident, entry firecracker.ListEntry) error {

@@ -246,7 +246,7 @@ func TestFCStepRewindKeepsNetworkCustody(t *testing.T) {
 					oldMux = next
 				}
 				d.checkNetworkCalls(t, 0)
-				run, err := f.fcSuspensionRun(i)
+				run, err := f.fcSuspensionRun(t.Context(), i)
 				fcMust(t, err)
 				witness, err := f.w.readSuspension(i)
 				fcMust(t, err)

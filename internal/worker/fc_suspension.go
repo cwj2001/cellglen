@@ -20,8 +20,18 @@ var _ SuspensionEngine = (*Firecracker)(nil)
 // fcSuspensionRun proves the accepted VMM run recorded by the node resource
 // ledger is the live process owning this VM directory. The worker witness
 // (suspension-<sid>.json) records phases; the node journal stays authoritative.
-func (f *Firecracker) fcSuspensionRun(i core.Instance) (RunIdentity, error) {
-	run, tracked, err := f.w.resources.residentIdentity(i.ID, f.Config().Home)
+func (f *Firecracker) fcSuspensionRun(ctx context.Context, i core.Instance) (RunIdentity, error) {
+	if b := f.resolveRunBinding(i.ID); b.nativeID != b.resourceSID {
+		st, resident, err := f.aliasStatus(ctx, b, nil)
+		if err != nil {
+			return RunIdentity{}, err
+		}
+		if !st.Alive {
+			return RunIdentity{}, errors.New("aliased Firecracker execution is not live")
+		}
+		return resident.birth, nil
+	}
+	run, tracked, err := f.w.resources.residentIdentityContext(ctx, i.ID, f.Config().Home)
 	if err != nil {
 		return RunIdentity{}, err
 	}
@@ -92,7 +102,7 @@ func (f *Firecracker) pauseResident(ctx context.Context, i core.Instance, intent
 	}
 	ctx, cancel := f.w.suspensionOperation(ctx, i)
 	defer cancel()
-	run, err := f.fcSuspensionRun(i)
+	run, err := f.fcSuspensionRun(ctx, i)
 	if err != nil {
 		return err
 	}
@@ -207,7 +217,7 @@ func (f *Firecracker) ProveResidentPaused(ctx context.Context, i core.Instance) 
 	if err := f.validateSuspension(ctx, i); err != nil {
 		return err
 	}
-	run, err := f.fcSuspensionRun(i)
+	run, err := f.fcSuspensionRun(ctx, i)
 	if err != nil {
 		return err
 	}
@@ -230,7 +240,7 @@ func (f *Firecracker) ProveResidentRunning(ctx context.Context, i core.Instance)
 	}
 	ctx, cancel := f.w.suspensionOperation(ctx, i)
 	defer cancel()
-	if _, err := f.fcSuspensionRun(i); err != nil {
+	if _, err := f.fcSuspensionRun(ctx, i); err != nil {
 		return err
 	}
 	if err := f.fcVMState(ctx, i, "Running"); err != nil {
@@ -255,7 +265,7 @@ func (f *Firecracker) ResumeResident(ctx context.Context, i core.Instance, stora
 	}
 	ctx, cancel := f.w.suspensionOperation(ctx, i)
 	defer cancel()
-	run, err := f.fcSuspensionRun(i)
+	run, err := f.fcSuspensionRun(ctx, i)
 	if err != nil {
 		return err
 	}
@@ -545,7 +555,7 @@ func (f *Firecracker) ProveSuspensionRunning(ctx context.Context, i core.Instanc
 	if err := validateInstanceStorage(i, storage); err != nil {
 		return core.LifecycleResult{}, err
 	}
-	run, err := f.fcSuspensionRun(i)
+	run, err := f.fcSuspensionRun(ctx, i)
 	if err != nil {
 		return core.LifecycleResult{}, err
 	}

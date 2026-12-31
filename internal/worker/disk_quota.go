@@ -409,6 +409,13 @@ func (n *NodeResources) reopenDiskQuotaPolicy(tx *sql.Tx) error {
 	}
 	tightensLimits := p.MaxSandboxDiskBytes < maxSandboxDisk || p.MaxSandboxInodes < maxSandboxInodes || p.PerSandboxHostInodes != perSandboxInodes
 	if tightensLimits {
+		retained, err := retainedNativeCustody(tx)
+		if err != nil {
+			return err
+		}
+		if retained {
+			return errors.New("changing per-sandbox disk/inode limits requires draining retained native custody")
+		}
 		update += " AND (SELECT COUNT(*) FROM disk_resident)=0"
 	}
 	result, err := tx.Exec(update, args...)

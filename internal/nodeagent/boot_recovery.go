@@ -202,7 +202,7 @@ func (a *Agent) reclaimBootBinding(ctx context.Context, i core.Instance, remover
 		if err := a.engine.Remove(remove, i); err != nil {
 			return err
 		}
-		if err := a.purgeSteps(ctx, i.ID); err != nil {
+		if err := a.rewind.PurgeSandbox(ctx, i.ID); err != nil {
 			return err
 		}
 		if err := a.removeSuspensionArtifacts(ctx, i.ID); err != nil {

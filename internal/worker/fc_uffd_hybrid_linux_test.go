@@ -224,7 +224,7 @@ func TestFCHybridAliasedStepRewind(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(matDir, "snapshot.mem")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("hybrid diff materialized a private RAM file: %v", err)
 			}
-			registered, err := f.fcSuspensionRun(i)
+			registered, err := f.fcSuspensionRun(ctx, i)
 			fcMust(t, err)
 			if registered.PID != uint32(run.PID) || registered.StartTicks != run.StartTicks {
 				t.Fatalf("logical ledger did not register the replacement birth: %+v", registered)

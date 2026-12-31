@@ -94,10 +94,12 @@ func (e *nativeStartupEngine) RestoreStepInPlace(ctx context.Context, i core.Ins
 
 func nativeStartupHarness(t *testing.T) (*harness, *nativeStartupEngine, *string) {
 	t.Helper()
-	r, err := worker.NewNodeResources(worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "resources"), MemoryPoolBytes: 1 << 30})
+	resources := worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "resources"), MemoryPoolBytes: 1 << 30}
+	r, err := worker.NewNodeResources(resources)
 	mustOK(t, err)
 	t.Cleanup(func() { mustOK(t, r.Close()) })
 	h := newHarnessConfig(t, r, 43000, 43010)
+	h.cfg.NodeResources = resources
 	boot := "abcdef00-1234-4123-8123-123456789abc"
 	h.cfg.BootIDReader = func() (string, error) { return boot, nil }
 	e := &nativeStartupEngine{nativeStepEngine: &nativeStepEngine{stateEngine: h.engine}}

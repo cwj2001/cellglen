@@ -1195,6 +1195,7 @@ type fcCycleDriver struct {
 	process              *exec.Cmd
 	stdin                io.WriteCloser
 	run                  fcRun
+	slot                 int
 	input                fcSnapshot
 	state, lastType      string
 	ram                  []byte
@@ -1203,7 +1204,8 @@ type fcCycleDriver struct {
 	killErr              error
 }
 
-func (d *fcCycleDriver) Restore(_ context.Context, _ string, s fcSnapshot, _ string, _ fcNetwork, _ RuntimeCPUPlacement) (fcRun, error) {
+func (d *fcCycleDriver) Restore(_ context.Context, _ string, s fcSnapshot, _ string, network fcNetwork, _ RuntimeCPUPlacement) (fcRun, error) {
+	d.slot = network.Index
 	if d.restoreErr != nil {
 		return fcRun{}, d.restoreErr
 	}
@@ -1232,6 +1234,13 @@ func (d *fcCycleDriver) start() (fcRun, error) {
 	c, err := readProcessCounters(uint32(cmd.Process.Pid))
 	d.run = fcRun{PID: cmd.Process.Pid, StartTicks: c.start}
 	return d.run, err
+}
+
+func (d *fcCycleDriver) Status(ctx context.Context, _ string) (firecracker.Status, error) {
+	if d.process == nil {
+		return firecracker.Status{}, ctx.Err()
+	}
+	return firecracker.Status{Run: firecracker.RunIdentity(d.run), Alive: true, Slot: d.slot}, d.aliveErr
 }
 
 func (d *fcCycleDriver) Alive(string) (fcRun, bool, error) {

@@ -65,6 +65,10 @@ func (a *Agent) loadAuthority(ctx context.Context) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
+	protected, err = a.protectPendingRewinds(ctx, protected)
+	if err != nil {
+		return nil, err
+	}
 	if !a.rebootDetected {
 		if err = a.validateStartupOwnership(ctx); err != nil {
 			return nil, err
@@ -2072,7 +2076,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		}
 		err = a.engine.Remove(run, i)
 		if err == nil {
-			err = a.cleanupRemovedInstance(run, i, volumeRelease{abort: abort})
+			err = a.cleanupRemovedInstance(run, i, volumeRelease{abort: abort}, false)
 		}
 	case "removeSnapshot":
 		if imported != nil {
@@ -2575,20 +2579,22 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	return out
 }
 
+// The caller holds exclusive agent removal and has proved native absence with
+// RemoveFenced. Only this route may cancel an owned pending rewind on a fence.
 func (a *Agent) cleanupGuardedRemoval(ctx context.Context, i core.Instance) error {
 	if err := a.discardFencedVolumeOrphans(ctx, i.ID); err != nil {
 		return err
 	}
-	return a.cleanupRemovedInstance(ctx, i, volumeRelease{abort: true, publishDetached: true})
+	return a.cleanupRemovedInstance(ctx, i, volumeRelease{abort: true, publishDetached: true}, true)
 }
 
 // Native removal (ordinary or guarded) has already proved the VM is absent.
-func (a *Agent) cleanupRemovedInstance(ctx context.Context, i core.Instance, mode volumeRelease) error {
+func (a *Agent) cleanupRemovedInstance(ctx context.Context, i core.Instance, mode volumeRelease, guarded bool) error {
 	a.closeRemoteRangeReader(i.ID)
 	a.forgetBalloon(i.ID)
 	a.retireSandboxBrokerSession(i.ID)
 	abortedAdoption, err := a.releaseStoppedVolumes(ctx, i.ID, mode)
-	if err = errors.Join(err, a.purgeSteps(ctx, i.ID)); err != nil {
+	if err = errors.Join(err, a.rewind.purgeSandbox(ctx, i.ID, guarded)); err != nil {
 		return err
 	}
 	if err := a.removeSuspensionArtifacts(ctx, i.ID); err != nil {

@@ -701,12 +701,16 @@ func TestFCAliasedLiveVolumeAttachDetachAndRollback(t *testing.T) {
 	f, _, i, _ := fcSuspensionFixture(t)
 	const nativeID = "sb-22222222222222222222222222222222"
 	bindTestAlias(t, f, i.ID, nativeID)
+	if got := f.LiveVolumeStageID(nativeID); got != "" {
+		t.Fatalf("physical alias admitted as a logical owner: %q", got)
+	}
+	path := filepath.Join(t.TempDir(), "staged-volumes", f.LiveVolumeStageID(i.ID), "disk-fence-1.ext4")
 	f.template, f.validatedTemplate.VolumeSlots = "/template", 2
 	var effects []string
 	f.driver = &fcLiveVolumeTestDriver{
-		attach: func(_ context.Context, id string, slot int, path string, readOnly bool) error {
-			if id != nativeID || slot != 1 || path != "/images/disk" || !readOnly {
-				t.Fatalf("wrong native attach: %s %d %s %t", id, slot, path, readOnly)
+		attach: func(_ context.Context, id string, slot int, stagedPath string, readOnly bool) error {
+			if id != nativeID || slot != 1 || stagedPath != path || filepath.Base(filepath.Dir(stagedPath)) != id || !readOnly {
+				t.Fatalf("wrong native attach: %s %d %s %t", id, slot, stagedPath, readOnly)
 			}
 			effects = append(effects, "attach")
 			return nil
@@ -741,7 +745,7 @@ func TestFCAliasedLiveVolumeAttachDetachAndRollback(t *testing.T) {
 		}
 	})
 
-	drive := FCVolumeDrive{Slot: 1, VolumeID: "disk", HostPath: "/images/disk", SizeBytes: 16 << 20, ReadOnly: true}
+	drive := FCVolumeDrive{Slot: 1, VolumeID: "disk", HostPath: path, SizeBytes: 16 << 20, FenceToken: 1, ReadOnly: true}
 	fcMust(t, f.AttachLiveVolume(t.Context(), i, drive))
 	fcMust(t, f.DetachLiveVolume(t.Context(), i, drive))
 	mountStatus = http.StatusUnprocessableEntity

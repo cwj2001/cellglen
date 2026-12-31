@@ -102,6 +102,7 @@ func TestControllerVolumeBootstrapRequiresProofOfEmptyState(t *testing.T) {
 		{name: "running instance", sql: `INSERT INTO bindings VALUES('box','instance','','ready')`, err: offline},
 		{name: "suspended instance", sql: `INSERT INTO bindings VALUES('box','instance','','hibernated')`, err: context.DeadlineExceeded},
 		{name: "slot receipt", sql: `INSERT INTO authority VALUES('volume-slots:box','{}')`, err: offline},
+		{name: "aliased stage claim", sql: `INSERT INTO authority VALUES('volume-stage-owner:sb-325258356c47469aac8d8265ca0a210d','{"sandboxID":"box","fences":{"work":1}}')`, err: offline},
 		{name: "staging remains", stage: "nonempty", err: offline},
 		{name: "untrusted staging symlink", stage: "symlink", err: offline},
 		{name: "unreadable inventory", sql: `DROP TABLE bindings`, err: offline},

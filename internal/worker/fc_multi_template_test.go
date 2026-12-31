@@ -568,7 +568,7 @@ func TestFirecrackerProveSuspensionRunningNonBaselineTemplate(t *testing.T) {
 		f.templates[entry.id] = entry
 		f.templateOrder = append(f.templateOrder, entry.id)
 	}
-	run, err := f.fcSuspensionRun(largeInst)
+	run, err := f.fcSuspensionRun(t.Context(), largeInst)
 	if err != nil {
 		t.Fatal(err)
 	}
