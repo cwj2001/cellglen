@@ -8,6 +8,7 @@
 <a id="v010-current-release"></a>
 <a id="v020-next"></a>
 
+<a id="v093-current-release"></a>
 <a id="v092-current-release"></a>
 <a id="v092-planned"></a>
 <a id="v091-current-release"></a>
@@ -16,6 +17,15 @@
 <a id="v080-current-release"></a>
 <a id="v071-current-release"></a>
 <a id="v070-current-release"></a>
+
+## v0.9.3 — Shipped (2026-12-31): Runtime Custody Isolation, Hybrid Density, Helm/Ops Hardening & Zero-Regression Scale
+
+- **Runtime custody & storage correctness:** Isolated single-sandbox `runtimeCPU` unknown-custody fences per sandbox ID with dead-only guarded cleanup (eliminating node-wide `ledger_unavailable` lockouts), extended S3 Checkpoint GC `companionLease` + `If-Match` protection to `archives/` and `specs/`, hardened local/S3 volume deletion, multi-volume rollback, atomic rewind descriptors, and `vmm-helper` `16 s` reconnect and `16`-slot parallel wave orphan sweeping (`3.15×–3.67×` faster).
+- **Memory density, control-plane bounds & S3 batch teardown:** Shipped `CELLGLEN_FC_MEM_BACKEND=hybrid` (`-55.8%` host PSS across 64 concurrent `1c/512M` VMs), S3 multi-object batch deletes (`200×+` fewer RPCs on 256 MiB volume teardown), slimmed controller template caches with per-template generation fencing, and bounded off-heap template build log persistence.
+- **Kubernetes/Helm & Day-2 observability closure:** Eliminated Helm `readOnlyRootFilesystem` `EROFS` crashes and read-only PostgreSQL `data-gateway` startup crashes, fixed the `egressaudit.Collector` `"allow"` cache leak, added dedicated controller read-only metrics tokens, Helm `node-agent` mTLS `ServiceMonitor`, event-sink webhook auth/CA support, TLS expiry and OOM/WAL/outbox alerts, and `--offline` `upgrade preflight`.
+- **Live KVM qualification & heavy regression passed:** Passed `7/7` new-feature qualification tracks (`V1`–`V7`, including `134/134` live kernel `cgroup v2` tests) and `9/9` heavy bare-metal KVM regression & chaos tracks (`>5,000` real microVMs, `0` regressions vs. `v0.9.1`/`v0.9.2`).
+
+See the [release notes](CHANGELOG.md#093---2026-12-31), [project status and limits](docs/reference/limits.md), and [live KVM results](docs/operations/benchmarks.md#v093-live-kvm).
 
 ## v0.9.2 — Shipped (2026-12-30): Differentiated Workload QoS, Blast-Radius Hardening & Verified Scale
 
@@ -80,7 +90,7 @@ CellGlen remains a microVM infrastructure layer. Calling platforms own tenant ac
 
 ## v1.0.0 — Longer-Term Horizon: Rolling-Upgrade & Production Freeze
 
-`v1.0.0` is intentionally not scheduled immediately after `v0.9.2`. CellGlen will remain in the `v0.9.x` line through additional stability, operational-hardening, and production-soak iterations before committing to a long-term API and persisted-format freeze.
+`v1.0.0` is intentionally not scheduled immediately after `v0.9.3`. CellGlen will remain in the `v0.9.x` line through additional stability, throughput, operational-hardening, and production-soak iterations before committing to a long-term API and persisted-format freeze.
 
 - Qualify mixed-version rolling upgrades and publish a formal version support policy.
 - Freeze production APIs, persisted formats and operational defaults only after sustained multi-release stability, large-fleet endurance, failure recovery and rollback qualification.
