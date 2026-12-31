@@ -162,7 +162,7 @@ class SystemdProfile(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         unit = configparser.ConfigParser(interpolation=None)
         unit.read(path)
-        self.assertEqual(unit["Unit"]["Wants"], "cellglen-vmm-helper.service")
+        self.assertEqual(unit["Unit"]["Wants"], "network-online.target cellglen-vmm-helper.service")
         self.assertEqual(unit["Unit"]["After"], "network-online.target cellglen-vmm-helper.service")
         self.assertNotIn("Requires", unit["Unit"])
         service = unit["Service"]

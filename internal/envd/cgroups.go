@@ -104,7 +104,14 @@ func (c *cgroupManager) configureWorkloadLimits(kernelDir string) error {
 	if err := c.ensureLegacyDirs(); err != nil {
 		return err
 	}
-	// Minimal kernels may expose only one controller. Enable them separately.
+	// Enabling a controller omitted by a minimal kernel can fail with EINVAL.
+	available, err := os.ReadFile(filepath.Join(c.root, "cgroup.controllers"))
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	control := filepath.Join(c.root, "cgroup.subtree_control")
 	enable := func(controller string) (bool, error) {
 		err := os.WriteFile(control, []byte(controller), 0o644)
@@ -116,8 +123,16 @@ func (c *cgroupManager) configureWorkloadLimits(kernelDir string) error {
 	set := func(kind cgroupKind, file string, value int) error {
 		return os.WriteFile(filepath.Join(c.root, string(kind), file), []byte(strconv.Itoa(value)), 0o644)
 	}
-	pids, pidsErr := enable("+pids")
-	cpu, cpuErr := enable("+cpu")
+	var pids, cpu bool
+	var pidsErr, cpuErr error
+	for name := range strings.FieldsSeq(string(available)) {
+		switch name {
+		case "pids":
+			pids, pidsErr = enable("+pids")
+		case "cpu":
+			cpu, cpuErr = enable("+cpu")
+		}
+	}
 	if pids {
 		if avail := c.workloadPIDBudget(kernelDir); avail >= 32 {
 			userMax := (avail * 2) / 3
@@ -153,7 +168,18 @@ func (c *cgroupManager) workloadPIDBudget(kernelDir string) int {
 			continue
 		}
 		n, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-		if err == nil && n > 0 && (sysMax == 0 || n < sysMax) {
+		if err != nil {
+			continue
+		}
+		if name == "pid_max" {
+			// Linux restarts allocation at RESERVED_PIDS after PID wraparound.
+			const reservedPIDs = 300
+			if n <= reservedPIDs {
+				return 0
+			}
+			n -= reservedPIDs
+		}
+		if n > 0 && (sysMax == 0 || n < sysMax) {
 			sysMax = n
 		}
 	}
@@ -166,8 +192,9 @@ func (c *cgroupManager) workloadPIDBudget(kernelDir string) int {
 
 // Only unprotected hosts may start without atomic CLONE_INTO_CGROUP placement.
 func (c *cgroupManager) openCgroupFD(kind cgroupKind) (int, string, func(), error) {
+	protected := c.protected.Load()
 	unavailable := func(err error) (int, string, func(), error) {
-		if !c.protected.Load() {
+		if !protected {
 			err = nil
 		}
 		return -1, "", func() {}, err
@@ -176,8 +203,11 @@ func (c *cgroupManager) openCgroupFD(kind cgroupKind) (int, string, func(), erro
 		return unavailable(errors.New("cgroup root not configured"))
 	}
 	dir := filepath.Join(c.root, string(kind))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return unavailable(err)
+	// A recreated cgroup would lack the limits installed at boot.
+	if !protected {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return unavailable(err)
+		}
 	}
 	if _, err := os.Stat(filepath.Join(dir, "cgroup.procs")); err != nil {
 		return unavailable(err)
@@ -295,7 +325,9 @@ func (c *cgroupManager) Freeze(ctx context.Context, mode string, maxCgroups int,
 		})
 	} else {
 		isStatic = true
-		_ = c.ensureLegacyDirs()
+		if !c.protected.Load() {
+			_ = c.ensureLegacyDirs()
+		}
 		targets = c.legacyDirs()
 	}
 

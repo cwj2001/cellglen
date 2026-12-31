@@ -69,9 +69,9 @@ to render only `cellglen-builder.service`, which runs
 `cellglen builder serve -config <config-dir>/builder.json`. Prepare that file
 with the standalone builder's Firecracker settings and mTLS credentials for
 authenticating controllers. Install `cellglen-vmm-helper.service` separately:
-the builder unit pulls it in with `Wants=` and starts after both the helper and
-`network-online.target`. Stopping or restarting the helper does not stop the
-builder.
+the builder unit pulls in both the helper and `network-online.target` with
+`Wants=` and starts after both. Stopping or restarting the helper does not
+stop the builder.
 
 The output directory must not exist. Its immediate parent must exist, be owned
 by the caller or root, not be a symlink or group/world writable, and be under

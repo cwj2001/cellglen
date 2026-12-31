@@ -186,7 +186,7 @@ def render_units(values):
     units = {}
     if values["--role"] == "builder":
         roles = (("builder", ("builder", "serve"), "builder.json", "process"),)
-        dependencies = ("Wants=cellglen-vmm-helper.service\n"
+        dependencies = ("Wants=network-online.target cellglen-vmm-helper.service\n"
                         "After=network-online.target cellglen-vmm-helper.service\n")
         # The standalone builder does not handle SIGHUP.
         reload_command = ""

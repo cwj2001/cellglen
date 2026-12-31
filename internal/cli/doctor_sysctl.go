@@ -8,7 +8,7 @@ import (
 
 func checkDoctorConntrackMax(maxInstances int, hostSetupFix string, env doctorEnv) doctorCheck {
 	c := doctorCheck{Name: "nf_conntrack_max", Status: "warn", Fix: hostSetupFix}
-	cur, err := readSysctlInt(procSysctl(conntrackSysctl), env.readFile)
+	cur, err := readSysctlInt(conntrackSysctl, env.readFile)
 	if err != nil {
 		c.Detail = "nf_conntrack_max unavailable; verify that the nf_conntrack module is loaded and readable"
 		return c

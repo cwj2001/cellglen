@@ -41,6 +41,11 @@ func hostChangeStatus(changed bool) string {
 	return "skipped"
 }
 
+func parseInotifyLimit(v string) (int, error) {
+	n, err := strconv.ParseInt(v, 0, 32)
+	return int(n), err
+}
+
 func persistedInotifyFloor(env hostEnv) (int, error) {
 	path := env.sysctlConfPath
 	if err := checkHostRootParents(env, path); err != nil {
@@ -73,7 +78,7 @@ func persistedInotifyFloor(env hostEnv) (int, error) {
 		if key != inotifySysctl && key != "fs/inotify/max_user_instances" {
 			continue
 		}
-		if n, err := strconv.Atoi(strings.TrimSpace(text)); err == nil {
+		if n, err := parseInotifyLimit(strings.TrimSpace(text)); err == nil {
 			value = max(value, n)
 		}
 	}
@@ -86,7 +91,7 @@ func installHostSysctls(env hostEnv, maxInstances int, res *hostSetupResult) (st
 		res.Steps = append(res.Steps, hostStepResult{Step: "sysctl", Status: "failed", Detail: err.Error()})
 		return "sysctl_install_failed", 1
 	}
-	liveInotify, err := readSysctlInt(procSysctl(inotifySysctl), env.readFile)
+	liveInotify, err := readSysctlInt(inotifySysctl, env.readFile)
 	if err != nil {
 		res.Steps = append(res.Steps, hostStepResult{Step: "sysctl", Status: "failed", Detail: fmt.Sprintf("%s: %v", inotifySysctl, err)})
 		return "sysctl_apply_failed", 1
@@ -123,16 +128,15 @@ func installHostSysctls(env hostEnv, maxInstances int, res *hostSetupResult) (st
 	step := hostStepResult{Step: "sysctl", Detail: detail}
 	conntrackAbsent := false
 	for _, s := range settings {
-		path := procSysctl(s.key)
-		cur, err := readSysctlInt(path, env.readFile)
+		cur, err := readSysctlInt(s.key, env.readFile)
 		matches := func(value int) bool {
 			return value == s.value || (s.floor && value > s.value)
 		}
 		if err == nil && !matches(cur) {
-			err = env.writeFile(path, []byte(strconv.Itoa(s.value)+"\n"), 0644)
+			err = env.writeFile(procSysctl(s.key), []byte(strconv.Itoa(s.value)+"\n"), 0644)
 			if err == nil {
 				changed = true
-				cur, err = readSysctlInt(path, env.readFile)
+				cur, err = readSysctlInt(s.key, env.readFile)
 				if err == nil && !matches(cur) {
 					err = errors.New("live value did not match target")
 				}
@@ -157,12 +161,16 @@ func installHostSysctls(env hostEnv, maxInstances int, res *hostSetupResult) (st
 	return "", 0
 }
 
-func readSysctlInt(path string, readFile func(string) ([]byte, error)) (int, error) {
-	raw, err := readFile(path)
+func readSysctlInt(key string, readFile func(string) ([]byte, error)) (int, error) {
+	raw, err := readFile(procSysctl(key))
 	if err != nil {
 		return 0, err
 	}
-	val, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	parse := strconv.Atoi
+	if key == inotifySysctl {
+		parse = parseInotifyLimit
+	}
+	val, err := parse(strings.TrimSpace(string(raw)))
 	if err != nil {
 		return 0, errors.New("not an integer sysctl value")
 	}

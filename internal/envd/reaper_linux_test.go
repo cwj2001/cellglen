@@ -9,11 +9,61 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+func TestPID1ReaperRetriesTransientScanFailure(t *testing.T) {
+	procRoot := filepath.Join(t.TempDir(), "proc")
+	synctest.Test(t, func(t *testing.T) {
+		s := &Server{procs: newProcessManager(nil), reapStop: make(chan struct{})}
+		defer close(s.reapStop)
+		var scans atomic.Int32
+		go s.reapLoop(nil, func() bool {
+			scans.Add(1)
+			return s.procs.reapOrphanedZombies(procRoot)
+		})
+		wantScans := func(want int32) {
+			t.Helper()
+			synctest.Wait()
+			if got := scans.Load(); got != want {
+				t.Fatalf("got %d reaper runs, want %d", got, want)
+			}
+		}
+
+		// Missing procfs exhausts all immediate passes. No child exit wakes us.
+		wantScans(1)
+		time.Sleep(199 * time.Millisecond)
+		wantScans(1)
+		time.Sleep(time.Millisecond)
+		wantScans(2)
+		requireOK(t, os.Mkdir(procRoot, 0o755))
+		time.Sleep(200 * time.Millisecond)
+		wantScans(3)
+		time.Sleep(time.Second)
+		wantScans(3)
+
+		// A clean wake before the deadline must cancel the outstanding retry.
+		requireOK(t, os.Remove(procRoot))
+		s.procs.reapWake <- struct{}{}
+		wantScans(4)
+		requireOK(t, os.Mkdir(procRoot, 0o755))
+		s.procs.reapWake <- struct{}{}
+		wantScans(5)
+		time.Sleep(time.Second)
+		wantScans(5)
+
+		// Shut down with a retry armed, without waiting for another wake.
+		requireOK(t, os.Remove(procRoot))
+		s.procs.reapWake <- struct{}{}
+		wantScans(6)
+	})
+}
 
 func TestPID1Subreaper(t *testing.T) {
 	// Isolate both the process-wide subreaper setting and SIGCHLD delivery.

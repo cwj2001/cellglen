@@ -4,6 +4,7 @@ package firecracker
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 	"os"
 	"path/filepath"
@@ -58,65 +59,57 @@ func TestUFFDPrefillStopsAtFractionalBudget(t *testing.T) {
 	}
 }
 
-func TestUFFDPrefillTurnDefersForLocalDemand(t *testing.T) {
-	page := int64(os.Getpagesize())
-	p := &uffdPoller{prefilling: make(map[*uffdSession]struct{})}
-	regions, err := uffdRegions([]UFFDMemoryMapping{{BaseHostVirtAddr: uffdTestAddr, Size: uint64(page)}}, page)
-	uffdMust(t, err)
-	ops := &uffdRecorder{checkedFD: true}
-	h := &UFFDHandler{poller: p, regions: regions, ops: ops}
-	b := &HotSetUFFDBacking{Hot: new(TemplateHotSet)}
-	l := &uffdSession{UFFDHandler: h, backing: b, options: UFFDOptions{PrefillMaxBytes: page}}
-	b.Hot.PublishProfile(nil, l.buffer(page), []UFFDHotSpan{{Length: page}})
-	l.startPrefill()
-
-	p.localWorkersActive.Store(1)
-	_, err = l.prefillTurn()
-	uffdMust(t, err)
-	if len(ops.calls) != 0 {
-		t.Fatal("prefill copied while a local demand read was active")
+func TestUFFDPrefillDemandIdleBroadcast(t *testing.T) {
+	// Park real epoll descriptors without a timeout-driven retry. A concurrent
+	// event on one shard must not consume the other shard's idle notification.
+	var pollers [2]uffdPoller
+	for i := range pollers {
+		p := &pollers[i]
+		uffdMust(t, p.start())
+		defer p.stop()
 	}
-
-	p.localWorkersActive.Store(0)
-	_, err = l.prefillTurn()
-	uffdMust(t, err)
-	uffdExpectCalls(t, ops.calls, "copy:0+1")
-}
-
-func TestUFFDPrefillDoesNotWaitForOtherShardDemand(t *testing.T) {
-	page := os.Getpagesize()
-	slab := bytes.Repeat([]byte{0x51}, page)
-	b := &uffdHotReadGate{
-		HotSetUFFDBacking: uffdHotBacking(t, slab, 0),
-		started:           make(chan struct{}),
-		release:           make(chan struct{}),
+	AcquireUFFDDemand()
+	var waits [2]chan error
+	for i := range pollers {
+		waits[i] = make(chan error, 1)
+		go func() {
+			var events [1]unix.EpollEvent
+			for {
+				n, err := pollers[i].waitPrefill(events[:], 3000)
+				if err == unix.EINTR {
+					continue
+				}
+				if err == nil && (n != 1 || events[0].Events&unix.EPOLLIN == 0) {
+					err = os.ErrDeadlineExceeded
+				}
+				waits[i] <- err
+				return
+			}
+		}()
 	}
-	cold := uffdStartTest(t, filepath.Join(t.TempDir(), "cold.sock"), b, withUFFDOps(new(uffdRecorder)))
-	defer close(b.release)
-	mapping := UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: uint64(page)}
-	coldPeer := uffdAttach(t, cold, mapping)
-	defer unix.Close(coldPeer)
-	uffdSendEvents(t, coldPeer, uffdFault(0))
-	uffdWait(t, b.started)
-
-	hot := uffdHotBacking(t, slab, 0)
-	hot.Hot.PublishProfile(nil, slab, []UFFDHotSpan{{Length: int64(page)}})
-	ops := &uffdHotCopyProbe{started: make(chan struct{}), release: make(chan struct{})}
-	h, err := StartUFFDHandler(filepath.Join(t.TempDir(), "hot.sock"), hot, UFFDOptions{PrefillMaxBytes: -1}, withUFFDOps(ops))
-	uffdMust(t, err)
-	defer h.Close()
-	defer close(ops.release)
-	if h.poller == cold.poller {
-		t.Fatal("test requires demand and prefill on different shards")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		uffdDemand.mu.Lock()
+		_, first := uffdDemand.parked[&pollers[0]]
+		_, second := uffdDemand.parked[&pollers[1]]
+		uffdDemand.mu.Unlock()
+		if first && second || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
 	}
-	peer := uffdAttach(t, h, mapping)
-	defer unix.Close(peer)
-	uffdWait(t, ops.started)
-	ops.release <- struct{}{}
-	uffdMust(t, unix.Shutdown(peer, unix.SHUT_WR))
-	uffdWait(t, h.Done())
-	uffdMust(t, h.Err())
-	uffdExpectCalls(t, ops.calls, "copy:0+1")
+	pollers[0].signal()
+	firstErr := <-waits[0]
+	ReleaseUFFDDemand()
+	secondErr := <-waits[1]
+	uffdMust(t, firstErr)
+	uffdMust(t, secondErr)
+	var buf [8]byte
+	_, err := unix.Read(pollers[0].wakeFD, buf[:])
+	uffdMust(t, err)
+	if binary.NativeEndian.Uint64(buf[:]) != 1 {
+		t.Fatal("idle broadcast signaled a shard that had already left epoll")
+	}
 }
 
 // Halt only at the ioctl boundary. The real poller receives socket events,
@@ -160,6 +153,13 @@ func TestUFFDBulkPrefillPreemptedByDemandAndRemove(t *testing.T) {
 			}
 			b.Hot.PublishProfile(b.hotChunks(), slab, spans)
 			probe := &uffdPrefillProbe{entered: make(chan uffdCall), result: make(chan uffdResult), stop: make(chan struct{})}
+			AcquireUFFDDemand()
+			held := true
+			defer func() {
+				if held {
+					ReleaseUFFDDemand()
+				}
+			}()
 			h, err := StartUFFDHandler(filepath.Join(t.TempDir(), "uffd.sock"), b, UFFDOptions{PrefillMaxBytes: -1}, withUFFDOps(probe), WithUFFDPrefetchBytes(page))
 			uffdMust(t, err)
 			defer h.Close()
@@ -183,12 +183,15 @@ func TestUFFDBulkPrefillPreemptedByDemandAndRemove(t *testing.T) {
 				return uffdMsg{event: event, arg: [3]uint64{uffdTestAddr + uint64(first*page), uffdTestAddr + uint64(end*page)}}
 			}
 			ok := uffdResult{count: int64(page)}
+			uffdSendEvents(t, peer, uffdFault(12))
+			expect(12, 1) // sibling demand excludes prefill, not this demand
+			probe.result <- ok
+			ReleaseUFFDDemand()
+			held = false
 			expect(0, 4)
 			uffdSendEvents(t, peer, invalidate(UFFD_EVENT_REMOVE, 2, 3), uffdFault(5), uffdFault(2))
 			probe.result <- uffdResult{int64(page), unix.EAGAIN}
 			expect(5, 1)
-			probe.result <- uffdResult{0, unix.EAGAIN}
-			expect(5, 1) // The pending demand COPY must finish before prefill resumes.
 			probe.result <- ok
 			expect(1, 1) // the removed middle page splits the retry
 			probe.result <- uffdResult{0, unix.EEXIST}
@@ -207,8 +210,8 @@ func TestUFFDBulkPrefillPreemptedByDemandAndRemove(t *testing.T) {
 			uffdMust(t, unix.Shutdown(peer, unix.SHUT_WR))
 			uffdWait(t, h.Done())
 			uffdMust(t, h.Err())
-			uffdExpectCalls(t, probe.calls, "copy:0+4", "copy:5+1", "copy:5+1", "zero:2+1", "copy:1+1", "wake:1+1", "copy:3+1", "copy:4+1", "wake:1+1", "copy:9+1")
-			if s := h.Stats(); s.Faults != 4 || s.PrefillIoctls != 4 || s.PrefillPages != 3 || s.EExistCount != 1 || s.Errors != 0 {
+			uffdExpectCalls(t, probe.calls, "copy:12+1", "copy:0+4", "copy:5+1", "zero:2+1", "copy:1+1", "wake:1+1", "copy:3+1", "copy:4+1", "wake:1+1", "copy:9+1")
+			if s := h.Stats(); s.Faults != 5 || s.PrefillIoctls != 4 || s.PrefillPages != 3 || s.EExistCount != 1 || s.Errors != 0 {
 				t.Fatalf("wrong prefill accounting: %+v", s)
 			}
 		})

@@ -392,16 +392,20 @@ func TestWorkloadCgroupLimits(t *testing.T) {
 	}{
 		{"too small", "80", "4096", tasks, "", ""},
 		{"below minimum", "97", "4096", tasks, "", ""},
-		{"minimum split", "4096", "98", tasks, "21", "11"},
-		{"quarter reserve", "400", "0", tasks, "198", "100"},
-		{"capped reserve", "8192", "4096", tasks, "2558", "1280"},
-		{"fallback", "-1", "0", tasks, "2558", "1280"},
+		{"no recyclable PIDs", "4096", "300", tasks, "", ""},
+		{"below PID reserve", "4096", "299", tasks, "", ""},
+		{"zero pid_max", "4096", "0", tasks, "", ""},
+		{"minimum split after wraparound", "4096", "398", tasks, "21", "11"},
+		{"quarter reserve", "400", "4096", tasks, "198", "100"},
+		{"capped reserve after wraparound", "8192", "4096", tasks, "2358", "1180"},
+		{"fallback", "-1", "unknown", tasks, "2558", "1280"},
 		{"no root tasks", "4096", "4096", "\n", "", ""},
 		{"missing cgroup.threads", "4096", "4096", "", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newCgroupManager(t.TempDir())
 			kernel := t.TempDir()
+			requireOK(t, os.WriteFile(filepath.Join(c.root, "cgroup.controllers"), []byte("cpu memory pids\n"), 0o644))
 			requireOK(t, os.WriteFile(filepath.Join(kernel, "threads-max"), []byte(tc.threadsMax+"\n"), 0o644))
 			requireOK(t, os.WriteFile(filepath.Join(kernel, "pid_max"), []byte(tc.pidMax+"\n"), 0o644))
 			if tc.threads != "" {
@@ -418,6 +422,39 @@ func TestWorkloadCgroupLimits(t *testing.T) {
 				}
 				if err != nil || want == "" || strings.TrimSpace(string(raw)) != want {
 					t.Errorf("%s = %q, %v; want %q (empty means absent)", file, raw, err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestWorkloadCgroupControllers(t *testing.T) {
+	for _, tc := range []struct {
+		name, controllers, want string
+	}{
+		{"no workload controllers", "cpuset cpuacct memory\n", ""},
+		{"pids only", "cpuset\tpids\nmemory", "+pids"},
+		{"cpu only", "io\ncpu\tmemory", "+cpu"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCgroupManager(t.TempDir())
+			requireOK(t, os.WriteFile(filepath.Join(c.root, "cgroup.controllers"), []byte(tc.controllers), 0o644))
+			requireOK(t, os.WriteFile(filepath.Join(c.root, "cgroup.threads"), []byte("1\n"), 0o644))
+			requireOK(t, c.configureWorkloadLimits(t.TempDir()))
+			raw, err := os.ReadFile(filepath.Join(c.root, "cgroup.subtree_control"))
+			if tc.want == "" {
+				if !os.IsNotExist(err) {
+					t.Fatalf("wrote to subtree_control without an available controller: %q, %v", raw, err)
+				}
+			} else if err != nil || string(raw) != tc.want {
+				t.Fatalf("subtree_control = %q, %v; want %q", raw, err, tc.want)
+			}
+			for file, controller := range map[string]string{"pids.max": "+pids", "cpu.weight": "+cpu"} {
+				_, err := os.Stat(filepath.Join(c.root, "user", file))
+				if controller == tc.want {
+					requireOK(t, err)
+				} else if !os.IsNotExist(err) {
+					t.Errorf("unexpected %s for disabled controller: %v", file, err)
 				}
 			}
 		})
@@ -466,6 +503,29 @@ func TestOpenCgroupFDFailsClosedOnlyWhenProtected(t *testing.T) {
 	}
 }
 
+func TestDeletedProtectedCgroupsStayDeleted(t *testing.T) {
+	c := newCgroupManager(t.TempDir())
+	requireOK(t, c.ensureLegacyDirs())
+	c.protected.Store(true)
+	for _, kind := range []cgroupKind{cgroupUser, cgroupPTY} {
+		dir := filepath.Join(c.root, string(kind))
+		requireOK(t, os.Remove(dir))
+		fd, path, cleanup, err := c.openCgroupFD(kind)
+		cleanup()
+		if fd != -1 || path != "" || !os.IsNotExist(err) {
+			t.Fatalf("open deleted %s: fd=%d path=%q err=%v", kind, fd, path, err)
+		}
+	}
+	// Legacy freeze must not restore unrestricted directories for the next start.
+	_, err := c.Freeze(t.Context(), "legacy", 0, 0)
+	requireOK(t, err)
+	for _, dir := range c.legacyDirs() {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("protected directory %s was recreated: %v", dir, err)
+		}
+	}
+}
+
 func TestCgroupStartFallbackPolicy(t *testing.T) {
 	c := newCgroupManager(t.TempDir())
 	for _, protected := range []bool{false, true} {
@@ -488,6 +548,7 @@ func TestProtectedStartProcessNeverEscapesToRoot(t *testing.T) {
 	s, _, username := newTestServer(t, func(cfg *Config) { cfg.CgroupRoot = root })
 	user, err := s.users.lookupUser(username)
 	requireOK(t, err)
+	requireOK(t, s.cgroups.ensureLegacyDirs())
 	s.cgroups.protected.Store(true)
 	req := &StartRequest{Process: &ProcessConfig{Cmd: "/bin/true"}}
 	opts := startProcessOpts{user: user, defaultDirs: root, req: req, procCtx: t.Context()}

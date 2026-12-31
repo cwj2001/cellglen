@@ -221,6 +221,12 @@ func TestHostSysctlsPreserveHigherInotifyValues(t *testing.T) {
 		{"below floor", "128\n", "fs.inotify.max_user_instances = 1024\n", "2048\n", "2048"},
 		{"higher live", "4096\n", "fs.inotify.max_user_instances = 1024\n", "4096\n", "4096"},
 		{"higher existing", "4096\n", "# fs.inotify.max_user_instances = 65536\n-fs/inotify/max_user_instances = 8192 # tuned\n", "4096\n", "8192"},
+		{"hex existing", "4096\n", "fs.inotify.max_user_instances = 0x2000\n", "4096\n", "8192"},
+		{"hex live", "0x2000\n", "", "0x2000\n", "8192"},
+		{"octal existing", "128\n", "fs.inotify.max_user_instances = 010000\n", "2048\n", "4096"},
+		{"INT_MAX", "128\n", "fs.inotify.max_user_instances = 2147483647\n", "2048\n", "2147483647"},
+		{"overflow existing", "4096\n", "fs.inotify.max_user_instances = 2147483648\n", "4096\n", "4096"},
+		{"overflow live", "2147483648\n", "fs.inotify.max_user_instances = 8192\n", "2147483648\n", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, fs := newFakeHostEnv(t, dir, 0)
@@ -230,7 +236,14 @@ func TestHostSysctlsPreserveHigherInotifyValues(t *testing.T) {
 			livePath := procSysctl(inotifySysctl)
 			fs.files[livePath] = []byte(tc.live)
 			var res hostSetupResult
-			if code, exit := installHostSysctls(env, 1, &res); code != "" || exit != 0 {
+			code, exit := installHostSysctls(env, 1, &res)
+			if tc.wantPersisted == "" {
+				if code != "sysctl_apply_failed" || exit == 0 || string(fs.files[env.sysctlConfPath]) != tc.existing || string(fs.files[livePath]) != tc.wantLive {
+					t.Fatalf("invalid live inotify must fail before writing: code=%s exit=%d steps=%+v", code, exit, res.Steps)
+				}
+				return
+			}
+			if code != "" || exit != 0 {
 				t.Fatalf("install sysctls: code=%s exit=%d steps=%+v", code, exit, res.Steps)
 			}
 			if got := string(fs.files[livePath]); got != tc.wantLive {

@@ -378,21 +378,25 @@ func (pm *processManager) shutdownAll() {
 // reapOrphanedZombies reaps untracked orphaned grandchildren when envd runs as PID 1.
 // Acquires spawnMu exclusively so a newly started child cannot be reaped before
 // startProcess inserts its PID into byPID.
-func (pm *processManager) reapOrphanedZombies() {
+func (pm *processManager) reapOrphanedZombies(procRoot string) (needsRetry bool) {
 	// Signals coalesce. Scan to quiescence, but bound retries if procfs
 	// stays unreadable or the guest is continuously spawning children.
 	for range 8 {
-		again := false
-		retry := pm.reapOrphanedZombiesIn("/proc", func(pid int) {
+		var reaped, waitRetry bool
+		scanRetry := pm.reapOrphanedZombiesIn(procRoot, func(pid int) {
 			n, err := unix.Wait4(pid, nil, unix.WNOHANG, nil)
-			if n > 0 || err == unix.EINTR {
-				again = true
+			if n > 0 {
+				reaped = true
+			} else if err != nil && err != unix.ECHILD && err != unix.ESRCH {
+				waitRetry = true
 			}
 		})
-		if !again && !retry {
-			return
+		needsRetry = scanRetry || waitRetry
+		if !reaped && !needsRetry {
+			return false
 		}
 	}
+	return needsRetry
 }
 
 func (pm *processManager) reapOrphanedZombiesIn(procRoot string, reapFn func(int)) (retry bool) {

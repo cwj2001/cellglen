@@ -133,8 +133,6 @@ type hostEnv struct {
 	lookupGID         func(uid int) int
 	jailConfigPath    string
 	sysctlConfPath    string
-	kvmHaltPollPath   string
-	kvmModprobePath   string
 	sudoConfPath      string
 	systemdUnitDst    string
 }
@@ -205,12 +203,10 @@ func defaultHostEnv() hostEnv {
 			}
 			return uid
 		},
-		jailConfigPath:  firecracker.JailConfigPath,
-		sysctlConfPath:  hostSysctlConfPath,
-		kvmHaltPollPath: "/sys/module/kvm/parameters/halt_poll_ns",
-		kvmModprobePath: "/etc/modprobe.d/cellglen-kvm.conf",
-		sudoConfPath:    "/etc/sudo.conf",
-		systemdUnitDst:  "/etc/systemd/system/cellglen-local.service",
+		jailConfigPath: firecracker.JailConfigPath,
+		sysctlConfPath: hostSysctlConfPath,
+		sudoConfPath:   "/etc/sudo.conf",
+		systemdUnitDst: "/etc/systemd/system/cellglen-local.service",
 	}
 }
 
@@ -816,37 +812,6 @@ func writeHostFile(env hostEnv, dst string, data []byte, failure string) (bool, 
 	return true, dst + " installed (0644)", "", 0
 }
 
-func installHostKVMHaltPoll(env hostEnv, dryRun bool, res *hostSetupResult) (string, int) {
-	const config = "options kvm halt_poll_ns=0\n"
-	step := hostStepResult{Step: "kvm_halt_poll"}
-	if dryRun {
-		step.Status = "planned"
-		step.Detail = "persist KVM halt_poll_ns=0 in " + env.kvmModprobePath + " and apply to " + env.kvmHaltPollPath + " when present"
-		res.Steps = append(res.Steps, step)
-		return "", 0
-	}
-
-	changed, detail, code, exit := writeHostFile(env, env.kvmModprobePath, []byte(config), "kvm_modprobe_install_failed")
-	step.Detail = detail
-	if code == "" {
-		raw, err := env.readFile(env.kvmHaltPollPath)
-		if err == nil && strings.TrimSpace(string(raw)) != "0" {
-			err = env.writeFile(env.kvmHaltPollPath, []byte("0\n"), 0644)
-			changed = changed || err == nil
-		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			step.Detail += fmt.Sprintf("; %s: %v", env.kvmHaltPollPath, err)
-			code, exit = "kvm_halt_poll_apply_failed", 1
-		}
-	}
-	step.Status = hostChangeStatus(changed)
-	if code != "" {
-		step.Status = "failed"
-	}
-	res.Steps = append(res.Steps, step)
-	return code, exit
-}
-
 const udevNetRulesPath = "/etc/udev/rules.d/99-cellglen-net.rules"
 
 // systemd-udevd ignores the legacy ignore_device option. Finalize RUN with
@@ -1215,9 +1180,6 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 				Detail:  "persist host kernel settings in " + env.sysctlConfPath + " and apply live floors",
 				Command: "install -o root -g root -m 0644 <rendered> " + env.sysctlConfPath,
 			},
-		)
-		installHostKVMHaltPoll(env, true, &res)
-		res.Steps = append(res.Steps,
 			hostStepResult{
 				Step:    "vmm_state_dir",
 				Status:  "planned",
@@ -1307,9 +1269,6 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 	}
 
 	if code, exit := installHostSysctls(env, maxInstances, &res); code != "" {
-		return res, code, exit
-	}
-	if code, exit := installHostKVMHaltPoll(env, false, &res); code != "" {
 		return res, code, exit
 	}
 
