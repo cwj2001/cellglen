@@ -150,7 +150,9 @@ func (a *Agent) balloonPressure(ctx context.Context) (HostMemoryPressure, error)
 	if !ok {
 		return HostMemoryPressure{}, errors.New("host memory pressure unavailable")
 	}
-	pressure.PSI, _ = a.samplePSI()
+	var psi PSISnapshot
+	pressure.PSI, psi = a.samplePSI()
+	pressure.psiStale = pressure.PSI.Supported && !psi.Supported
 	return pressure, nil
 }
 

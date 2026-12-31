@@ -3,12 +3,15 @@
 package nodeagent
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 func writeWiringPSI(t *testing.T, root string, memory, io int) {
@@ -141,6 +144,70 @@ func TestPSIBalloonReclaimBoostAndSafety(t *testing.T) {
 	mustOK(t, os.Remove(filepath.Join(root, "memory.pressure")))
 	check("deflated", 512, 0) // Unsupported PSI falls back to static low water.
 	checkBalloonPatches(t, lab.vms["busy"])
+}
+
+func TestPSIBalloonStalePressureStillDeflatesUnsafeGuest(t *testing.T) {
+	for _, stage := range []string{"initial", "after eviction"} {
+		t.Run(stage, func(t *testing.T) {
+			const pool, reserve = 10 << 30, 4 << 30
+			physical := &balloonMemoryObservation{}
+			physical.free.Store(reserve + pool/10)
+			resources, err := worker.NewNodeResourcesWithObservationSource(worker.NodeResourceConfig{
+				StateDir: filepath.Join(t.TempDir(), "resources"), MemoryPolicy: worker.Guaranteed, MemoryPoolBytes: pool,
+			}, physical)
+			mustOK(t, err)
+			t.Cleanup(func() { mustOK(t, resources.Close()) })
+
+			root := t.TempDir()
+			writeWiringPSI(t, root, 8, 0)
+			a := Agent{resources: resources}
+			a.SetPSIController(newTestPSIController(t, PSIPressureConfig{}), root)
+			lab := newBalloonLab(t, BalloonReclaimConfig{}, "unsafe", "healthy")
+			unsafe, healthy := balloonCandidate("unsafe"), balloonCandidate("healthy")
+			lab.reconcile(t, balloonDeficit(128), unsafe)
+			vm := lab.vms["unsafe"]
+
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			mustOK(t, resources.AwaitStandbySample(ctx, time.Time{}))
+			pressure, err := a.balloonPressure(ctx)
+			mustOK(t, err)
+			if !pressure.PSI.InflateBalloon {
+				t.Fatalf("failed to establish high PSI: %+v", pressure)
+			}
+			failPSI := func() {
+				mustOK(t, os.WriteFile(filepath.Join(root, "memory.pressure"), []byte("malformed"), 0600))
+				vm.mu.Lock()
+				vm.stats.OOMKill++
+				vm.mu.Unlock()
+			}
+			wantEvictions := 1
+			if stage == "initial" {
+				failPSI()
+				pressure, err = a.balloonPressure(ctx)
+				mustOK(t, err)
+				wantEvictions = 0
+			}
+
+			evictions := 0
+			report, err := lab.BalloonReclaimController.reconcile(ctx, pressure, []SandboxBalloonCandidate{unsafe, healthy},
+				func(ctx context.Context) (bool, error) {
+					evictions++
+					if evictions > wantEvictions {
+						return false, nil
+					}
+					failPSI()
+					physical.free.Store(reserve + pool)
+					return true, resources.AwaitStandbySample(ctx, time.Now())
+				}, a.balloonPressure)
+			mustOK(t, err)
+			if evictions != wantEvictions || report.Inflated != 0 || report.Deflated != 1 {
+				t.Fatalf("reconcile with stale PSI: %+v, eviction calls = %d, want %d", report, evictions, wantEvictions)
+			}
+			checkBalloonPatches(t, vm, 128, 96)
+			checkBalloonPatches(t, lab.vms["healthy"])
+		})
+	}
 }
 
 func TestPSIBalloonMinimumDeficits(t *testing.T) {

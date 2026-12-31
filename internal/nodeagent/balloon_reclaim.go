@@ -68,6 +68,7 @@ type HostMemoryPressure struct {
 	AvailableBytes  int64
 	TargetFreeBytes int64 // Nonpositive selects the free memory implied by the high watermark.
 	PSI             PSIDecision
+	psiStale        bool
 }
 
 func HostMemoryPressureFromResources(ctx context.Context, res *worker.NodeResources) (HostMemoryPressure, bool) {
@@ -601,6 +602,12 @@ type balloonSweepPolicy struct {
 }
 
 func (c *BalloonReclaimConfig) sweepPolicy(p HostMemoryPressure) balloonSweepPolicy {
+	s := balloonSweepPolicy{idleDwell: c.IdleDwellTime, cooldown: c.Cooldown, minStep: c.MinStepMiB}
+	if p.psiStale {
+		// A failed read authorizes no pressure-driven adjustments, but
+		// the sweep must still apply mandatory guest safety deflations.
+		return s
+	}
 	available := min(p.TotalBytes, max(0, p.AvailableBytes))
 	used := float64(p.TotalBytes-available) / float64(p.TotalBytes)
 	required := min(p.TotalBytes, p.TargetFreeBytes)
@@ -608,11 +615,8 @@ func (c *BalloonReclaimConfig) sweepPolicy(p HostMemoryPressure) balloonSweepPol
 		required = int64(math.Ceil(float64(p.TotalBytes) * (1 - c.PressureHighWatermark)))
 	}
 	explicitDeficit := p.TargetFreeBytes > 0 && available < required
-	s := balloonSweepPolicy{
-		high:      used >= c.PressureHighWatermark || explicitDeficit,
-		low:       used <= c.PressureLowWatermark && !explicitDeficit,
-		idleDwell: c.IdleDwellTime, cooldown: c.Cooldown, minStep: c.MinStepMiB,
-	}
+	s.high = used >= c.PressureHighWatermark || explicitDeficit
+	s.low = used <= c.PressureLowWatermark && !explicitDeficit
 	if required > available {
 		s.deficitMiB = 1 + (required-available-1)>>20 // Ceiling without overflowing at MaxInt64.
 	}
@@ -785,6 +789,7 @@ func (c *BalloonReclaimController) reconcile(ctx context.Context, pressure HostM
 			dec, err := ctrl.Sample(root)
 			if err != nil {
 				dec = ctrl.Snapshot()
+				pressure.psiStale = dec.Supported
 			}
 			pressure.PSI = dec
 		}

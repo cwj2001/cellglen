@@ -1110,6 +1110,11 @@ recheckAdmission:
 			}
 		}
 
+		// Foreground planning already inhibits new fills. If this one blocks
+		// admission, join its retirement off-lock and repeat all checks that
+		// can change while we wait, including the idempotency barrier.
+		canYieldFill := async && a.standbyPool != nil && a.standbyPool.hasFill()
+	recheckPlannedAdmission:
 		a.mu.Lock()
 		if code := a.waitAdmissionLocked(ctx, q); code != "" {
 			a.mu.Unlock()
@@ -1186,6 +1191,11 @@ recheckAdmission:
 			demand, ok = a.asyncCapacityLocked(ctx, tpl)
 			if !ok {
 				a.mu.Unlock()
+				if canYieldFill && demand.cpu != 0 {
+					canYieldFill = false
+					a.standbyPool.yieldForAsync(ctx, demand)
+					goto recheckPlannedAdmission
+				}
 				return refused("node_capacity")
 			}
 			demand.hasSlot = releaseStartupSlot != nil

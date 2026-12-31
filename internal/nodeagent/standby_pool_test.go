@@ -25,16 +25,19 @@ import (
 // native inventory is an in-memory map and never signals a process.
 type standbyTestEngine struct {
 	*catalogStateEngine
-	resources    *worker.NodeResources
-	prepared     chan *worker.Standby
-	retired      chan string
-	claimed      chan string
-	cold         atomic.Int32
-	lookups      atomic.Int32
-	claimErr     error
-	afterPrepare func(context.Context)
-	onRetire     func(context.Context) error
-	reclaim      func(context.Context) bool
+	resources      *worker.NodeResources
+	prepared       chan *worker.Standby
+	retired        chan string
+	claimed        chan string
+	cold           atomic.Int32
+	lookups        atomic.Int32
+	proofs         atomic.Int32
+	claimErr       error
+	fenceAnonymous bool
+	afterPrepare   func(context.Context)
+	onEligible     func()
+	onRetire       func(context.Context) error
+	reclaim        func(context.Context) bool
 }
 
 func (e *standbyTestEngine) SetStandbySlotReclaimer(reclaim func(context.Context) bool) {
@@ -48,6 +51,9 @@ func (e *standbyTestEngine) StandbyTemplate(id, identity string) (worker.Templat
 }
 
 func (e *standbyTestEngine) AirGappedEligible(i core.Instance) bool {
+	if e.onEligible != nil {
+		e.onEligible()
+	}
 	return len(i.Ports) == 1 && i.Ports[0].GuestPort == core.EnvdPort
 }
 
@@ -95,6 +101,28 @@ func (e *standbyTestEngine) consume(vm *worker.Standby) error {
 	return e.resources.ConfirmAbsent(vm.NativeID, e.cfg.Home)
 }
 
+// The simulated helper, like the real fenced remover, has no live-stop
+// authority. Only an independently observed exit can release the ledger.
+func (e *standbyTestEngine) RemoveFenced(ctx context.Context, i core.Instance) error {
+	e.proofs.Add(1)
+	if _, bounded := ctx.Deadline(); !bounded || ctx.Err() != nil {
+		return errors.New("missing bounded absence proof")
+	}
+	e.mu.Lock()
+	_, live := e.live[i.ID]
+	e.mu.Unlock()
+	if live || !e.resources.OwnsAnonymousStandby(i.ID) {
+		return errors.New("anonymous death unproven")
+	}
+	return e.resources.ConfirmAbsent(i.ID, e.cfg.Home)
+}
+
+func (e *standbyTestEngine) observeExit(id string) {
+	e.mu.Lock()
+	delete(e.live, id)
+	e.mu.Unlock()
+}
+
 func (e *standbyTestEngine) RetireStandby(ctx context.Context, vm *worker.Standby) error {
 	if e.onRetire != nil {
 		if err := e.onRetire(ctx); err != nil {
@@ -110,6 +138,14 @@ func (e *standbyTestEngine) RetireStandby(ctx context.Context, vm *worker.Standb
 
 func (e *standbyTestEngine) ProvisionStandby(ctx context.Context, i core.Instance, s core.Storage, vm *worker.Standby) (core.LifecycleResult, error) {
 	e.claimed <- vm.NativeID
+	if e.fenceAnonymous {
+		if err := e.resources.RestoreCustodyFence(ctx, vm.NativeID); err != nil {
+			return core.LifecycleResult{}, err
+		}
+		// The worker proved the tenant never acquired the birth, but
+		// retained the anonymous owner on contradictory retirement proof.
+		return core.LifecycleResult{}, &Error{Code: "execution_failed", Cleaned: true}
+	}
 	if err := e.consume(vm); err != nil {
 		return core.LifecycleResult{}, err
 	}
@@ -283,6 +319,31 @@ func TestStandbyAdmittedCreateConsumption(t *testing.T) {
 	}
 }
 
+func TestStandbyAnonymousFenceLeavesLogicalBindingTerminal(t *testing.T) {
+	h, e, _ := standbyHarness(t)
+	e.fenceAnonymous = true
+	vm := openStandby(t, h, e)
+	q := h.request()
+	q.StorageMode, q.StorageBindingID = "none", ""
+	_, err := h.agent.Create(t.Context(), q)
+	var refusal *Error
+	if !errors.As(err, &refusal) || refusal.Pending || !refusal.Cleaned || refusal.CustodyUnknown || e.cold.Load() != 0 {
+		t.Fatalf("anonymous retirement failure reached tenant custody or replay: %v", err)
+	}
+	_, phase, err := h.agent.journal.instance(q.ID)
+	mustOK(t, err)
+	if phase != "removed" || h.agent.hasUnknownCustody(q.ID) || !h.resources.NativeCustodyUnknown(vm.NativeID) {
+		t.Fatalf("unexpected ownership after transfer refusal: phase=%s", phase)
+	}
+	var fenced bool
+	mustOK(t, h.agent.journal.db.QueryRow("SELECT EXISTS(SELECT 1 FROM authority WHERE key=?)", custodyUnknownKey+q.ID).Scan(&fenced))
+	if fenced {
+		t.Fatal("logical fence persisted for an untransferred birth")
+	}
+	e.observeExit(vm.NativeID)
+	mustOK(t, h.agent.Close())
+}
+
 func TestStandbyBurstSkipsPopUntilFIFOHeadClears(t *testing.T) {
 	h, e, _ := standbyHarnessWithRAM(t, 256<<20)
 	vm := openStandby(t, h, e)
@@ -312,7 +373,7 @@ func TestStandbyBurstSkipsPopUntilFIFOHeadClears(t *testing.T) {
 	q.StorageMode, q.StorageBindingID = "none", ""
 	_, err = h.agent.Create(t.Context(), q)
 	mustOK(t, err)
-	if e.cold.Load() != 1 || len(e.claimed) != 0 || h.agent.standbyPool.candidate(vm.TemplateID, vm.TemplateIdentity) == nil {
+	if e.cold.Load() != 1 || len(e.claimed) != 0 || !h.agent.standbyPool.hasCandidate(vm.TemplateID, vm.TemplateIdentity) {
 		t.Fatal("busy FIFO consumed the prepared standby")
 	}
 	mustOK(t, busy.Finish(false, false))
@@ -359,15 +420,26 @@ func TestStandbyRestartRetainedOwnerBlocksRefill(t *testing.T) {
 	if !p.anonymous(vm.NativeID) || p.fill(t.Context()) || len(e.prepared) != 0 {
 		t.Fatal("restart ignored retained anonymous custody despite the one-slot cap")
 	}
-	mustOK(t, e.consume(vm))
-	p.fill(t.Context())
+	now := time.Now()
+	setWallTime(h.agent, now)
+	p.reconcileFences(t.Context())
+	before := e.proofs.Load()
+	if before == 0 || !h.resources.NativeCustodyUnknown(vm.NativeID) || len(e.retired) != 0 {
+		t.Fatal("live recovered birth was not retained under guarded proof")
+	}
+	e.observeExit(vm.NativeID)
+	p.reconcileFences(t.Context())
+	if e.proofs.Load() != before || !h.resources.OwnsAnonymousStandby(vm.NativeID) {
+		t.Fatal("repeated proof bypassed backoff")
+	}
+	setWallTime(h.agent, now.Add(time.Minute))
 	select {
 	case next := <-e.prepared:
-		if next.NativeID == vm.NativeID {
-			t.Fatal("recovered birth reused")
+		if next.NativeID == vm.NativeID || h.resources.OwnsAnonymousStandby(vm.NativeID) || e.proofs.Load() <= before {
+			t.Fatal("refill preceded guarded settlement of the retained birth")
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("settled custody still blocked refill")
+	case <-time.After(4 * time.Second):
+		t.Fatal("monitor did not settle dead custody and resume refill")
 	}
 }
 

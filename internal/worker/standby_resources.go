@@ -75,6 +75,7 @@ func (n *NodeResources) tryStandbyReservationLocked(w *resourceWaiter, waitWrite
 	n.fillingStandbys[w.sid] = charge
 	n.standbyFillPending.add(charge)
 	n.standbyFillCPU += w.cpu
+	n.standbyFillClaims++
 	n.publishCapacityLocked()
 	return nil
 }
@@ -82,6 +83,12 @@ func (n *NodeResources) tryStandbyReservationLocked(w *resourceWaiter, waitWrite
 // Finish records the actual steady charge, but cannot make a run evictable
 // until the pool has authenticated it and can retire or consume it.
 func (n *NodeResources) recordReadyStandbyLocked(c *StartupClaim, memory int64) {
+	// Retry can repair durable custody, but cannot hand a ready result to
+	// a filler that already returned with an error.
+	if _, preparing := n.fillingStandbys[c.sid]; !preparing {
+		return
+	}
+	delete(n.fillingStandbys, c.sid)
 	if n.readyStandbys == nil {
 		n.readyStandbys = make(map[string]evictableStandbyCharge)
 	}
@@ -90,7 +97,6 @@ func (n *NodeResources) recordReadyStandbyLocked(c *StartupClaim, memory int64) 
 		geometry: StandbyGeometry{VCPUs: c.vcpus, MemoryBytes: c.declaredMemory, DiskBytes: c.diskBytes, DiskInodes: c.diskInodes, GuestInodes: c.guestInodes},
 		charge:   charge,
 	}
-	delete(n.fillingStandbys, c.sid)
 }
 
 // PublishStandby exposes a successfully finished standby's pool commitments in
@@ -239,7 +245,7 @@ func (n *NodeResources) standbyHeadDeficitLocked(s *capacitySnapshot) error {
 			// stale. Use a fresh sample for any physical or CPU conflict.
 			cpu := saturatingSub(saturatingSub(s.freeCPU, s.cpu), s.fencedCPU)
 			if !standbyPoolFits(w, s, standbyCharge{}) || s.standbyPhysicalFresh() &&
-				(n.standbyFillCPU > 0 && w.cpu > cpu || standbyPhysicalDeficit(w, s) != nil) {
+				(s.standbyFillCPU > 0 && w.cpu > cpu || standbyPhysicalDeficit(w, s) != nil) {
 				return ErrStandbyFillConflict
 			}
 		}

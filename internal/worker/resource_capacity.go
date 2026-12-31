@@ -42,6 +42,8 @@ type capacitySnapshot struct {
 	unconsumedDiskInodes             int64
 	evictable                        standbyCharge
 	standbyFillPending               standbyCharge
+	standbyFillCPU                   int64
+	standbyFillClaims                int64
 }
 
 // Only pool commitments are advisory. Physical counters, unconsumed disk
@@ -79,6 +81,8 @@ func (n *NodeResources) capacityLocked() capacitySnapshot {
 		ledgerUnavailable:  n.ledgerErr != nil || n.observeLedgerErr != nil,
 		evictable:          n.evictableCharge,
 		standbyFillPending: n.standbyFillPending,
+		standbyFillCPU:     n.standbyFillCPU,
+		standbyFillClaims:  n.standbyFillClaims,
 	}
 	if n.frame.err != nil {
 		s.frameReason = "node resource observation unavailable"
@@ -387,16 +391,15 @@ retry:
 		s.Availability, s.ReasonCode = "unavailable", "resource_unavailable"
 		return observation, n.db
 	}
-	// A start keeps its planning slot through reservation and native startup.
-	// These are overlapping views, not additive charges. Neither changes the
-	// actual reservation FIFO's signed budgets, even while that FIFO is full.
+	// Foreground starts keep their planning slots through reservation and
+	// native startup. Only those claims overlap planning; fills add separately.
 	starts := n.startupSnapshot.Load()
 	if starts != nil {
 		s.Waiting += starts.waiting
-		claims = max(claims, starts.active)
-		if starts.cpu > cached.cpu {
-			s.ClaimedCPUMilli = starts.cpu
-			s.AvailableCPUMilli = max(0, s.AvailableCPUMilli-(starts.cpu-cached.cpu))
+		claims = max(claims, saturatingAdd(starts.active, cached.standbyFillClaims))
+		if extraCPU := starts.cpu - (cached.cpu - cached.standbyFillCPU); extraCPU > 0 {
+			s.ClaimedCPUMilli = saturatingAdd(cached.cpu, extraCPU)
+			s.AvailableCPUMilli = max(0, s.AvailableCPUMilli-extraCPU)
 		}
 	}
 	// Ordering belongs to observations, not accounting. Saturate rather than

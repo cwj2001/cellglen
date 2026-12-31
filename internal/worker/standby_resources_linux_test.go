@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/mattn/go-sqlite3"
 )
 
 func TestStandbyAdvisoryUsesOnlyPublishedSettledCharges(t *testing.T) {
@@ -411,6 +412,105 @@ func TestStandbyFIFOConflictingFill(t *testing.T) {
 			fcMust(t, requireStandbyGranted(t, tail).Finish(false, false))
 		})
 	}
+}
+
+func TestStandbyFIFOFailedFillSettlementDoesNotBlockReadyEviction(t *testing.T) {
+	n, _ := openStateReserveResources(t)
+	ctx, home := t.Context(), t.TempDir()
+	g := StandbyGeometry{VCPUs: 1, MemoryBytes: 384 << 20}
+	ready, err := n.AcquireStandby(ctx, testStandbyID, home, g)
+	fcMust(t, err)
+	fcMust(t, ready.BeginNative())
+	fcMust(t, ready.Register(testStandbyBirth, "/pinned/native"))
+	fcMust(t, ready.Finish(true, true))
+	if !n.PublishStandby(testStandbyID, g) {
+		t.Fatal("could not publish independent standby victim")
+	}
+
+	const failedID = "sb-1123456789abcdef0123456789abcdef"
+	fill, err := n.AcquireStandby(ctx, failedID, home, g)
+	fcMust(t, err)
+	fcMust(t, fill.BeginNative())
+	busy := sqlite3.Error{Code: sqlite3.ErrBusy}
+	withLedgerProbeFailure(t, &n.db, func() error { return busy }, func() {
+		if err := fill.Finish(true, false); !errors.Is(err, busy) {
+			t.Fatalf("failed fill did not encounter SQLite contention: %v", err)
+		}
+	})
+	n.mu.Lock()
+	_, stillFilling := n.fillingStandbys[failedID]
+	retrying := fill.retryFinish
+	n.mu.Unlock()
+	if stillFilling || !retrying {
+		t.Fatal("failed fill was not handed off exclusively to ledger settlement")
+	}
+	if c := n.ObserveCapacity(ctx); c.ReasonCode != "ledger_unavailable" ||
+		c.CommittedMemoryBytes != g.MemoryBytes || c.PendingMemoryBytes != 0 || c.ClaimedCPUMilli != 0 {
+		t.Fatalf("failed fill credited retained RAM or retained startup charges: %+v", c)
+	}
+
+	// Recover SQLite while leaving the failed fill's native custody and
+	// memory untouched. The FIFO must ask for the independent ready victim.
+	n.observeSample()
+	if c := n.ObserveCapacity(ctx); c.Availability != "available" ||
+		c.CommittedMemoryBytes != g.MemoryBytes || n.PublishStandby(failedID, g) {
+		t.Fatalf("ledger retry left a fence or made the failed fill evictable: %+v", c)
+	}
+	signals := standbyTestSignal(n)
+	head, _ := queueStandbyTestForeground(t, n, home, "head", 1000, g.MemoryBytes, 0, 0)
+	requireStandbySignal(t, n, signals, ErrMemoryDeficit)
+	tail, _ := queueStandbyTestForeground(t, n, home, "tail", 1000, 128<<20, 0, 0)
+	waitResource(t, n, func(s NodeResourceStatus) bool { return s.Waiting == 2 })
+	requireStandbyWaiting(t, head)
+	requireStandbyWaiting(t, tail)
+
+	f, _ := nativeTestEngine(t, n, home)
+	fcMust(t, f.Remove(ctx, core.Instance{ID: testStandbyID}))
+	fcMust(t, requireStandbyGranted(t, head).Finish(false, false))
+	fcMust(t, requireStandbyGranted(t, tail).Finish(false, false))
+	if raw := n.Status(); raw.CommittedMemoryBytes != g.MemoryBytes || !n.OwnsAnonymousStandby(failedID) {
+		t.Fatalf("independent retirement lost failed fill custody or its charge: %+v", raw)
+	}
+}
+
+func TestPlacementAddsStandbyFillToForegroundStartupPressure(t *testing.T) {
+	home := t.TempDir()
+	n, _ := openDiskNumeric(t, filepath.Join(t.TempDir(), "resources"), testDiskConfig(home), testDiskFrame(), Guaranteed)
+	ctx := t.Context()
+	g := StandbyGeometry{VCPUs: 1, MemoryBytes: 128 << 20, DiskBytes: 64 << 20, DiskInodes: 8}
+	fill, err := n.AcquireStandby(ctx, testStandbyID, home, g)
+	fcMust(t, err)
+	defer fill.Finish(false, false)
+	check := func(active, cpu, rawCPU int64) {
+		t.Helper()
+		p := n.ObservePlacementCapacity(ctx)
+		if p.ResourceSequence == 0 || p.ActiveStartupClaims != active ||
+			p.Capacity.ClaimedCPUMilli != cpu || p.Capacity.AvailableCPUMilli != max(0, 4000-cpu) {
+			t.Fatalf("want placement %d starts and %dm CPU: %+v", active, cpu, p)
+		}
+		if c := n.ObserveCapacity(ctx); c.ClaimedCPUMilli != rawCPU || c.AvailableCPUMilli != 4000-rawCPU {
+			t.Fatalf("planning pressure changed raw startup accounting: %+v, want %dm", c, rawCPU)
+		}
+	}
+	check(1, 1000, 1000)
+	release, err := n.AcquireStartupSlot(ctx, 1000)
+	fcMust(t, err)
+	defer release()
+	check(2, 2000, 1000)
+
+	foreground, err := n.AcquireWithDisk(ctx, "foreground", home, 1000, g.MemoryBytes, g.DiskBytes, g.DiskInodes)
+	fcMust(t, err)
+	defer foreground.Finish(false, false)
+	check(2, 2000, 2000)
+	extra, err := n.AcquireStartupSlot(ctx, 2500)
+	fcMust(t, err)
+	defer extra()
+	check(3, 4500, 2000)
+
+	fcMust(t, fill.Finish(false, false))
+	check(2, 3500, 1000)
+	extra()
+	check(1, 1000, 1000)
 }
 
 func TestStandbyFIFOConflictingUnpublishedReadyFill(t *testing.T) {

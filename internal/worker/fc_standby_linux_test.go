@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -43,6 +44,7 @@ type fcStandbyTestDriver struct {
 	beforeClone                   func()
 	claim                         func() error
 	prepared                      func(fcSnapshot, string, fcNetwork)
+	afterSpawn                    func(context.Context, context.Context) error
 	statusError                   func(string, firecracker.Status) error
 	proofReader                   *standbyProcessProofReader
 }
@@ -65,7 +67,7 @@ func (d *fcStandbyTestDriver) Status(ctx context.Context, id string) (firecracke
 	return st, nil
 }
 
-func (d *fcStandbyTestDriver) PrepareStandby(_ context.Context, id string, snapshot fcSnapshot, disk string, network fcNetwork, _ RuntimeCPUPlacement) (fcRun, error) {
+func (d *fcStandbyTestDriver) PrepareStandby(ctx, ackCtx context.Context, id string, snapshot fcSnapshot, disk string, network fcNetwork, _ RuntimeCPUPlacement) (fcRun, error) {
 	if id != testStandbyID || !network.Vsock || network.Namespace != "" || network.Index == 0 || snapshot.Vsock == nil ||
 		snapshot.SharedFSSock != "" || len(snapshot.VolumePaths) != 0 || snapshot.Rewind {
 		return fcRun{}, errors.New("invalid standby spawn")
@@ -77,6 +79,11 @@ func (d *fcStandbyTestDriver) PrepareStandby(_ context.Context, id string, snaps
 	defer d.mu.Unlock()
 	d.fills++
 	d.status = firecracker.Status{Run: firecracker.RunIdentity(d.birth), Slot: network.Index, Alive: true, AirGapped: true}
+	if d.afterSpawn != nil {
+		if err := d.afterSpawn(ctx, ackCtx); err != nil {
+			return fcRun{}, err
+		}
+	}
 	if d.prepareWithoutBirth {
 		return fcRun{}, d.prepareError
 	}
@@ -415,6 +422,79 @@ func TestProvisionStandbyReportsOnlyProvenDisposition(t *testing.T) {
 	}
 }
 
+func TestProvisionStandbyAuthenticationFencesOnlyAnonymousBirth(t *testing.T) {
+	f, d, i, tpl := standbyEngineFixture(t, "")
+	standby := mustPrepareStandby(t, f, tpl)
+	d.status.Run.StartTicks++
+	_, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby)
+	var startup *StartupError
+	n := f.w.resources
+	if !errors.As(err, &startup) || !startup.CleanupComplete() || startup.NativeStarted() || IsIndeterminateCustody(err) ||
+		errors.Is(err, ErrStandbyRejected) || errors.Is(err, ErrStandbyNotTransferred) || errors.Is(err, ErrStandbyRetirementRetry) ||
+		n.NativeCustodyUnknown(i.ID) || !n.NativeCustodyUnknown(standby.NativeID) || d.resumes+d.stops+d.cleans+d.kills != 0 {
+		t.Fatalf("contradictory anonymous birth contaminated logical custody or authorized fallback: %+v %v", startup, err)
+	}
+	assertNativeState(t, n, "", nativeStandby)
+}
+
+func TestProvisionStandbyUnprovenTransferRetainsBothExclusions(t *testing.T) {
+	f, d, i, tpl := standbyEngineFixture(t, "")
+	standby := mustPrepareStandby(t, f, tpl)
+	n := f.w.resources
+	transfer := func(ctx context.Context, source, dest string, geometry StandbyGeometry, birth RunIdentity) (*TakeoverClaim, error) {
+		return f.claimStandby(ctx, source, dest, geometry, birth, func(tx *sql.Tx) error {
+			fcMust(t, tx.Commit())
+			fcMust(t, n.readDB.Close())
+			return context.Canceled
+		})
+	}
+	_, err := f.provisionStandby(t.Context(), i, core.Storage{}, standby, transfer)
+	var startup *StartupError
+	if !errors.As(err, &startup) || startup.CleanupComplete() || !startup.NativeStarted() || !IsIndeterminateCustody(err) ||
+		!errors.Is(err, errLedgerCommitUnproven) || errors.Is(err, ErrStandbyRetirementRetry) ||
+		errors.Is(err, ErrStandbyRejected) || errors.Is(err, ErrStandbyNotTransferred) || d.resumes+d.stops+d.cleans+d.kills != 0 {
+		t.Fatalf("ambiguous transfer inferred rollback from the stale index: %+v %v", startup, err)
+	}
+	n.mu.Lock()
+	source, dest := n.claims[standby.NativeID], n.claims[i.ID]
+	n.mu.Unlock()
+	if source == nil || source != dest || !n.NativeCustodyUnknown(standby.NativeID) || !n.NativeCustodyUnknown(i.ID) {
+		t.Fatal("ambiguous transfer released or failed to fence either exclusion")
+	}
+}
+
+func TestProvisionStandbyRolledBackTransferRetriesAnonymousReproof(t *testing.T) {
+	for _, fault := range []string{"status", "process"} {
+		t.Run(fault, func(t *testing.T) {
+			f, d, i, tpl := standbyEngineFixture(t, "")
+			standby := mustPrepareStandby(t, f, tpl)
+			transfer := func(ctx context.Context, source, dest string, geometry StandbyGeometry, birth RunIdentity) (*TakeoverClaim, error) {
+				return f.claimStandby(ctx, source, dest, geometry, birth, func(tx *sql.Tx) error {
+					fcMust(t, tx.Rollback())
+					if fault == "status" {
+						d.statusError = func(string, firecracker.Status) error { return syscall.EMFILE }
+					} else {
+						d.proofReader.unreadable.Store(true)
+					}
+					return syscall.ENOSPC
+				})
+			}
+			_, err := f.provisionStandby(t.Context(), i, core.Storage{}, standby, transfer)
+			var startup *StartupError
+			if !errors.As(err, &startup) || !startup.CleanupComplete() || startup.NativeStarted() || IsIndeterminateCustody(err) ||
+				!errors.Is(err, syscall.EMFILE) || !errors.Is(err, ErrStandbyRetirementRetry) ||
+				errors.Is(err, ErrStandbyRejected) || errors.Is(err, ErrStandbyNotTransferred) || d.resumes != 0 {
+				t.Fatalf("proven rollback lost retryable anonymous custody: %+v %v", startup, err)
+			}
+			assertStandbyRetirementPending(t, f, d, standby, nativeRetiring)
+			d.statusError = nil
+			d.proofReader.unreadable.Store(false)
+			fcMust(t, f.RetireStandby(t.Context(), standby))
+			assertStandbyRetired(t, f, d, standby)
+		})
+	}
+}
+
 func TestProvisionStandbyLostTransferACKUsesAuthoritativeOutcome(t *testing.T) {
 	for _, committed := range []bool{true, false} {
 		t.Run(map[bool]string{true: "committed", false: "rolled-back"}[committed], func(t *testing.T) {
@@ -597,6 +677,122 @@ func TestPrepareStandbyStatusReadFailureReleasesUnstartedReservation(t *testing.
 	}
 }
 
+func TestPrepareStandbyPreemptionPreservesDispatchedBirth(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		t.Run(map[bool]string{false: "operation-parent", true: "direct"}[direct], func(t *testing.T) {
+			f, d, _, tpl := standbyEngineFixture(t, "")
+			f.w.config.OperationTimeoutSeconds = 30
+			operation, stop := context.WithTimeout(t.Context(), 15*time.Second)
+			defer stop()
+			type requestKey struct{}
+			ctx, preempt := context.WithCancel(context.WithValue(operation, requestKey{}, 42))
+			defer preempt()
+			if !direct {
+				ctx = WithStandbySpawnContext(ctx, operation)
+			}
+			d.afterSpawn = func(preemptible, ack context.Context) error {
+				preempt()
+				got, bounded := ack.Deadline()
+				want, _ := operation.Deadline()
+				if !errors.Is(preemptible.Err(), context.Canceled) || !bounded || !got.Equal(want) || ack.Err() != nil ||
+					preemptible.Value(requestKey{}) != 42 {
+					t.Errorf("dispatched ACK lost its operation bound or inherited preemption: %v", ack.Err())
+					return errors.New("spawn ACK unavailable")
+				}
+				return nil
+			}
+			d.statusError = func(_ string, st firecracker.Status) error {
+				if st.Alive {
+					birth, found, err := f.w.resources.ResidentRunIdentity(t.Context(), testStandbyID, f.w.config.Home)
+					if err != nil || !found || birth.PID != uint32(d.birth.PID) || birth.StartTicks != d.birth.StartTicks {
+						t.Errorf("retirement ran before the returned birth was registered: %+v, %t, %v", birth, found, err)
+					}
+				}
+				return nil
+			}
+			vm, err := f.PrepareStandby(ctx, testStandbyID, tpl.id, tpl.identity)
+			var startup *StartupError
+			if vm != nil || !errors.As(err, &startup) || !errors.Is(err, context.Canceled) || !startup.CleanupComplete() ||
+				!startup.NativeStarted() || firecracker.SpawnACKLost(err) || IsIndeterminateCustody(err) ||
+				d.fills != 1 || d.stops != 1 || d.cleans != 1 {
+				t.Fatalf("preempted spawn failed to retire its exact birth: %+v %v", startup, err)
+			}
+			assertStandbyRetired(t, f, d, &Standby{NativeID: testStandbyID, Slot: f.maxSlots})
+		})
+	}
+}
+
+func TestPrepareStandbyACKStillObservesOperationShutdown(t *testing.T) {
+	f, _, _, _ := standbyEngineFixture(t, "")
+	operation, shutdown := context.WithCancel(t.Context())
+	defer shutdown()
+	foreground, preempt := context.WithCancel(operation)
+	defer preempt()
+	ack, stop := f.w.standbySpawnACK(WithStandbySpawnContext(foreground, operation))
+	defer stop()
+	shutdown()
+	if !errors.Is(ack.Err(), context.Canceled) {
+		t.Fatalf("shutdown did not cancel the bounded spawn ACK: %v", ack.Err())
+	}
+}
+
+func TestPrepareStandbyFinishRetryRetiresOnlyAfterSettlement(t *testing.T) {
+	for _, preSpawn := range []bool{false, true} {
+		t.Run(map[bool]string{false: "registered", true: "pre-spawn"}[preSpawn], func(t *testing.T) {
+			f, d, i, tpl := standbyEngineFixture(t, "")
+			n := f.w.resources
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var unlock func()
+			if preSpawn {
+				d.beforeClone = func() {
+					_, err := n.db.Exec("PRAGMA busy_timeout=0")
+					fcMust(t, err)
+					unlock = runtimeCPULockLedger(t, n, "immediate")
+					cancel()
+				}
+			} else {
+				d.prepared = func(fcSnapshot, string, fcNetwork) {
+					// The next commit is exact birth registration. Let it
+					// succeed, then reject only the subsequent Finish write.
+					interruptNativeLedgerAck(t, n, func(conn driver.Conn, tx driver.Tx) error {
+						fcMust(t, tx.Commit())
+						_, err := conn.(driver.ExecerContext).ExecContext(t.Context(), "PRAGMA busy_timeout=0", nil)
+						fcMust(t, err)
+						unlock = runtimeCPULockLedger(t, n, "immediate")
+						return nil
+					})
+					cancel()
+				}
+			}
+			standby, err := f.PrepareStandby(ctx, testStandbyID, tpl.id, tpl.identity)
+			var startup *StartupError
+			if standby == nil || preSpawn != (standby.Birth == (RunIdentity{})) ||
+				!errors.As(err, &startup) || startup.CleanupComplete() || !startup.NativeStarted() || IsIndeterminateCustody(err) ||
+				!errors.Is(err, ErrStandbyRetirementRetry) ||
+				preSpawn && d.fills != 0 || !preSpawn && d.fills != 1 {
+				t.Fatalf("failed Finish lost the retirement-only continuation: %+v %v", startup, err)
+			}
+			assertStandbyRetirementPending(t, f, d, standby, nativeFilling)
+			if _, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby); err == nil || d.resumes != 0 {
+				t.Fatalf("failed fill became activatable: %v", err)
+			}
+			if err := f.RetireStandby(t.Context(), standby); !errors.Is(err, ErrStandbyRetirementRetry) || IsIndeterminateCustody(err) ||
+				d.resumes+d.stops+d.cleans+d.kills != 0 {
+				t.Fatalf("retirement passed unsettled ledger exclusion: %v", err)
+			}
+
+			unlock()
+			n.retryPendingLedgerSettlements()
+			fcMust(t, f.RetireStandby(t.Context(), standby))
+			if preSpawn && d.stops+d.cleans+d.kills != 0 || !preSpawn && (d.stops != 1 || d.cleans != 1 || d.kills != 0) {
+				t.Fatal("settled continuation did not honor exact birth or proven pre-spawn absence")
+			}
+			assertStandbyRetired(t, f, d, standby)
+		})
+	}
+}
+
 func TestPrepareStandbyReturnsRegisteredBirthForRetirementReproof(t *testing.T) {
 	f, d, i, tpl := standbyEngineFixture(t, "")
 	ctx, cancel := context.WithCancel(t.Context())
@@ -671,6 +867,45 @@ func TestRetireStandbyRetriesPreEffectFailures(t *testing.T) {
 			assertStandbyRetirementPending(t, f, d, standby, nativeStandby)
 			d.statusError = nil
 			d.proofReader.unreadable.Store(false)
+			fcMust(t, f.RetireStandby(t.Context(), standby))
+			assertStandbyRetired(t, f, d, standby)
+		})
+	}
+}
+
+func TestRetireStandbyReproofRequiresConclusiveLedgerDisposition(t *testing.T) {
+	for _, outcome := range []string{"rollback", "commit", "unreadable"} {
+		t.Run(outcome, func(t *testing.T) {
+			f, d, _, tpl := standbyEngineFixture(t, "")
+			standby := mustPrepareStandby(t, f, tpl)
+			n := f.w.resources
+			interruptNativeLedgerAck(t, n, func(_ driver.Conn, tx driver.Tx) error {
+				if outcome == "rollback" {
+					fcMust(t, tx.Rollback())
+				} else {
+					fcMust(t, tx.Commit())
+				}
+				if outcome == "unreadable" {
+					fcMust(t, n.readDB.Close())
+				}
+				return sql.ErrTxDone
+			})
+			err := f.RetireStandby(t.Context(), standby)
+			if outcome == "unreadable" {
+				if !errors.Is(err, errLedgerCommitUnproven) || errors.Is(err, ErrStandbyRetirementRetry) ||
+					!IsIndeterminateCustody(err) || !n.NativeCustodyUnknown(standby.NativeID) || d.stops+d.cleans+d.kills != 0 {
+					t.Fatalf("ambiguous retirement write was replayable: %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrStandbyRetirementRetry) || !errors.Is(err, sql.ErrTxDone) || IsIndeterminateCustody(err) {
+				t.Fatalf("conclusive retirement disposition did not permit reproof: %v", err)
+			}
+			state := nativeStandby
+			if outcome == "commit" {
+				state = nativeRetiring
+			}
+			assertStandbyRetirementPending(t, f, d, standby, state)
 			fcMust(t, f.RetireStandby(t.Context(), standby))
 			assertStandbyRetired(t, f, d, standby)
 		})

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/fctemplate"
@@ -22,7 +23,7 @@ type Standby struct {
 	Geometry                               StandbyGeometry
 	Birth                                  RunIdentity
 	Slot                                   int
-	retireFilling                          bool
+	retireFill                             *StartupClaim
 }
 
 var (
@@ -40,7 +41,7 @@ type fcStandbyDriver interface {
 	fcCustodyDriver
 	fcDeadSlotCleaner
 	fcRewindStopper
-	PrepareStandby(context.Context, string, fcSnapshot, string, fcNetwork, RuntimeCPUPlacement) (fcRun, error)
+	PrepareStandby(context.Context, context.Context, string, fcSnapshot, string, fcNetwork, RuntimeCPUPlacement) (fcRun, error)
 	ClaimStandby(context.Context, string, int, firecracker.RunIdentity, firecracker.ClaimConfiguration) error
 }
 
@@ -77,6 +78,26 @@ func (f *Firecracker) standbyTemplateReady(tpl fcValidatedTemplate, identity str
 		}
 	}
 	return true
+}
+
+type standbySpawnOperationKey struct{}
+
+// WithStandbySpawnContext supplies the operation deadline and shutdown signal
+// for a spawn ACK after dispatch. All other preparation remains preemptible.
+func WithStandbySpawnContext(ctx, operationCtx context.Context) context.Context {
+	return context.WithValue(ctx, standbySpawnOperationKey{}, operationCtx)
+}
+
+func (w *Worker) standbySpawnACK(ctx context.Context) (context.Context, context.CancelFunc) {
+	parent, ok := ctx.Value(standbySpawnOperationKey{}).(context.Context)
+	if !ok {
+		parent = context.WithoutCancel(ctx)
+	}
+	deadline := time.Now().Add(time.Duration(w.config.OperationTimeoutSeconds) * time.Second)
+	if original, ok := ctx.Deadline(); ok && original.Before(deadline) {
+		deadline = original
+	}
+	return context.WithDeadline(parent, deadline)
 }
 
 // PrepareStandby reserves and loads a fresh VM without entering the guest.
@@ -125,8 +146,19 @@ func (f *Firecracker) PrepareStandby(ctx context.Context, nativeID, templateID, 
 		}
 		if !finishing {
 			settleErr := claim.Finish(entered, false)
-			unproven = unproven || settleErr != nil
 			err = errors.Join(err, settleErr)
+			if settleErr != nil {
+				n.mu.Lock()
+				reprovable := (claim.retryFinish || claim.finishSettled) && !n.nativeCustodyFencedLocked(nativeID)
+				n.mu.Unlock()
+				unproven = unproven || IsIndeterminateCustody(err) || errors.Is(settleErr, errLedgerCommitUnproven) || !reprovable ||
+					run != (fcRun{}) && standby.Birth == (RunIdentity{})
+				if !unproven {
+					standby.retireFill = claim
+					result = &standby
+					err = errors.Join(ErrStandbyRetirementRetry, err)
+				}
+			}
 		} else {
 			// Finish may retain exclusion for a retry, or publish a fence.
 			// Do not remove based on a failed readiness settlement.
@@ -135,12 +167,12 @@ func (f *Firecracker) PrepareStandby(ctx context.Context, nativeID, templateID, 
 				err = errors.Join(err, n.markNativeCustodyUnknown(nativeID, err))
 			}
 		}
-		if entered && !unproven && !IsIndeterminateCustody(err) {
+		if result == nil && entered && !unproven && !IsIndeterminateCustody(err) {
+			standby.retireFill = claim
 			cleanup, cancel := f.w.operation(context.WithoutCancel(ctx))
 			retireErr := f.retireStandby(cleanup, i, standby, run, nativeFilling, true, nil)
 			cancel()
 			if errors.Is(retireErr, ErrStandbyRetirementRetry) {
-				standby.retireFilling = true
 				result = &standby
 			} else {
 				unproven = retireErr != nil
@@ -211,7 +243,12 @@ func (f *Firecracker) PrepareStandby(ctx context.Context, nativeID, templateID, 
 	if err != nil {
 		return nil, err
 	}
-	run, err = driver.PrepareStandby(ctx, nativeID, input, disk, network, placement)
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+	ackCtx, cancelACK := f.w.standbySpawnACK(ctx)
+	run, err = driver.PrepareStandby(ctx, ackCtx, nativeID, input, disk, network, placement)
+	cancelACK()
 	if err != nil {
 		unproven = firecracker.SpawnACKLost(err)
 		if unproven || run == (fcRun{}) {
@@ -246,7 +283,7 @@ func (f *Firecracker) ProvisionStandby(ctx context.Context, i core.Instance, s c
 }
 
 func (f *Firecracker) provisionStandby(ctx context.Context, i core.Instance, s core.Storage, standby *Standby, transfer func(context.Context, string, string, StandbyGeometry, RunIdentity) (*TakeoverClaim, error)) (result core.LifecycleResult, err error) {
-	if standby == nil || standby.retireFilling || !standbyIDPattern.MatchString(standby.NativeID) || standby.Birth.PID <= 1 || standby.Birth.StartTicks == 0 {
+	if standby == nil || standby.retireFill != nil || !standbyIDPattern.MatchString(standby.NativeID) || standby.Birth.PID <= 1 || standby.Birth.StartTicks == 0 {
 		return result, &StartupError{cause: errNativeBinding, stage: "validation", cleanupComplete: true}
 	}
 	driver, supported := f.driver.(fcStandbyDriver)
@@ -302,36 +339,32 @@ func (f *Firecracker) provisionStandby(ctx context.Context, i core.Instance, s c
 			if complete && rejected {
 				err = errors.Join(ErrStandbyRejected, err)
 			}
-		} else if errors.Is(err, ErrStandbyNotTransferred) {
-			// The transfer authority proved rollback and settled retirement
-			// while retaining custody under the anonymous ID.
-			complete = true
-		} else if n.nativeFor(standby.NativeID).State == nativeStandby {
-			// The guarded retirement rechecks the anonymous owner and birth.
-			// If transfer raced or its commit is unresolved it cannot succeed.
-			retireErr := f.retireStandby(cleanup, core.Instance{ID: standby.NativeID}, *standby, run, nativeStandby, true, nil)
-			switch {
-			case retireErr == nil:
+		} else {
+			disposition := transferNotAttempted
+			if attempted {
+				disposition = transferUnresolved
+				if failure, ok := errors.AsType[*standbyTransferFailure](err); ok {
+					disposition = failure.disposition
+				}
+			}
+			switch disposition {
+			case transferNotAttempted:
+				// Logical custody never changed, even if guarded reproof
+				// must retry or fence the anonymous birth.
 				complete = true
-				err = errors.Join(ErrStandbyNotTransferred, err)
-			case errors.Is(retireErr, ErrStandbyRetirementRetry):
-				uncertain = IsIndeterminateCustody(err)
-				if !uncertain {
-					// The tenant has no native state. The pool still owns
-					// the anonymous birth and must retry that retirement.
-					complete = true
+				retireErr := f.retireStandby(cleanup, core.Instance{ID: standby.NativeID}, *standby, run, nativeStandby, true, nil)
+				if retireErr == nil {
+					err = errors.Join(ErrStandbyNotTransferred, err)
+				} else {
 					err = errors.Join(err, retireErr)
 				}
-			default:
-				uncertain = true
-				err = errors.Join(err, retireErr)
+			case transferRolledBack:
+				complete = true // Only the anonymous ID can need retirement.
+			case transferRemoved:
+				owned, complete = true, true
+			case transferUnresolved:
+				owned, uncertain = true, true
 			}
-		} else {
-			// ClaimStandby may already have retired a run after a failed commit
-			// ACK. Absence cannot distinguish committed transfer from rollback.
-			owned = attempted
-			complete = attempted && f.standbyAlreadyRetired(cleanup, driver, *standby)
-			uncertain = !complete
 		}
 		err = &StartupError{cause: err, stage: stage, cleanupComplete: complete, nativeStarted: owned, indeterminateCustody: uncertain}
 	}()
@@ -394,12 +427,35 @@ func (f *Firecracker) provisionStandby(ctx context.Context, i core.Instance, s c
 // RetireStandby destroys and settles an anonymous, unpublished or evicted
 // standby. A stale descriptor cannot remove a transferred VM.
 func (f *Firecracker) RetireStandby(ctx context.Context, standby *Standby) error {
-	if standby == nil || !standbyIDPattern.MatchString(standby.NativeID) || standby.Birth.PID <= 1 || standby.Birth.StartTicks == 0 {
+	if standby == nil || !standbyIDPattern.MatchString(standby.NativeID) {
 		return errNativeBinding
 	}
 	state := nativeStandby
-	if standby.retireFilling {
+	if claim := standby.retireFill; claim != nil {
+		n := f.w.resources
+		if claim.node != n || claim.sid != standby.NativeID {
+			return errNativeBinding
+		}
+		n.mu.Lock()
+		owner := claim.native.Home
+		pending := n.claims[standby.NativeID] == claim && claim.retryFinish
+		settled, entered := claim.finishSettled, claim.nativeIntent
+		n.mu.Unlock()
+		if owner != f.w.config.Home {
+			return errNativeBinding
+		}
+		if pending {
+			return ErrStandbyRetirementRetry
+		}
+		if !settled {
+			return errIndeterminateCustody
+		}
+		if !entered {
+			return nil // The reservation was refunded without native intent.
+		}
 		state = nativeFilling
+	} else if standby.Birth.PID <= 1 || standby.Birth.StartTicks == 0 {
+		return errNativeBinding
 	}
 	return f.retireStandby(ctx, core.Instance{ID: standby.NativeID}, *standby,
 		fcRun{PID: int(standby.Birth.PID), StartTicks: standby.Birth.StartTicks}, state, true, nil)
@@ -419,14 +475,15 @@ func (f *Firecracker) retireStandby(ctx context.Context, i core.Instance, standb
 	}
 	defer n.endResidentRemoval(i.ID)
 	o := n.nativeFor(i.ID)
-	if o.NativeID != standby.NativeID || o.sid() != i.ID || o.Home != home || o.State != state || o.VCPUs != standby.Geometry.VCPUs {
+	if o.NativeID != standby.NativeID || o.sid() != i.ID || o.Home != home ||
+		o.State != state && (o.State != nativeRetiring || o.LogicalSID != "") || o.VCPUs != standby.Geometry.VCPUs {
 		return errIndeterminateCustody
 	}
-	// Only a registered anonymous birth can be handed back to the pool
-	// for reproof. Neither post-transfer custody nor a pre-registration
-	// startup failure has a retryable pool descriptor.
+	// Only an anonymous birth or an authenticated fill without a spawn
+	// receipt can be returned for reproof; logical custody cannot be replayed.
 	retry := func(cause error) error {
-		if o.LogicalSID == "" && standby.Birth.PID > 1 && !IsIndeterminateCustody(cause) {
+		if o.LogicalSID == "" && (standby.Birth.PID > 1 || standby.retireFill != nil && run == (fcRun{})) &&
+			!IsIndeterminateCustody(cause) && !errors.Is(cause, errLedgerCommitUnproven) {
 			return fmt.Errorf("%w: %w", ErrStandbyRetirementRetry, cause)
 		}
 		return cause
@@ -520,8 +577,9 @@ func (f *Firecracker) retireStandby(ctx context.Context, i core.Instance, standb
 	}
 	if err = n.beginNativeRetirement(ctx, i.ID, home); err != nil {
 		if isSQLiteContentionError(err) || isSQLiteFullResult(err) ||
-			ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, sql.ErrTxDone)) {
-			// The SQLite transaction was rejected or canceled before commit.
+			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrTxDone) {
+			// The ledger proved the disposition without authorizing native
+			// effects. Reauthenticate, including if it is now nativeRetiring.
 			return retry(err)
 		}
 		return err
@@ -555,17 +613,4 @@ func (f *Firecracker) retireStandby(ctx context.Context, i core.Instance, standb
 func standbyNetworkReadFailure(err error) bool {
 	_, pathErr := errors.AsType[*os.PathError](err)
 	return pathErr && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR)
-}
-
-func (f *Firecracker) standbyAlreadyRetired(ctx context.Context, driver fcStandbyDriver, standby Standby) bool {
-	if f.w.resources.nativeFor(standby.NativeID).NativeID != "" || f.proveNoVMResidue(standby.NativeID) != nil ||
-		acceptedRunState(standby.Birth) != "run-ended" {
-		return false
-	}
-	_, tracked, err := f.w.resources.residentIdentityContext(ctx, standby.NativeID, f.w.config.Home)
-	if err != nil || tracked {
-		return false
-	}
-	st, err := driver.Status(ctx, standby.NativeID)
-	return err == nil && st == (firecracker.Status{})
 }

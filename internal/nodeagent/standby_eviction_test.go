@@ -67,7 +67,7 @@ func TestStandbyFIFOAndCoalescedSlotReclaim(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("blocked FIFO head did not wake eviction")
 	}
-	if r.Admission(1000, vm.Geometry.MemoryBytes).Accepting || r.Status().Waiting != 1 || p.candidate(vm.TemplateID, vm.TemplateIdentity) != nil {
+	if r.Admission(1000, vm.Geometry.MemoryBytes).Accepting || r.Status().Waiting != 1 || p.hasCandidate(vm.TemplateID, vm.TemplateIdentity) {
 		t.Fatal("retiring victim was still advisory, granted, or claimable")
 	}
 	// A second eviction request must join the in-flight retirement, even
@@ -155,7 +155,7 @@ func TestStandbyTTLAndRefillBounds(t *testing.T) {
 		t.Fatal("standby expired too early")
 	}
 	setWallTime(h.agent, expires)
-	if p.candidate(vm.TemplateID, vm.TemplateIdentity) != nil {
+	if p.hasCandidate(vm.TemplateID, vm.TemplateIdentity) {
 		t.Fatal("expired standby was consumed")
 	}
 	_, err := p.EvictFor(t.Context(), evictTTL)
@@ -187,7 +187,7 @@ func TestStandbyFailedVictimNeverReentersPool(t *testing.T) {
 	}
 	setWallTime(h.agent, time.Now().Add(time.Hour))
 	p.fill(t.Context())
-	if p.candidate(vm.TemplateID, vm.TemplateIdentity) != nil || len(e.prepared) != 0 || h.resources.Admission(1000, vm.Geometry.MemoryBytes).Accepting {
+	if p.hasCandidate(vm.TemplateID, vm.TemplateIdentity) || len(e.prepared) != 0 || h.resources.Admission(1000, vm.Geometry.MemoryBytes).Accepting {
 		t.Fatal("released capacity or reused a victim of unproven retirement")
 	}
 	var metrics strings.Builder
@@ -197,7 +197,13 @@ func TestStandbyFailedVictimNeverReentersPool(t *testing.T) {
 			t.Errorf("missing %q", want)
 		}
 	}
-	mustOK(t, e.consume(vm))
+	p.pause()
+	e.observeExit(vm.NativeID)
+	setWallTime(h.agent, time.Now().Add(2*time.Hour))
+	mustOK(t, p.drain(t.Context()))
+	if e.proofs.Load() == 0 || h.resources.OwnsAnonymousStandby(vm.NativeID) {
+		t.Fatal("failed victim did not converge after independent exit proof")
+	}
 }
 
 func TestStandbyOnlyOneClaimCanPop(t *testing.T) {
@@ -208,7 +214,7 @@ func TestStandbyOnlyOneClaimCanPop(t *testing.T) {
 	popped := make(chan *standbyEntry, 16)
 	for range cap(popped) {
 		group.Go(func() {
-			if entry := p.candidate(vm.TemplateID, vm.TemplateIdentity); entry != nil && p.TryClaim(entry) {
+			if entry := p.TryClaim(vm.TemplateID, vm.TemplateIdentity); entry != nil {
 				popped <- entry
 			}
 		})
@@ -222,6 +228,77 @@ func TestStandbyOnlyOneClaimCanPop(t *testing.T) {
 	p.mu.Lock()
 	p.finishLocked(entry, nil)
 	p.mu.Unlock()
+}
+
+func TestStandbyConcurrentEligibleCreatesConsumeDistinctBirths(t *testing.T) {
+	const n = 3
+	h, e, _ := standbyHarnessWithRAM(t, n*64<<20)
+	h.cfg.StandbyPool.MaxTotalStandbys = n
+	h.cfg.StandbyPool.Templates[0].TargetCount = n
+	entered, release := make(chan struct{}, n), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	// Pin every create between its cheap miss guard and actual pop. All
+	// of them see exactly the same pool before anyone can consume a birth.
+	e.onEligible = func() {
+		entered <- struct{}{}
+		<-release
+	}
+	s, err := NewLocal(h.cfg, e, h.resources)
+	mustOK(t, err)
+	h.agent = s.(*Agent)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	births := make(map[string]bool)
+	for range n {
+		select {
+		case vm := <-e.prepared:
+			births[vm.NativeID] = true
+		case <-ctx.Done():
+			t.Fatal("did not prepare burst capacity")
+		}
+	}
+	p := h.agent.standbyPool
+	p.mu.Lock()
+	fill := p.filling
+	published := p.entries[n-1].state == standbyReady
+	p.mu.Unlock()
+	if published && fill != nil {
+		t.Fatal("published standby still advertised as preemptible")
+	}
+	if fill != nil {
+		_, err = fill.wait(ctx)
+		mustOK(t, err)
+	}
+	done := make(chan error, n)
+	for range n {
+		q := h.request()
+		q.StorageMode, q.StorageBindingID = "none", ""
+		go func() { _, err := s.Create(ctx, q); done <- err }()
+	}
+	for range n {
+		select {
+		case <-entered:
+		case err := <-done:
+			t.Fatalf("create bypassed standby eligibility: %v", err)
+		case <-ctx.Done():
+			t.Fatal("concurrent creates did not reach the eligibility barrier")
+		}
+	}
+	unblock()
+	for range n {
+		mustOK(t, <-done)
+	}
+	if e.cold.Load() != 0 || len(e.claimed) != n {
+		t.Fatalf("burst produced %d cold launches, %d claims", e.cold.Load(), len(e.claimed))
+	}
+	for range n {
+		id := <-e.claimed
+		if !births[id] {
+			t.Fatal("claimed a duplicate or unexpected birth")
+		}
+		delete(births, id)
+	}
 }
 
 func TestStandbyOnlyActionableDeficitsEvict(t *testing.T) {

@@ -258,6 +258,12 @@ func waitHelperDaemonDialRetry(ctx context.Context, deadline time.Time, delay ti
 // response, preserving legacy sudo WaitDelay=0 permit and slot ownership
 // semantics while bounding a stalled connection independently of cancellation.
 func callHelperDaemon(ctx context.Context, helper, verb string, args []string, input []byte, waitAfterDispatch bool) (res HelperDaemonResult, used, dispatched bool, err error) {
+	return callHelperDaemonWithACK(ctx, helper, verb, args, input, waitAfterDispatch, nil)
+}
+
+// A standby caller uses the foreground context until transmission, then
+// switches to its bounded operation context through the terminal reply.
+func callHelperDaemonWithACK(ctx context.Context, helper, verb string, args []string, input []byte, waitAfterDispatch bool, ackCtx context.Context) (res HelperDaemonResult, used, dispatched bool, err error) {
 	socketPath, required, err := resolveHelperDaemonSocket(ctx, helper)
 	if err != nil {
 		return HelperDaemonResult{}, true, false, err
@@ -288,22 +294,25 @@ func callHelperDaemon(ctx context.Context, helper, verb string, args []string, i
 		return HelperDaemonResult{}, true, false, err
 	}
 	rememberHelperDaemonSocket(socketPath)
-	if err := ctx.Err(); err != nil {
+	if ackCtx == nil {
+		ackCtx = ctx
+	}
+	if err := ackCtx.Err(); err != nil {
 		return HelperDaemonResult{}, true, false, err
 	}
 
 	if waitAfterDispatch {
 		_ = conn.SetWriteDeadline(time.Now().Add(helperDaemonMutatingWriteTimeout))
 	} else {
-		if deadline, ok := ctx.Deadline(); ok {
+		if deadline, ok := ackCtx.Deadline(); ok {
 			_ = conn.SetDeadline(deadline)
 		}
 		done := make(chan struct{})
 		defer close(done)
-		if ctx.Done() != nil {
+		if ackCtx.Done() != nil {
 			go func() {
 				select {
-				case <-ctx.Done():
+				case <-ackCtx.Done():
 					_ = conn.SetDeadline(time.Now())
 				case <-done:
 				}
@@ -316,9 +325,12 @@ func callHelperDaemon(ctx context.Context, helper, verb string, args []string, i
 		Verb:    verb,
 		Args:    args,
 	}
+	if err := ctx.Err(); err != nil {
+		return HelperDaemonResult{}, true, false, err
+	}
 	if err := WriteHelperRPCRequest(conn, req, input); err != nil {
-		if !waitAfterDispatch && ctx.Err() != nil {
-			return HelperDaemonResult{}, true, true, ctx.Err()
+		if !waitAfterDispatch && ackCtx.Err() != nil {
+			return HelperDaemonResult{}, true, true, ackCtx.Err()
 		}
 		return HelperDaemonResult{}, true, true, fmt.Errorf("send vmm-helper daemon request: %w", err)
 	}
@@ -332,8 +344,8 @@ func callHelperDaemon(ctx context.Context, helper, verb string, args []string, i
 	}
 	resp, output, fd, err := ReadHelperRPCResponse(conn)
 	if err != nil {
-		if !waitAfterDispatch && ctx.Err() != nil {
-			return HelperDaemonResult{}, true, true, ctx.Err()
+		if !waitAfterDispatch && ackCtx.Err() != nil {
+			return HelperDaemonResult{}, true, true, ackCtx.Err()
 		}
 		return HelperDaemonResult{}, true, true, fmt.Errorf("read vmm-helper daemon response: %w", err)
 	}

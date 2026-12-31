@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTemplateSnapshotID(t *testing.T) {
@@ -111,6 +112,32 @@ func TestDriverPrepareStandby(t *testing.T) {
 		if _, err := d.PrepareStandby(t.Context(), "vm", s, disk, n, Placement{}); err == nil || calls.Load() != 0 {
 			t.Fatalf("invalid standby %s dispatched: %v", invalid, err)
 		}
+	}
+}
+
+func TestDriverStandbySpawnACKSurvivesForegroundCancellation(t *testing.T) {
+	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
+	d, _, disk, _ := uffdRestoreFixture(t)
+	dir := filepath.Join(d.Root, "snapshots", "template-"+strings.Repeat("b", 64))
+	snap := Snapshot{State: filepath.Join(dir, "snapshot.state"), Mem: filepath.Join(dir, "snapshot.mem"),
+		Vsock: &VsockConfig{GuestCID: 3, UDSPath: JailVsockSock}}
+	operation, stop := context.WithTimeout(t.Context(), 2*time.Second)
+	defer stop()
+	foreground, preempt := context.WithCancel(operation)
+	defer preempt()
+	daemon, calls := startMockHelperDaemon(t, func(req HelperRPCRequest, _ []byte) mockRPCResult {
+		if req.Verb != "spawn" {
+			t.Errorf("dispatched %q after foreground cancellation", req.Verb)
+			return mockRPCResult{drop: true}
+		}
+		preempt()
+		return mockRPCResult{resp: HelperRPCResponse{OK: true}, output: []byte(`{"PID":123,"StartTicks":456}`)}
+	})
+	t.Setenv(HelperDaemonSocketEnv, daemon)
+	ctx := WithStandbySpawnACKContext(foreground, operation)
+	run, err := d.PrepareStandby(ctx, "vm", snap, disk, Network{Slot: 9}, Placement{})
+	if !errors.Is(err, context.Canceled) || SpawnACKLost(err) || run != (RunIdentity{PID: 123, StartTicks: 456}) || calls.Load() != 1 {
+		t.Fatalf("foreground cancellation lost the dispatched birth: birth=%+v calls=%d err=%v", run, calls.Load(), err)
 	}
 }
 

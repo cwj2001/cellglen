@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -354,6 +355,30 @@ func (n *NodeResources) beginNativeRetirement(ctx context.Context, sid, home str
 	return n.transitionNative(ctx, o, nativeRetiring, nil)
 }
 
+// A retirement changes only the ownership metadata. Read both keys and the
+// pool identity in one independent WAL snapshot, even after caller cancellation.
+func (n *NodeResources) readNativeRetirement(before, after nativeOwner) (bool, error) {
+	var owner, binding, pool sql.NullString
+	err := n.readDB.QueryRow(`SELECT (SELECT value FROM metadata WHERE key=?),
+		(SELECT value FROM metadata WHERE key=?), (SELECT value FROM metadata WHERE key='pool_uuid')`,
+		nativeOwnerKey+before.NativeID, nativeBindingKey+before.LogicalSID).Scan(&owner, &binding, &pool)
+	if err != nil {
+		return false, err
+	}
+	if !owner.Valid || !pool.Valid || pool.String != before.PoolUUID ||
+		binding.Valid != (before.LogicalSID != "") || binding.Valid && binding.String != owner.String {
+		return false, errNativeBinding
+	}
+	switch owner.String {
+	case after.encoded():
+		return true, nil
+	case before.encoded():
+		return false, nil
+	default:
+		return false, errNativeBinding
+	}
+}
+
 func (n *NodeResources) transitionNative(ctx context.Context, o nativeOwner, state string, adopted *recoveryResident) error {
 	next := o.withState(state)
 	var written bool
@@ -373,16 +398,37 @@ func (n *NodeResources) transitionNative(ctx context.Context, o nativeOwner, sta
 		return err
 	})
 	err = ledgerCommitOutcome(err, written)
+	retirement := state == nativeRetiring && adopted == nil
+	committed := err == nil
+	if retirement && written && (errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrTxDone)) {
+		var proofErr error
+		committed, proofErr = n.readNativeRetirement(o, next)
+		if proofErr != nil {
+			// Keep cancellation in the diagnostic, not in the error chain:
+			// only a conclusive outcome may be retried by the caller.
+			err = fmt.Errorf("%w: %w (retirement commit: %v; WAL readback: %v)",
+				errIndeterminateCustody, errLedgerCommitUnproven, err, proofErr)
+		} else if !committed {
+			return err
+		}
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if err == nil {
+	if committed {
 		n.publishNativeLocked(o, next)
 		if adopted != nil && !n.nativeCustodyFencedLocked(o.sid()) {
 			n.committed -= adopted.charged
 			n.publishCapacityLocked()
 			n.drainLocked()
 		}
+		if retirement && err == nil {
+			return ctx.Err()
+		}
 	} else if ctx.Err() == nil || written {
+		if retirement && errors.Is(err, errIndeterminateCustody) {
+			n.fenceCustodyLocked(o.sid(), 0, 0)
+		}
 		n.latchLedgerErrLocked(err)
 		n.publishCapacityLocked()
 	}

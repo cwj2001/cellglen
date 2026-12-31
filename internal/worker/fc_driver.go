@@ -44,8 +44,8 @@ func (d fcDriverAdapter) Restore(ctx context.Context, id string, s fcSnapshot, d
 	return fcRun(r), err
 }
 
-func (d fcDriverAdapter) PrepareStandby(ctx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement) (fcRun, error) {
-	r, err := d.Driver.PrepareStandby(ctx, id, s, disk, n.driverNetwork(), firecracker.Placement{Name: p.Name})
+func (d fcDriverAdapter) PrepareStandby(ctx, ackCtx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement) (fcRun, error) {
+	r, err := d.Driver.PrepareStandby(firecracker.WithStandbySpawnACKContext(ctx, ackCtx), id, s, disk, n.driverNetwork(), firecracker.Placement{Name: p.Name})
 	return fcRun(r), err
 }
 

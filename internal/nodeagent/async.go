@@ -223,6 +223,25 @@ func (a *Agent) endStarting(d startupDemand) {
 	a.mu.Unlock()
 }
 
+// A blocked async create hasn't entered the resource FIFO yet. Ask only for
+// fill preemption, never eviction of ready births or speculative capacity.
+func (p *standbyPool) yieldForAsync(ctx context.Context, d startupDemand) {
+	r := p.resources
+	if cpu, known := r.StartupCPUCapacityMilli(); !known || d.cpu > cpu || d.memory > r.MemoryPoolBytes() {
+		return
+	}
+	if quota, enabled := r.DiskQuota(); enabled && (d.disk > min(quota.MaxSandboxDiskBytes, quota.PoolBytes) || d.inodes > quota.InodePool) {
+		return
+	}
+	for p.hasFill() {
+		// A concurrent TTL flight may finish first. Recheck the fill rather
+		// than mistaking an unrelated settlement for its completion.
+		if ok, err := p.EvictFor(ctx, evictFill); !ok || err != nil {
+			return
+		}
+	}
+}
+
 func (a *Agent) asyncCapacityLocked(ctx context.Context, t TemplateInfo) (startupDemand, bool) {
 	s := &a.starts
 	if s.queued >= a.maxAsyncQueued() {

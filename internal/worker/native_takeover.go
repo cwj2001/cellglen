@@ -78,10 +78,30 @@ func (f *Firecracker) ClaimStandby(ctx context.Context, standbyID, sandboxID str
 	return f.claimStandby(ctx, standbyID, sandboxID, g, birth, (*sql.Tx).Commit)
 }
 
+type standbyTransferDisposition uint8
+
+const (
+	transferUnresolved standbyTransferDisposition = iota
+	transferNotAttempted
+	transferRolledBack
+	transferRemoved
+)
+
+// This disposition concerns the logical ID, not whether anonymous cleanup
+// succeeded. Its proof comes from the transfer authority, never from absence
+// in the in-memory owner index after a failed acknowledgement.
+type standbyTransferFailure struct {
+	error
+	disposition standbyTransferDisposition
+}
+
+func (e *standbyTransferFailure) Unwrap() error { return e.error }
+
 type nativeTransfer struct {
 	from, to  nativeOwner
 	geometry  StandbyGeometry
 	birth     RunIdentity
+	slot      int
 	exe       executableIdentity
 	group     *RuntimeCPURun
 	cpuRecord runtimeCPUResourceRun
@@ -120,13 +140,18 @@ func (f *Firecracker) claimStandby(ctx context.Context, standbyID, sandboxID str
 		var proofErr error
 		committed, proofErr = x.readback()
 		if proofErr != nil {
+			err = errors.Join(errLedgerCommitUnproven, err, proofErr)
 			n.mu.Lock()
-			n.latchLedgerErrLocked(errors.Join(errLedgerCommitUnproven, err, proofErr))
+			// The claim still excludes both IDs. Fence them in memory,
+			// without assuming which resident row exists or changing its charge.
+			n.fenceCustodyLocked(standbyID, 0, 0)
+			n.fenceCustodyLocked(sandboxID, 0, 0)
+			n.latchLedgerErrLocked(err)
 			n.publishCapacityLocked()
 			n.drainLocked()
 			n.mu.Unlock()
 			c.opMu.Unlock()
-			return nil, errors.Join(errIndeterminateCustody, err, proofErr)
+			return nil, errors.Join(errIndeterminateCustody, err)
 		}
 	}
 	if err == nil {
@@ -165,30 +190,45 @@ func (f *Firecracker) claimStandby(ctx context.Context, standbyID, sandboxID str
 		return &TakeoverClaim{lease: c}, nil
 	}
 	if !attempted {
-		return nil, err
+		return nil, &standbyTransferFailure{err, transferNotAttempted}
 	}
 	cleanup, cancel := f.w.operation(context.WithoutCancel(ctx))
 	defer cancel()
-	id := sandboxID
-	if committed {
-		if settleErr := c.Finish(true, false); settleErr != nil {
-			return nil, errors.Join(err, settleErr, n.markNativeCustodyUnknown(sandboxID, settleErr))
-		}
-	} else {
-		id = standbyID
-		if retireErr != nil {
-			return nil, errors.Join(err, retireErr, n.markNativeCustodyUnknown(id, retireErr))
-		}
-	}
-	if removeErr := f.Remove(cleanup, core.Instance{ID: id}); removeErr != nil {
-		return nil, errors.Join(err, removeErr, n.markNativeCustodyUnknown(id, removeErr))
-	}
-	// Only authoritative readback distinguishes a rolled-back transfer from
-	// a committed transfer whose acknowledgement was lost. Both are gone now.
 	if !committed {
-		return nil, errors.Join(ErrStandbyNotTransferred, err)
+		if retireErr != nil {
+			err = errors.Join(err, retireErr, n.markNativeCustodyUnknown(standbyID, retireErr))
+		} else {
+			i := core.Instance{ID: standbyID}
+			if _, ok := f.driver.(fcStandbyDriver); ok {
+				standby := Standby{NativeID: standbyID, Geometry: g, Birth: birth, Slot: x.slot}
+				run := fcRun{PID: int(birth.PID), StartTicks: birth.StartTicks}
+				retireErr = f.retireStandby(cleanup, i, standby, run, nativeRetiring, true, nil)
+			} else {
+				dispatched, removeErr := f.removeVM(cleanup, i, nil)
+				switch {
+				case removeErr == nil:
+				case !dispatched && !IsIndeterminateCustody(removeErr) && !errors.Is(removeErr, errLedgerCommitUnproven) &&
+					!errors.Is(removeErr, errResidentOwner) && !errors.Is(removeErr, errNativeBinding) && nativeObservationError(removeErr) != nil:
+					retireErr = errors.Join(ErrStandbyRetirementRetry, removeErr)
+				default:
+					retireErr = errors.Join(errIndeterminateCustody, removeErr, n.markNativeCustodyUnknown(standbyID, removeErr))
+				}
+			}
+			if retireErr == nil {
+				err = errors.Join(ErrStandbyNotTransferred, err)
+			} else {
+				err = errors.Join(err, retireErr)
+			}
+		}
+		return nil, &standbyTransferFailure{err, transferRolledBack}
 	}
-	return nil, err
+	if settleErr := c.Finish(true, false); settleErr != nil {
+		return nil, errors.Join(err, settleErr, n.markNativeCustodyUnknown(sandboxID, settleErr))
+	}
+	if removeErr := f.Remove(cleanup, core.Instance{ID: sandboxID}); removeErr != nil {
+		return nil, errors.Join(err, removeErr, n.markNativeCustodyUnknown(sandboxID, removeErr))
+	}
+	return nil, &standbyTransferFailure{err, transferRemoved}
 }
 
 func (x *nativeTransfer) reserve(ctx context.Context) error {
@@ -196,29 +236,38 @@ func (x *nativeTransfer) reserve(ctx context.Context) error {
 	n, source, dest := c.node, x.from.NativeID, c.sid
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
+	conflict := func(id string) bool {
+		return n.nativeCustodyFencedLocked(id) || n.rebootRetiredUnknownCustody[id] || n.fencedCPUMilli[id] != 0 ||
+			n.claims[id] != nil || n.removingLocked(id) || n.starting[id] != nil
 	}
-	if n.native[source] != x.from || n.native[dest].NativeID != "" || !n.knownResidents[source] || n.knownResidents[dest] || n.startingIdentities[x.birth] {
+	if n.native[dest].NativeID != "" || n.knownResidents[dest] {
 		return errNativeBinding
 	}
-	for _, id := range [...]string{source, dest} {
-		if n.nativeCustodyFencedLocked(id) || n.rebootRetiredUnknownCustody[id] || n.fencedCPUMilli[id] != 0 ||
-			n.claims[id] != nil || n.removingLocked(id) || n.starting[id] != nil {
-			return errIndeterminateCustody
-		}
+	if conflict(dest) || n.runtimeCPU != nil && n.runtimeCPU.runs[dest] != nil {
+		return errIndeterminateCustody
+	}
+	// A source-only defect cannot be an unproven transfer to dest: that
+	// would still share the same exclusion token at both IDs.
+	if n.native[source] != x.from || !n.knownResidents[source] || n.startingIdentities[x.birth] {
+		return &standbyTransferFailure{errNativeBinding, transferNotAttempted}
+	}
+	if conflict(source) {
+		return &standbyTransferFailure{errIndeterminateCustody, transferNotAttempted}
 	}
 	if n.runtimeCPU != nil {
 		x.group = n.runtimeCPU.runs[source]
-		if x.group == nil || n.runtimeCPU.runs[dest] != nil {
-			return errIndeterminateCustody
+		if x.group == nil {
+			return &standbyTransferFailure{errIndeterminateCustody, transferNotAttempted}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return &standbyTransferFailure{err, transferNotAttempted}
+	}
 	if !n.takeoverFitsLocked(c.cpu, c.memory, &c.previous) {
-		return ErrResourceUnavailable
+		return &standbyTransferFailure{ErrResourceUnavailable, transferNotAttempted}
 	}
 	if err := n.beginWorkLocked(); err != nil {
-		return err
+		return &standbyTransferFailure{err, transferNotAttempted}
 	}
 	if n.startingIdentities == nil {
 		n.startingIdentities = make(map[RunIdentity]bool)
@@ -267,6 +316,7 @@ func (x *nativeTransfer) authenticate(ctx context.Context, f *Firecracker) error
 		status.Run != (firecracker.RunIdentity{PID: int(x.birth.PID), StartTicks: x.birth.StartTicks}) {
 		return errIndeterminateCustody
 	}
+	x.slot = network.Index
 	if x.group != nil {
 		if err := n.verifyRuntimeCPUBoundary(); err != nil {
 			return err

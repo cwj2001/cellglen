@@ -25,11 +25,11 @@ var testStandbyBirth = RunIdentity{PID: math.MaxInt32, StartTicks: 410, UID: 100
 
 type nativeInventoryDriver struct {
 	exitCustodyDriver
-	killErr          error
-	beforeKill       func()
-	destination      firecracker.Status
-	destinationErr   error
-	checkDestination func(string)
+	killErr, statusErr error
+	beforeKill         func()
+	destination        firecracker.Status
+	destinationErr     error
+	checkDestination   func(string)
 }
 
 func (d *nativeInventoryDriver) Status(ctx context.Context, id string) (firecracker.Status, error) {
@@ -38,6 +38,9 @@ func (d *nativeInventoryDriver) Status(ctx context.Context, id string) (firecrac
 			d.checkDestination(id)
 		}
 		return d.destination, d.destinationErr
+	}
+	if d.statusErr != nil {
+		return firecracker.Status{}, d.statusErr
 	}
 	return d.exitCustodyDriver.Status(ctx, id)
 }
@@ -140,6 +143,25 @@ func TestStandbyRollbackReauthenticatesLiveBirth(t *testing.T) {
 	if !IsIndeterminateCustody(err) || d.kills != 0 || !n.NativeCustodyUnknown(testStandbyID) {
 		t.Fatalf("lost transfer ACK authorized a mismatched live stop: kills=%d err=%v", d.kills, err)
 	}
+}
+
+func TestClaimStandbyRollbackRemovalReadFailureIsRetryable(t *testing.T) {
+	f, d, g := nativeStandbyFixture(t, Guaranteed)
+	n := f.w.resources
+	commit := func(tx *sql.Tx) error {
+		fcMust(t, tx.Rollback())
+		d.statusErr = unix.EMFILE
+		return unix.ENOSPC
+	}
+	take, err := f.claimStandby(t.Context(), testStandbyID, testLogicalSID, g, testStandbyBirth, commit)
+	if take != nil || !errors.Is(err, ErrStandbyRetirementRetry) || !errors.Is(err, unix.EMFILE) || IsIndeterminateCustody(err) ||
+		errors.Is(err, ErrStandbyNotTransferred) || d.kills != 0 || n.NativeCustodyUnknown(testStandbyID) {
+		t.Fatalf("read-only rollback cleanup failure fenced direct custody: %v", err)
+	}
+	assertNativeState(t, n, "", nativeRetiring)
+	d.statusErr = nil
+	fcMust(t, f.Remove(t.Context(), core.Instance{ID: testStandbyID}))
+	assertNativeState(t, n, "", "")
 }
 
 func TestClaimStandbyTransfersExactCustody(t *testing.T) {

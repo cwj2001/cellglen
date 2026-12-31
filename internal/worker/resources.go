@@ -274,9 +274,10 @@ type NodeResources struct {
 	native                      map[string]nativeOwner // both keys of each committed ownership record
 	nativeSync                  func(*os.File) error
 	knownResidents              map[string]bool
-	fillingStandbys             map[string]standbyCharge // active fills and failed fills awaiting retirement
+	fillingStandbys             map[string]standbyCharge // preparations still owned by the filler
 	standbyFillPending          standbyCharge            // subset of pending resource amounts
 	standbyFillCPU              int64
+	standbyFillClaims           int64
 	readyStandbys               map[string]evictableStandbyCharge
 	evictableStandbys           map[string]evictableStandbyCharge
 	evictableCharge             standbyCharge
@@ -393,6 +394,9 @@ func StartupMemoryDemand(declaredBytes int64, percent int) int64 {
 
 // StartupMemoryPercent is the node-authoritative normalized startup forecast.
 func (n *NodeResources) StartupMemoryPercent() int { return n.cfg.StartupMemoryPercent }
+
+// MemoryPoolBytes returns the assigned pool fixed by the persisted memory policy at open.
+func (n *NodeResources) MemoryPoolBytes() int64 { return n.cfg.MemoryPoolBytes }
 
 // StartupOverflow returns the normalized node-authoritative queue policy.
 func (n *NodeResources) StartupOverflow() StartupOverflowConfig {
@@ -1880,6 +1884,7 @@ type StartupClaim struct {
 	retryOwned, retryReady          bool
 	nativeIntent                    bool
 	finished                        bool
+	finishSettled                   bool // Durable Finish outcome, protected by NodeResources.mu.
 	startAttempted                  bool
 	custodyUnknown                  bool
 	runtimeCPUUnknown               bool
@@ -2169,6 +2174,7 @@ func (n *NodeResources) releasePendingLocked(c *StartupClaim) {
 	if c.native.State == nativeFilling {
 		n.standbyFillPending.add(standbyCharge{memory: -c.memory, diskBytes: -c.diskBytes, diskInodes: -c.diskInodes})
 		n.standbyFillCPU -= c.cpu
+		n.standbyFillClaims--
 	}
 }
 
@@ -2313,10 +2319,17 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 		delete(n.claims, c.sid)
 	}
 	if err != nil {
+		// The caller cannot continue normal fill cleanup after a failed
+		// settlement. A ledger retry holds the claim and raw commitments,
+		// not an active fill for foreground work to cancel or reclaim.
+		if c.native.State == nativeFilling {
+			delete(n.fillingStandbys, c.sid)
+		}
 		if c.transferring || !retirementPending && !custodyUnknown {
 			n.latchLedgerErrLocked(err)
 		}
 	} else {
+		c.finishSettled = !c.runtimeCPURetirementPending
 		delete(n.pendingCustodyPromotions, c.sid)
 		if next != c.native {
 			n.publishNativeLocked(c.native, next)
