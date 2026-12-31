@@ -1,0 +1,107 @@
+internal/cli/serve.go
+  s_7327e041682dbd::t_e6cc627d2b164a 48-49
+internal/managementjson/decode.go
+  s_bc1ed8181e1203::t_24fcd0c2047d51 85-88
+internal/nodeagent/executor.go
+  s_261dd8967ad929::t_f7b7e788be8a11 417-420
+internal/nodeagent/suspension.go
+  s_261dd8967ad929::t_21d741e1acf0fc 129-130,132-139,300-307
+internal/observability/prometheus_auth.go
+  s_a1924cbb11c5ee::t_eed297a2e96b1f 106-118
+internal/observer/file.go
+  s_7327e041682dbd::t_d5adc543028ca5 6,11,17-67,138-153
+internal/observer/file_test.go
+  s_a1924cbb11c5ee::t_03081c18c3bf3c 1-87
+internal/server/cluster_events_pg.go
+  s_a1924cbb11c5ee::t_a65c47f1502f57 23-31,76-84,97-98,161,180,182-190,209,226,238,240,252-256
+internal/server/config.go
+  s_7327e041682dbd::t_9989be3a4e7bb8 60-61
+internal/server/diagnostics.go
+  s_7327e041682dbd::t_07a8a24cab9b84 57-67,69-70,79-82,90,95
+internal/server/fleet_api.go
+  s_bc1ed8181e1203::t_bba2fd63a3727d 1-332
+internal/server/fleet_auth.go
+  s_bc1ed8181e1203::t_5f06001081744b 11,25-28,30-35,51-65,72-101,104-105,108-187,191-200,210-213,215,224,236-237,243,247-249,251-252,261-265,267-281,291,300-313,318-326,328,331,337-347,350-362,365,367-388,391-394,397-398,401-402,408,413-424,426-433,436-445,448,452-453,456-462,469-494,496-506,508,511,525-526,531
+internal/server/fleet_auth_test.go
+  s_bc1ed8181e1203::t_8bdfbe5e3b94fa 5-6,12,19,21,90-93,254-265,271,276-277,287,297,301-303,305-312,315,338,341,344,360,387-456,473-735
+internal/server/fleet_decision.go
+  s_bc1ed8181e1203::t_f9180b1bb5bce2 1-200
+internal/server/fleet_drain.go
+  s_dce4ed10fac5bb::t_d47750b1da1f90 1-195
+internal/server/fleet_event_summary.go
+  s_7327e041682dbd::t_5761bf8fd03b0f 1-82
+internal/server/fleet_event_summary_test.go
+  s_7327e041682dbd::t_8f732d83087cd9 1-98
+internal/server/fleet_observation.go
+  s_261dd8967ad929::t_556732d4f29c29 77-86
+internal/server/fleet_plan.go
+  s_bc1ed8181e1203::t_537a5c00a93132 1-357
+internal/server/fleet_sandbox_summary_test.go
+  s_f83a88015d9a1b::t_6a2aaf303b5ada 1-352
+internal/server/fleet_template_summary.go
+  s_261dd8967ad929::t_bf6810a5d1ae75 1-96
+internal/server/fleet_template_summary_test.go
+  s_7327e041682dbd::t_335edc0f31721f 1-86
+internal/server/fleet_worker.go
+  s_bc1ed8181e1203::t_d1d579fcb7ea11 1-274
+internal/server/hot_reload_server.go
+  s_bc1ed8181e1203::t_ad1c9862cc2b85 28-35,37-44,65-73,80-87,279-280,284-287,289-291,305-311,318-327,340,343,345-348,354-433,437-459
+internal/server/templates.go
+  s_7327e041682dbd::t_86659a158bc256 33-40,53-56
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8498e564fedf5fd48667f5f6b43d200bdb9e9f65",
+  "prompts": {},
+  "sessions": {
+    "s_261dd8967ad929": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "0338415a-ac51-44e8-9d27-04477dac9c4f",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_7327e041682dbd": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "31490a07-4804-4184-bcdc-4fed27b66d1d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a1924cbb11c5ee": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "983f0fbf-abf6-416d-b929-00182c431949",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_bc1ed8181e1203": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "71a564f8-d2b6-43cb-a455-69a793894aa5",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_dce4ed10fac5bb": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2cc5b-fb15-70c6-9013-3e84dd0ae248",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_f83a88015d9a1b": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2cc4f-13cd-77ad-99bb-6d07b0829ea9",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
