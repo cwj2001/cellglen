@@ -1,0 +1,24 @@
+internal/worker/fc_engine.go
+  h_ccf8ab871ccace 1251,2069-2070,2073-2075,2077,2079,2082,2085,2090,2094-2096,2098,2103-2104,2109,2112-2117,2187
+internal/worker/fc_suspension.go
+  h_ccf8ab871ccace 638-639,642,653,659,676,679
+internal/worker/fc_suspension_absence_linux_test.go
+  h_ccf8ab871ccace 14-45
+internal/worker/native_proof_linux_test.go
+  h_ccf8ab871ccace 119,190-191,230-284
+internal/worker/native_recovery.go
+  h_ccf8ab871ccace 136,138,183-186,189
+internal/worker/native_recovery_linux_test.go
+  h_ccf8ab871ccace 51-52,150,157-158,160-163,199-201,203,222-223,239,269,272-275
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "28813fb0fa70668ab0c24aee1e5564aeaafa2e9f",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
