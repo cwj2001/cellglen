@@ -384,6 +384,40 @@ func TestSignedFileURLsOmittedAndExplicitUsername(t *testing.T) {
 	}
 }
 
+func newWorkloadCgroupFixture(t *testing.T, controllers, threads string, limits ...string) *cgroupManager {
+	t.Helper()
+	c := newCgroupManager(t.TempDir())
+	requireOK(t, os.WriteFile(filepath.Join(c.root, "cgroup.controllers"), []byte(controllers), 0o644))
+	if threads != "" {
+		requireOK(t, os.WriteFile(filepath.Join(c.root, "cgroup.threads"), []byte(threads), 0o644))
+	}
+	for _, dir := range c.legacyDirs() {
+		requireOK(t, os.Mkdir(dir, 0o755))
+		for _, file := range limits {
+			requireOK(t, os.WriteFile(filepath.Join(dir, file), nil, 0o644))
+		}
+	}
+	return c
+}
+
+func TestWorkloadCgroupMissingCPUWeight(t *testing.T) {
+	c := newWorkloadCgroupFixture(t, "pids cpu\n", "1\n", "pids.max")
+	kernel := t.TempDir()
+	requireOK(t, os.WriteFile(filepath.Join(kernel, "threads-max"), []byte("101\n"), 0o644))
+
+	requireOK(t, c.configureWorkloadLimits(kernel))
+	for kind, want := range map[string]string{"user": "24", "pty": "12"} {
+		raw, err := os.ReadFile(filepath.Join(c.root, kind, "pids.max"))
+		requireOK(t, err)
+		if string(raw) != want {
+			t.Errorf("%s/pids.max = %q, want %q", kind, raw, want)
+		}
+		if _, err := os.Stat(filepath.Join(c.root, kind, "cpu.weight")); !os.IsNotExist(err) {
+			t.Errorf("%s/cpu.weight: expected missing control, got %v", kind, err)
+		}
+	}
+}
+
 func TestWorkloadCgroupLimits(t *testing.T) {
 	const tasks = "1\n\n  \n42\n"
 	for _, tc := range []struct {
@@ -403,25 +437,19 @@ func TestWorkloadCgroupLimits(t *testing.T) {
 		{"missing cgroup.threads", "4096", "4096", "", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := newCgroupManager(t.TempDir())
+			c := newWorkloadCgroupFixture(t, "cpu memory pids\n", tc.threads, "pids.max", "cpu.weight")
 			kernel := t.TempDir()
-			requireOK(t, os.WriteFile(filepath.Join(c.root, "cgroup.controllers"), []byte("cpu memory pids\n"), 0o644))
 			requireOK(t, os.WriteFile(filepath.Join(kernel, "threads-max"), []byte(tc.threadsMax+"\n"), 0o644))
 			requireOK(t, os.WriteFile(filepath.Join(kernel, "pid_max"), []byte(tc.pidMax+"\n"), 0o644))
-			if tc.threads != "" {
-				requireOK(t, os.WriteFile(filepath.Join(c.root, "cgroup.threads"), []byte(tc.threads), 0o644))
-			}
 			requireOK(t, c.configureWorkloadLimits(kernel))
 			for file, want := range map[string]string{
 				"user/pids.max": tc.userMax, "pty/pids.max": tc.ptyMax,
 				"user/cpu.weight": "20", "pty/cpu.weight": "20",
 			} {
 				raw, err := os.ReadFile(filepath.Join(c.root, file))
-				if want == "" && os.IsNotExist(err) {
-					continue
-				}
-				if err != nil || want == "" || strings.TrimSpace(string(raw)) != want {
-					t.Errorf("%s = %q, %v; want %q (empty means absent)", file, raw, err, want)
+				requireOK(t, err)
+				if strings.TrimSpace(string(raw)) != want {
+					t.Errorf("%s = %q, want %q", file, raw, want)
 				}
 			}
 		})
@@ -437,9 +465,7 @@ func TestWorkloadCgroupControllers(t *testing.T) {
 		{"cpu only", "io\ncpu\tmemory", "+cpu"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := newCgroupManager(t.TempDir())
-			requireOK(t, os.WriteFile(filepath.Join(c.root, "cgroup.controllers"), []byte(tc.controllers), 0o644))
-			requireOK(t, os.WriteFile(filepath.Join(c.root, "cgroup.threads"), []byte("1\n"), 0o644))
+			c := newWorkloadCgroupFixture(t, tc.controllers, "1\n", "pids.max", "cpu.weight")
 			requireOK(t, c.configureWorkloadLimits(t.TempDir()))
 			raw, err := os.ReadFile(filepath.Join(c.root, "cgroup.subtree_control"))
 			if tc.want == "" {
@@ -450,11 +476,10 @@ func TestWorkloadCgroupControllers(t *testing.T) {
 				t.Fatalf("subtree_control = %q, %v; want %q", raw, err, tc.want)
 			}
 			for file, controller := range map[string]string{"pids.max": "+pids", "cpu.weight": "+cpu"} {
-				_, err := os.Stat(filepath.Join(c.root, "user", file))
-				if controller == tc.want {
-					requireOK(t, err)
-				} else if !os.IsNotExist(err) {
-					t.Errorf("unexpected %s for disabled controller: %v", file, err)
+				raw, err := os.ReadFile(filepath.Join(c.root, "user", file))
+				requireOK(t, err)
+				if (len(raw) > 0) != (controller == tc.want) {
+					t.Errorf("user/%s = %q with controllers %q", file, raw, tc.controllers)
 				}
 			}
 		})

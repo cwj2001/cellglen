@@ -120,8 +120,20 @@ func (c *cgroupManager) configureWorkloadLimits(kernelDir string) error {
 		}
 		return err == nil, err
 	}
+	// Kernels without CONFIG_FAIR_GROUP_SCHED can enable cpu but omit cpu.weight.
 	set := func(kind cgroupKind, file string, value int) error {
-		return os.WriteFile(filepath.Join(c.root, string(kind), file), []byte(strconv.Itoa(value)), 0o644)
+		f, err := os.OpenFile(filepath.Join(c.root, string(kind), file), os.O_WRONLY, 0)
+		if err == nil {
+			_, err = f.WriteString(strconv.Itoa(value))
+			if closeErr := f.Close(); err == nil {
+				err = closeErr
+			}
+		}
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) ||
+			errors.Is(err, unix.EROFS) || errors.Is(err, unix.EOPNOTSUPP) {
+			return nil
+		}
+		return err
 	}
 	var pids, cpu bool
 	var pidsErr, cpuErr error
