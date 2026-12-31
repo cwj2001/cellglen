@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/mattn/go-sqlite3"
 )
 
 func leavePendingRewind(t *testing.T, h *harness, s Service) (core.Instance, StepCheckpoint) {
@@ -38,6 +39,113 @@ func checkPendingRewindTarget(t *testing.T, a *Agent, target StepCheckpoint) {
 		WHERE c.sandbox_id=?`, target.SandboxID).Scan(&snapshotID, &ref))
 	if snapshotID != target.Artifact.Meta["snapshotID"] || ref != target.Artifact.Meta["engineRef"] {
 		t.Fatalf("pending rewind lost the exact owned target: snapshot=%q reference=%q", snapshotID, ref)
+	}
+}
+
+func TestRewindDurableCustodyFenceBlocksIntentAndReentry(t *testing.T) {
+	for _, phase := range []string{"ready", "rewind-pending"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx := t.Context()
+			h, _ := guardedRemovalHarness(t)
+			e := &nativeStepEngine{stateEngine: h.engine}
+			s := startRemoteSuspensionHarness(t, h, e, true)
+			a := h.agent
+			waitBalloonCapacity(t, a)
+			var i core.Instance
+			var target StepCheckpoint
+			if phase == "rewind-pending" {
+				i, target = leavePendingRewind(t, h, s)
+			} else {
+				var err error
+				i, err = s.Create(ctx, h.request())
+				mustOK(t, err)
+				target = rewindTestCapture(t, a.rewind, rewindIdentity(i), "target")
+				rewindTestCapture(t, a.rewind, rewindIdentity(i), "current")
+			}
+			e.restored = ""
+			// Isolate the journal authority; the runtime has not seen the fence.
+			_, err := a.journal.db.ExecContext(ctx, "INSERT INTO authority(key,value) VALUES(?,'1')", custodyUnknownKey+i.ID)
+			mustOK(t, err)
+
+			_, err = a.rewind.Rewind(ctx, RewindRequest{Identity: rewindIdentity(i), Step: target.Name})
+			requireCustodyPending(t, err)
+			if e.restored != "" {
+				t.Fatal("rewind dispatched native restore despite durable custody fence")
+			}
+			checkUnpublishedRewind(t, a, target, phase, true)
+			if phase == "rewind-pending" {
+				// The journal must reject a liveness witness already in hand,
+				// not just refuse to retry its pending target.
+				requireCustodyPending(t, (agentRewindBackend{a}).recordRewind(ctx, i, target, 0, true))
+				checkUnpublishedRewind(t, a, target, phase, true)
+			}
+		})
+	}
+}
+
+func TestRewindLateWorkerCustodyFenceRollsBackCompletion(t *testing.T) {
+	ctx := t.Context()
+	h, _ := guardedRemovalHarness(t)
+	e := &nativeStepEngine{stateEngine: h.engine}
+	s := startRemoteSuspensionHarness(t, h, e, true)
+	a := h.agent
+	waitBalloonCapacity(t, a)
+	i, err := s.Create(ctx, h.request())
+	mustOK(t, err)
+	id := rewindIdentity(i)
+	target := rewindTestCapture(t, a.rewind, id, "target")
+	rewindTestCapture(t, a.rewind, id, "current")
+	reserveGuardedResident(t, h, i.ID)
+
+	// Raise a worker-only fence after final liveness, inside the completion
+	// write. A check made only before opening the transaction cannot see it.
+	j := a.journal
+	setHook := func(hook func(*sqlite3.SQLiteConn) error) {
+		t.Helper()
+		conn, err := j.db.Conn(ctx)
+		mustOK(t, err)
+		defer conn.Close()
+		mustOK(t, conn.Raw(func(raw any) error { return hook(raw.(*sqlite3.SQLiteConn)) }))
+	}
+	var fenced bool
+	var fenceErr error
+	setHook(func(conn *sqlite3.SQLiteConn) error {
+		conn.RegisterUpdateHook(func(op int, _ string, table string, _ int64) {
+			if op == sqlite3.SQLITE_UPDATE && table == "step_catalogs" && e.restored != "" && !fenced {
+				fenceErr = h.resources.RestoreCustodyFence(ctx, i.ID)
+				fenced = true
+			}
+		})
+		return nil
+	})
+	_, err = a.rewind.Rewind(ctx, RewindRequest{Identity: id, Step: target.Name})
+	setHook(j.connectHook)
+
+	mustOK(t, fenceErr)
+	if !fenced || !h.resources.NativeCustodyUnknown(i.ID) {
+		t.Fatal("completion did not encounter the worker fence")
+	}
+	requireCustodyPending(t, err)
+	checkUnpublishedRewind(t, a, target, "rewind-pending", false)
+}
+
+func checkUnpublishedRewind(t *testing.T, a *Agent, target StepCheckpoint, phase string, durableFence bool) {
+	t.Helper()
+	checkCustodyProjection(t, a, target.SandboxID, phase, false, durableFence)
+	var generation, active uint64
+	var pending sql.NullInt64
+	mustOK(t, a.journal.reader().QueryRow(`SELECT generation,active_sequence,pending_sequence FROM step_catalogs
+		WHERE sandbox_id=?`, target.SandboxID).Scan(&generation, &active, &pending))
+	if generation != 0 || active != 2 || pending.Valid != (phase == "rewind-pending") {
+		t.Fatalf("fenced rewind changed the durable catalog: generation=%d active=%d pending=%v", generation, active, pending)
+	}
+	if pending.Valid {
+		checkPendingRewindTarget(t, a, target)
+	}
+	steps, generation, err := a.rewind.ListStepsWithGeneration(target.SandboxID)
+	mustOK(t, err)
+	if generation != 0 || len(steps) != 2 || steps[0].Active || steps[1].Name != "current" || !steps[1].Active {
+		t.Fatal("fenced rewind published new in-memory generation or active step")
 	}
 }
 

@@ -22,7 +22,7 @@ var _ SuspensionEngine = (*Firecracker)(nil)
 // (suspension-<sid>.json) records phases; the node journal stays authoritative.
 func (f *Firecracker) fcSuspensionRun(ctx context.Context, i core.Instance) (RunIdentity, error) {
 	if b := f.resolveRunBinding(i.ID); b.nativeID != b.resourceSID {
-		st, resident, err := f.aliasStatus(ctx, b, nil)
+		st, resident, err := f.aliasStatus(ctx, b, nil, false)
 		if err != nil {
 			return RunIdentity{}, err
 		}
@@ -602,24 +602,84 @@ func (f *Firecracker) ProveInstanceAbsent(ctx context.Context, id string) error 
 	if f.w.resources.NativeCustodyUnknown(id) {
 		return f.proveFencedInstanceAbsent(ctx, id)
 	}
-	run, tracked, err := f.w.resources.residentIdentityContext(ctx, id, f.Config().Home)
-	if err != nil {
+	return f.verifyInstanceAbsence(ctx, id, false, false)
+}
+
+// ConfirmInstanceAbsent rechecks the observation under the removal guard and
+// releases the physical retirement reservation only after durable settlement.
+func (f *Firecracker) ConfirmInstanceAbsent(ctx context.Context, id, home string) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if tracked && acceptedRunState(run) != "run-ended" {
-		return errors.New("accepted run absence unproven")
+	if !identifier.MatchString(id) {
+		return errors.New("invalid absence identity")
 	}
+	if home != f.w.config.Home {
+		return errResidentOwner
+	}
+	resources := f.w.resources
+	if err := resources.beginResidentRemoval(id, home, false); err != nil {
+		return err
+	}
+	defer resources.endResidentRemoval(id)
+
 	nativeID := f.resolveRunBinding(id).nativeID
-	if driver, ok := f.driver.(fcCustodyDriver); ok {
-		st, err := driver.Status(ctx, nativeID)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
+	f.netMu.RLock()
+	slot := f.retiringNet[nativeID]
+	f.netMu.RUnlock()
+	if slot != 0 && nativeID != id {
+		// Settlement deletes the alias before the reserved slot is released.
+		// Exclude a new claim of the physical ID across that cut as well.
+		if err := resources.beginResidentProof(nativeID); err != nil {
+			return err
 		}
-		if err != nil || st.Alive {
+		defer resources.endResidentRemoval(nativeID)
+	}
+	if err := f.verifyInstanceAbsence(ctx, id, resources.NativeCustodyUnknown(id), slot != 0); err != nil {
+		return err
+	}
+	if err := resources.settleResidentRemoval(id, home, false, false); err != nil {
+		return err
+	}
+	if slot != 0 {
+		f.releaseNetworkIndex(nativeID, slot)
+	}
+	return nil
+}
+
+// A fenced check requires the caller to hold the resident guard. A passive
+// proof may observe a dead helper slot, but settlement cannot recycle it.
+func (f *Firecracker) verifyInstanceAbsence(ctx context.Context, id string, fenced, retiring bool) error {
+	if fenced {
+		st, _, err := f.proveFencedRunEnded(ctx, id, f.resolveRunBinding(id).nativeID)
+		if err != nil {
+			return err
+		}
+		if retiring && st.Slot != 0 {
+			return errIndeterminateCustody
+		}
+	} else {
+		run, tracked, err := f.w.resources.residentIdentityContext(ctx, id, f.w.config.Home)
+		if err != nil {
+			return err
+		}
+		if tracked && acceptedRunState(run) != "run-ended" {
+			return errors.New("accepted run absence unproven")
+		}
+		nativeID := f.resolveRunBinding(id).nativeID
+		if driver, ok := f.driver.(fcCustodyDriver); ok {
+			st, err := driver.Status(ctx, nativeID)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			if err != nil || st.Alive || retiring && st.Slot != 0 {
+				return errors.New("Firecracker VM absence unproven")
+			}
+		} else if retiring {
+			return errIndeterminateCustody
+		} else if _, alive, err := f.driver.Alive(nativeID); err != nil || alive {
 			return errors.New("Firecracker VM absence unproven")
 		}
-	} else if _, alive, err := f.driver.Alive(nativeID); err != nil || alive {
-		return errors.New("Firecracker VM absence unproven")
 	}
 	if err := f.proveNoVMResidue(id); err != nil {
 		return err

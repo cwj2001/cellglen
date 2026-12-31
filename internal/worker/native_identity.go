@@ -314,13 +314,23 @@ func (n *NodeResources) beginNativeRetirement(ctx context.Context, sid, home str
 			return err
 		}
 	}
-	return n.transitionNative(ctx, o, nativeRetiring)
+	return n.transitionNative(ctx, o, nativeRetiring, nil)
 }
 
-func (n *NodeResources) transitionNative(ctx context.Context, o nativeOwner, state string) error {
+func (n *NodeResources) transitionNative(ctx context.Context, o nativeOwner, state string, adopted *recoveryResident) error {
 	next := o.withState(state)
 	var written bool
 	err := n.batcher.Do(ctx, n.db, func(tx *sql.Tx) error {
+		if r := adopted; r != nil {
+			// Settle the exact verified takeover, not a later replacement or a
+			// full charge promoted by a custody fence.
+			if err := requireResidentUpdate(tx.Exec(`UPDATE resident SET charged=0
+				WHERE sid=? AND owner=? AND phase='resident' AND reason='' AND charged=?
+				AND pid=? AND start_ticks=? AND uid=? AND exe_dev=? AND exe_ino=?`,
+				o.sid(), o.Home, r.charged, r.birth.PID, r.birth.StartTicks, r.birth.UID, r.exe.device, r.exe.inode)); err != nil {
+				return err
+			}
+		}
 		err := changeNative(tx, o, next)
 		written = err == nil
 		return err
@@ -330,6 +340,11 @@ func (n *NodeResources) transitionNative(ctx context.Context, o nativeOwner, sta
 	defer n.mu.Unlock()
 	if err == nil {
 		n.publishNativeLocked(o, next)
+		if adopted != nil && !n.nativeCustodyFencedLocked(o.sid()) {
+			n.committed -= adopted.charged
+			n.publishCapacityLocked()
+			n.drainLocked()
+		}
 	} else if ctx.Err() == nil || written {
 		n.latchLedgerErrLocked(err)
 		n.publishCapacityLocked()

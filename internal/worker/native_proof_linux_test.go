@@ -26,7 +26,7 @@ func (r nativeUIDReader) validate(run RunIdentity, executable string) (executabl
 
 func TestLiveNativeAliasContradictionPrecedesWitnessAndPager(t *testing.T) {
 	for _, state := range []string{nativeClaiming, nativeClaimed} {
-		for _, fault := range []string{"pid", "ticks", "uid", "device", "inode", "slot", "unwitnessed"} {
+		for _, fault := range []string{"pid", "ticks", "uid", "device", "inode", "slot", "transport", "unwitnessed"} {
 			t.Run(state+"/"+fault, func(t *testing.T) {
 				ctx := t.Context()
 				f, d, g := nativeStandbyFixture(t, MeasuredHeadroom)
@@ -49,6 +49,8 @@ func TestLiveNativeAliasContradictionPrecedesWitnessAndPager(t *testing.T) {
 					_, err = f.w.resources.db.Exec("UPDATE resident SET exe_ino=exe_ino+1")
 				case "slot":
 					d.entries[0].Slot++
+				case "transport":
+					d.entries[0].Namespace = "cgvm-7"
 				}
 				fcMust(t, err)
 				f = restartNativeEngine(t, f)
@@ -74,7 +76,7 @@ func TestLiveNativeAliasContradictionPrecedesWitnessAndPager(t *testing.T) {
 
 func TestNativeContradictionBlocksRuntimeDispatch(t *testing.T) {
 	for _, path := range []string{"status", "inventory", "remove", "rewind"} {
-		for _, fault := range []string{"birth", "slot", "executable"} {
+		for _, fault := range []string{"birth", "slot", "executable", "transport"} {
 			t.Run(path+"/"+fault, func(t *testing.T) {
 				f, d, g := nativeStandbyFixture(t, Guaranteed)
 				n, ctx := f.w.resources, t.Context()
@@ -88,6 +90,9 @@ func TestNativeContradictionBlocksRuntimeDispatch(t *testing.T) {
 				case "slot":
 					d.entries[0].Slot++
 					d.status.Slot++
+				case "transport":
+					d.status.AirGapped = false
+					d.entries[0].Namespace = "cgvm-7"
 				case "executable":
 					_, err = n.db.Exec("UPDATE resident SET exe_ino=77")
 					fcMust(t, err)
@@ -126,6 +131,131 @@ func TestNativeContradictionBlocksRuntimeDispatch(t *testing.T) {
 			})
 		}
 	}
+}
+
+type delayedBirthReader struct {
+	resourceReader
+	entered, resume chan struct{}
+}
+
+func (r *delayedBirthReader) validate(run RunIdentity, executable string) (executableIdentity, error) {
+	select {
+	case <-r.entered:
+		return r.resourceReader.validate(run, executable)
+	default:
+		close(r.entered)
+		<-r.resume
+		return executableIdentity{}, errNativeProcessExited
+	}
+}
+
+func TestPassiveNativeProofDiscardsStaleContradiction(t *testing.T) {
+	for _, probe := range []string{"status", "inventory"} {
+		for _, change := range []string{"removed", "replaced", "still-live"} {
+			t.Run(probe+"/"+change, func(t *testing.T) {
+				f, d, g := nativeStandbyFixture(t, Guaranteed)
+				n, ctx := f.w.resources, t.Context()
+				take, err := f.ClaimStandby(ctx, testStandbyID, testLogicalSID, g, testStandbyBirth)
+				fcMust(t, err)
+				fcMust(t, take.Finish(true, true))
+				i := core.Instance{ID: testLogicalSID}
+				// Pause after the helper and ledger reads, then report a lost
+				// process. Only the first validation is delayed.
+				reader := &delayedBirthReader{n.reader, make(chan struct{}), make(chan struct{})}
+				n.reader = reader
+				done := make(chan error, 1)
+				go func() {
+					var err error
+					if probe == "status" {
+						_, err = f.IsRunning(ctx, i)
+					} else {
+						_, err = f.RunningIDs(ctx)
+					}
+					done <- err
+				}()
+				select {
+				case err := <-done:
+					t.Fatalf("observation skipped birth validation: %v", err)
+				case <-reader.entered:
+				}
+				func() {
+					defer close(reader.resume)
+					switch change {
+					case "removed":
+						fcMust(t, f.Remove(ctx, i))
+					case "replaced":
+						network, err := f.readNetwork(i.ID)
+						fcMust(t, err)
+						st := d.status
+						fcMust(t, f.removeVM(ctx, i, &network))
+						lease := reserveReplacement(t, f, g)
+						fcMust(t, lease.BeginNative())
+						birth := testStandbyBirth
+						birth.StartTicks++
+						st.Run.StartTicks = birth.StartTicks
+						d.status = st
+						fcMust(t, lease.Register(birth, f.w.config.Firecracker))
+						fcMust(t, lease.Finish(true, true))
+					}
+				}()
+				err = <-done
+				if IsIndeterminateCustody(err) || n.NativeCustodyUnknown(i.ID) || n.ledgerErr != nil || !n.AdmissionWithDisk(1, 1, 1, 1).Accepting {
+					t.Fatalf("stale observation fenced current custody or the ledger: %v, %v", err, n.ledgerErr)
+				}
+				if change == "removed" {
+					assertNativeState(t, n, "", "")
+				} else if running, err := f.IsRunning(ctx, i); err != nil || !running {
+					t.Fatalf("current birth not usable: running=%v err=%v", running, err)
+				}
+			})
+		}
+	}
+}
+
+func TestStoppedAliasRequiresMatchingTransport(t *testing.T) {
+	f, d, g := nativeStandbyFixture(t, Guaranteed)
+	ctx := t.Context()
+	take, err := f.ClaimStandby(ctx, testStandbyID, testLogicalSID, g, testStandbyBirth)
+	fcMust(t, err)
+	fcMust(t, take.Finish(true, true))
+	d.status.Alive, d.status.AirGapped = false, false
+	err = f.Remove(ctx, core.Instance{ID: testLogicalSID})
+	if !IsIndeterminateCustody(err) || d.kills != 0 || !f.w.resources.NativeCustodyUnknown(testLogicalSID) {
+		t.Fatalf("stopped networked slot accepted as no-NIC: kills=%d err=%v", d.kills, err)
+	}
+	assertNativeState(t, f.w.resources, testLogicalSID, nativeClaimed)
+}
+
+type cancelledReplacementDriver struct {
+	*fcRewindDriver
+	cancel context.CancelFunc
+}
+
+func (d *cancelledReplacementDriver) Status(ctx context.Context, id string) (firecracker.Status, error) {
+	if d.stopped != 0 && d.cancel != nil {
+		d.cancel()
+		d.cancel = nil
+		return firecracker.Status{}, ctx.Err()
+	}
+	return d.fcCycleDriver.Status(ctx, id)
+}
+
+func TestAliasedRewindCancellationDuringReplacementProof(t *testing.T) {
+	f, d, i, snap, network := fcRewindFixture(t, true)
+	bindTestAlias(t, f, i.ID, testStandbyID)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	n := f.w.resources
+	f.driver = &cancelledReplacementDriver{d, func() {
+		requireLedgerResident(t, n, i.ID, "reserved", int64(i.MemoryMB)<<20, "")
+		cancel()
+	}}
+	err := f.RestoreStepInPlace(ctx, i, core.Storage{}, snap)
+	if !errors.Is(err, context.Canceled) || IsIndeterminateCustody(err) || n.NativeCustodyUnknown(i.ID) {
+		t.Fatalf("cancelled observation became a custody loss: %v", err)
+	}
+	d.checkRollback(t, f, i, network, err)
+	assertAliasedRewindRemoved(t, f, d, i.ID, testStandbyID, network.Index)
 }
 
 func TestAliasedRestoreStepRejectsForeignBirthBeforeStop(t *testing.T) {

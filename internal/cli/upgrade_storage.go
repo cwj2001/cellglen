@@ -119,6 +119,29 @@ func (d upgradeDeployment) inspect(ctx context.Context, check *upgradeCheck) {
 			}
 			if version != 0 && version != 8 {
 				check.note("blocker", fmt.Sprintf("agent.sqlite user_version %d is unsupported (expected 0 or 8)", version))
+				return nil
+			}
+			// Older journals may omit authority. If present, the key alone
+			// retains custody, even if its value or physical path is missing.
+			var authorityType string
+			err := tx.QueryRowContext(ctx, `SELECT type FROM sqlite_master
+				WHERE name='authority' COLLATE NOCASE AND type IN ('table','view')`).Scan(&authorityType)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if authorityType != "table" {
+				return errors.New("agent authority is not a table")
+			}
+			var retained bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM authority
+				WHERE key GLOB 'volume-stage-owner:*')`).Scan(&retained); err != nil {
+				return err
+			}
+			if retained {
+				check.note("blocker", "agent.sqlite has retained physical volume staging custody; settle it with the current binary before downgrade")
 			}
 			return nil
 		})

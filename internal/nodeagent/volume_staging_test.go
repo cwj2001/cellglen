@@ -2,8 +2,10 @@ package nodeagent
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +21,7 @@ const aliasedVolumeNativeID = "sb-325258356c47469aac8d8265ca0a210d"
 type aliasedVolumeEngine struct {
 	*liveTestEngine
 	logical, native string
+	retireOnRemove  bool
 	guarded         func(context.Context, core.Instance) error
 }
 
@@ -40,6 +43,16 @@ func (e *aliasedVolumeEngine) AttachLiveVolume(ctx context.Context, i core.Insta
 		return errors.New("volume image outside sandbox staging tree")
 	}
 	return e.liveTestEngine.AttachLiveVolume(ctx, i, d)
+}
+
+func (e *aliasedVolumeEngine) Remove(ctx context.Context, i core.Instance) error {
+	if err := e.liveTestEngine.Remove(ctx, i); err != nil {
+		return err
+	}
+	if e.retireOnRemove && i.ID == e.logical {
+		e.native = ""
+	}
+	return nil
 }
 
 func (e *aliasedVolumeEngine) RemoveFenced(ctx context.Context, i core.Instance) error {
@@ -112,6 +125,61 @@ func TestAliasedLiveVolumeRecoversAlongsideLogicalBootStage(t *testing.T) {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("remove left a stage directory: %s: %v", path, err)
 		}
+	}
+}
+
+func TestAliasedLiveVolumeHibernateResumeRetainsStageClaimAfterStop(t *testing.T) {
+	ctx := t.Context()
+	h, e, _, catalog, svc := aliasedVolumeHarness(t)
+	i, err := svc.Create(ctx, h.request())
+	mustOK(t, err)
+	e.logical, e.native = i.ID, aliasedVolumeNativeID
+	e.retireOnRemove = true
+	d := attachAliasedTestVolume(t, h.agent, e, catalog, i.ID)
+	if d.ReadOnly || filepath.Base(filepath.Dir(d.HostPath)) != aliasedVolumeNativeID {
+		t.Fatalf("expected a writable physical stage: %+v", d)
+	}
+	const dirty = "written before hibernate"
+	writeVolumeMarker(t, d.HostPath, dirty)
+
+	hibernated, err := h.agent.Suspend(ctx, i.ID, "hibernate", "hibernate")
+	mustOK(t, err)
+	sameSuspensionIdentity(t, i, hibernated, "hibernated")
+	if e.LiveVolumeStageID(i.ID) != i.ID {
+		t.Fatal("hibernate did not retire the native alias")
+	}
+	lease, err := catalog.GetAttachment(ctx, "work", i.ID)
+	mustOK(t, err)
+	if lease.State != volumes.AttachmentStateSuspendedBound || lease.FenceToken != d.FenceToken {
+		t.Fatalf("hibernate did not keep the suspended fence: %+v", lease)
+	}
+	mustOK(t, h.agent.Close())
+	h.stop()
+	startRemoteSuspensionHarness(t, h, e, true)
+
+	resumed, err := h.agent.Resume(ctx, i.ID, "resume")
+	mustOK(t, err)
+	sameSuspensionIdentity(t, i, resumed, "running")
+	if e.restores != 1 || len(e.drives) != 1 || e.drives[0].HostPath != d.HostPath || e.drives[0].FenceToken != d.FenceToken {
+		t.Fatalf("resume did not restore the same fenced physical path: %+v", e.drives)
+	}
+	checkVolumeMarker(t, d.HostPath, dirty)
+	const running = "written after resume"
+	writeVolumeMarker(t, d.HostPath, running)
+	mustOK(t, h.agent.Close())
+	h.stop()
+	checkVolumeMarker(t, d.HostPath, running)
+
+	u := url.URL{Scheme: "file", Path: filepath.Join(h.cfg.StateDir, "agent.sqlite")}
+	db, err := sql.Open("sqlite3", u.String()+"?mode=ro&immutable=1")
+	mustOK(t, err)
+	defer db.Close()
+	var raw string
+	mustOK(t, db.QueryRowContext(ctx, `SELECT value FROM authority WHERE key=?`, "volume-stage-owner:"+aliasedVolumeNativeID).Scan(&raw))
+	claim, err := decodeVolumeStageClaim(aliasedVolumeNativeID, raw)
+	mustOK(t, err)
+	if claim.SandboxID != i.ID || len(claim.Fences) != 1 || claim.Fences["work"] != d.FenceToken {
+		t.Fatalf("clean stop did not retain the exact physical stage claim: %+v", claim)
 	}
 }
 

@@ -34,7 +34,7 @@ func TestNativeStartupRecoveryMatrix(t *testing.T) {
 				n, ctx := f.w.resources, t.Context()
 				switch state {
 				case nativeFilling:
-					fcMust(t, n.transitionNative(ctx, n.nativeFor(testStandbyID), nativeFilling))
+					fcMust(t, n.transitionNative(ctx, n.nativeFor(testStandbyID), nativeFilling, nil))
 				case nativeStandby:
 				default:
 					take, err := f.ClaimStandby(ctx, testStandbyID, testLogicalSID, g, testStandbyBirth)
@@ -143,6 +143,62 @@ func TestRecoverClaimingRequiresDispositionAndJournalEvidence(t *testing.T) {
 	}
 }
 
+func TestWitnessedTakeoverSettlesOnlyVerifiedMeasuredForecast(t *testing.T) {
+	for _, scenario := range []string{"verified", "unwitnessed", "absent", "commit-fails"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			f, d, g := nativeStandbyFixture(t, MeasuredHeadroom)
+			_, err := f.ClaimStandby(ctx, testStandbyID, testLogicalSID, g, testStandbyBirth)
+			fcMust(t, err)
+			entries := d.entries
+			if scenario == "absent" {
+				d.entries = nil
+			}
+			f = restartNativeEngine(t, f)
+			n := f.w.resources
+			const forecast = 256 << 20
+			check := func(want int64) {
+				t.Helper()
+				requireLedgerResident(t, n, testLogicalSID, "resident", want, "")
+				if n.committed != want || n.capacitySnapshot.Load().committed != want {
+					t.Fatalf("ledger charge %d, accounting %d, published %d", want, n.committed, n.capacitySnapshot.Load().committed)
+				}
+			}
+			check(forecast)
+			if scenario == "commit-fails" {
+				_, err := n.db.Exec(`CREATE TEMP TRIGGER refuse_adoption BEFORE UPDATE OF charged ON resident
+					WHEN NEW.charged=0 BEGIN SELECT RAISE(ABORT,'adoption failed'); END`)
+				fcMust(t, err)
+			}
+			adopt := func(witnessed bool) error {
+				_, err := f.RecoverNativeRuns(ctx, func(context.Context, string) (NativeOperationEvidence, error) {
+					return NativeOperationEvidence{Pending: true, Witnessed: witnessed}, nil
+				})
+				return err
+			}
+			err = adopt(scenario != "unwitnessed")
+			if scenario == "commit-fails" {
+				if err == nil {
+					t.Fatal("failed forecast release acknowledged adoption")
+				}
+				assertNativeState(t, n, testLogicalSID, nativeClaiming)
+				check(forecast)
+				return
+			}
+			fcMust(t, err)
+			if scenario != "verified" {
+				check(forecast)
+				d.entries = entries
+				fcMust(t, adopt(true))
+			}
+			assertNativeState(t, n, testLogicalSID, nativeClaimed)
+			check(0)
+			fcMust(t, adopt(true))
+			check(0)
+		})
+	}
+}
+
 func startAliasedRewind(t *testing.T) (*Firecracker, *nativeInventoryDriver, StandbyGeometry) {
 	t.Helper()
 	f, d, g := nativeStandbyFixture(t, Guaranteed)
@@ -194,7 +250,7 @@ func TestRewindStartupRequiresVerifiedRegisteredReplacement(t *testing.T) {
 				assertNativeState(t, c.node, testLogicalSID, nativeClaimed)
 				// Model recovery of a retained pair with a registered birth. The
 				// ordinary Register transaction cannot publish only one of them.
-				fcMust(t, c.node.transitionNative(t.Context(), c.node.nativeFor(testLogicalSID), nativeRewinding))
+				fcMust(t, c.node.transitionNative(t.Context(), c.node.nativeFor(testLogicalSID), nativeRewinding, nil))
 			}
 			if stage != "reserved" {
 				d.entries = []firecracker.ListEntry{{ID: testStandbyID, Slot: fcFencedSlot, Run: firecracker.RunIdentity{PID: int(birth.PID), StartTicks: birth.StartTicks}, Alive: true}}

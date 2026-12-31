@@ -31,6 +31,7 @@ type nativeDisposition struct {
 type recoveryResident struct {
 	found         bool
 	phase, reason string
+	charged       int64
 	birth         RunIdentity
 	exe           executableIdentity
 }
@@ -38,8 +39,8 @@ type recoveryResident struct {
 func (n *NodeResources) recoveryResident(ctx context.Context, o nativeOwner) (recoveryResident, error) {
 	var r recoveryResident
 	var home string
-	err := n.readHandle().QueryRowContext(ctx, `SELECT owner,phase,reason,pid,start_ticks,uid,exe_dev,exe_ino FROM resident WHERE sid=?`, o.sid()).
-		Scan(&home, &r.phase, &r.reason, &r.birth.PID, &r.birth.StartTicks, &r.birth.UID, &r.exe.device, &r.exe.inode)
+	err := n.readHandle().QueryRowContext(ctx, `SELECT owner,phase,reason,charged,pid,start_ticks,uid,exe_dev,exe_ino FROM resident WHERE sid=?`, o.sid()).
+		Scan(&home, &r.phase, &r.reason, &r.charged, &r.birth.PID, &r.birth.StartTicks, &r.birth.UID, &r.exe.device, &r.exe.inode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r, nil
 	}
@@ -53,9 +54,9 @@ func (n *NodeResources) recoveryResident(ctx context.Context, o nativeOwner) (re
 	return r, nil
 }
 
-func (r recoveryResident) matches(entry firecracker.ListEntry) bool {
+func (r recoveryResident) matches(run firecracker.RunIdentity) bool {
 	return r.found && r.birth.PID > 1 && r.birth.StartTicks != 0 &&
-		entry.Run == (firecracker.RunIdentity{PID: int(r.birth.PID), StartTicks: r.birth.StartTicks})
+		run == (firecracker.RunIdentity{PID: int(r.birth.PID), StartTicks: r.birth.StartTicks})
 }
 
 // RecoverNativeRuns runs under exclusive startup, on every boot. Work from the
@@ -128,9 +129,7 @@ func (f *Firecracker) RecoverNativeRuns(ctx context.Context, evidence func(conte
 			// A witness authenticates the launch operation, never the current
 			// slot occupant. Fence contradictions before consulting disposition
 			// or permitting normal witness adoption (including on reboot).
-			if entry.Alive && !f.verifiedLiveNative(ctx, o, r, entry) ||
-				!entry.Alive && (entry.Run.PID != 0 && !r.matches(entry) ||
-					r.birth.PID != 0 && acceptedRunState(r.birth) != "run-ended") {
+			if !f.verifiedAliasStatus(ctx, o, r, inventoryStatus(entry)) {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
@@ -144,17 +143,25 @@ func (f *Firecracker) RecoverNativeRuns(ctx context.Context, evidence func(conte
 				continue
 			}
 			var disposition nativeDisposition
-			if hook, ok := driver.(nativeDispositionDriver); ok && r.matches(entry) {
+			if hook, ok := driver.(nativeDispositionDriver); ok && r.matches(entry.Run) {
 				disposition, err = hook.NativeDisposition(ctx, entry)
 				if err != nil {
 					return nil, err
 				}
 			}
-			if o.State == nativeClaiming && op.Witnessed {
-				if err := n.transitionNative(ctx, o, nativeClaimed); err != nil {
-					return nil, err
+			if op.Witnessed {
+				// A witness repairs the binding even when a reboot ended the
+				// execution. Only a verified live birth earns the forecast back.
+				var adopted *recoveryResident
+				if entry.Alive && n.cfg.MemoryPolicy == MeasuredHeadroom && r.phase == "resident" && r.reason == "" && r.charged > 0 {
+					adopted = &r
 				}
-				continue // Normal agent witness recovery still verifies the execution.
+				if o.State == nativeClaiming || adopted != nil {
+					if err := n.transitionNative(ctx, o, nativeClaimed, adopted); err != nil {
+						return nil, err
+					}
+				}
+				continue
 			}
 			if o.State == nativeClaimed || op.Pending || op.RewindPending || disposition.ExecutionStarted || disposition.StandbyState != "prepared" {
 				if o.State == nativeClaiming {
@@ -165,7 +172,7 @@ func (f *Firecracker) RecoverNativeRuns(ctx context.Context, evidence func(conte
 		case nativeRewinding:
 			protected[sid] = true
 			if f.verifiedReplacement(ctx, o, r, entry) {
-				if err := n.transitionNative(ctx, o, nativeClaimed); err != nil {
+				if err := n.transitionNative(ctx, o, nativeClaimed, nil); err != nil {
 					return nil, err
 				}
 				continue
@@ -190,15 +197,15 @@ func (f *Firecracker) RecoverNativeRuns(ctx context.Context, evidence func(conte
 
 func (f *Firecracker) verifiedReplacement(ctx context.Context, o nativeOwner, r recoveryResident, entry firecracker.ListEntry) bool {
 	registered := r.phase == "native-starting" && r.reason == startupCustodyPendingReason || r.phase == "resident" && r.reason == ""
-	return registered && f.verifiedLiveNative(ctx, o, r, entry)
+	return registered && f.verifiedLiveNative(ctx, o, r, inventoryStatus(entry))
 }
 
 func (f *Firecracker) reapNativeOwner(ctx context.Context, o nativeOwner, r recoveryResident, entry firecracker.ListEntry) error {
 	n, sid := f.w.resources, o.sid()
 	if entry.ID != "" {
 		network, err := f.readNetwork(sid)
-		if err != nil && !errors.Is(err, os.ErrNotExist) || err == nil && network.Index != entry.Slot ||
-			(entry.Alive || r.birth.PID != 0 && entry.Run.PID != 0) && !r.matches(entry) {
+		if err != nil && !errors.Is(err, os.ErrNotExist) || err == nil && (network.Index != entry.Slot || network.Vsock != (entry.Namespace == "")) ||
+			(entry.Alive || r.birth.PID != 0 && entry.Run.PID != 0) && !r.matches(entry.Run) {
 			return f.retainRecoveryFence(ctx, o, r)
 		}
 	}

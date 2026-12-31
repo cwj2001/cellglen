@@ -326,6 +326,9 @@ func (a *Agent) reconcileWitness(ctx context.Context, q command, w completionWit
 	if ctx.Err() != nil {
 		return "request_cancelled"
 	}
+	if q.Operation == "remove" && a.confirmInstanceAbsent(ctx, w.Entity) != nil {
+		return "resource_release_unconfirmed"
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	var captured *capturedCheckpoint
@@ -427,11 +430,7 @@ func (a *Agent) reconcileWitness(ctx context.Context, q command, w completionWit
 		a.scheduleExpiry(w.Entity, w.ExpiresAt)
 	}
 	if q.Operation == "remove" {
-		if a.resources.ConfirmAbsent(w.Entity, a.entityHome(w.Entity)) != nil {
-			return "resource_release_unconfirmed"
-		}
 		a.releaseAdmission(w.Entity, "instance")
-
 	}
 	if q.Operation == "removeSnapshot" {
 		if a.resources.ConfirmCacheAbsent("snapshot:"+w.Entity, a.entityHome(w.Entity)) != nil {

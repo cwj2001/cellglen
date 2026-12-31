@@ -1502,7 +1502,14 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	_, netErr := os.Lstat(f.netPath(i.ID))
 	// A fresh, locally absent ID still goes through exclusive slot reservation
 	// and the root helper's custody checks. Recovery must also prove UFFD custody.
-	if snap != nil || cont != nil || !os.IsNotExist(vmErr) || !os.IsNotExist(netErr) {
+	if replacement.State == nativeRewinding {
+		// The source is gone and this claim excludes other starts. A cancelled
+		// read is still pre-effect: Finish drops the reservation and the
+		// bounded rollback above independently proves and cleans the slot.
+		if _, _, err = f.aliasStatus(ctx, runBinding{nativeID, i.ID}, retained, true); err != nil {
+			return
+		}
+	} else if snap != nil || cont != nil || !os.IsNotExist(vmErr) || !os.IsNotExist(netErr) {
 		var alive bool
 		alive, err = f.IsRunning(ctx, i)
 		if err != nil {
@@ -1969,7 +1976,7 @@ func (f *Firecracker) IsRunning(ctx context.Context, i core.Instance) (bool, err
 	var st firecracker.Status
 	var err error
 	if b.nativeID != b.resourceSID {
-		st, _, err = f.aliasStatus(ctx, b, nil)
+		st, _, err = f.aliasStatus(ctx, b, nil, false)
 	} else if driver, ok := f.driver.(fcCustodyDriver); ok {
 		st, err = driver.Status(ctx, b.nativeID)
 	} else {
@@ -2007,15 +2014,18 @@ func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
 			}
 			if b.nativeID != sid {
 				o := resources.nativeFor(sid)
+				if o.NativeID != entry.ID || o.LogicalSID != sid {
+					return nil, errNativeObservationChanged
+				}
 				r, receiptErr := resources.recoveryResident(ctx, o)
 				if receiptErr != nil {
 					return nil, receiptErr
 				}
-				if !f.verifiedLiveNative(ctx, o, r, entry) {
-					if ctx.Err() != nil {
-						return nil, ctx.Err()
+				st := inventoryStatus(entry)
+				if !f.verifiedLiveNative(ctx, o, r, st) {
+					if proofErr := f.fenceObservedAlias(ctx, o, r, st); !IsIndeterminateCustody(proofErr) {
+						return nil, proofErr
 					}
-					_ = resources.markNativeCustodyUnknown(sid, errNativeBinding)
 					out[sid] = true
 					continue // In particular never issue an orphan pager kill.
 				}
@@ -2032,14 +2042,10 @@ func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
 						err = errors.Join(err, fenceErr)
 						continue
 					}
-					_, tracked, receiptErr := resources.ResidentRunIdentity(ctx, sid, f.Config().Home)
-					if receiptErr != nil || !tracked {
-						err = errors.Join(err, fenceErr, receiptErr)
+					if proofErr := f.fenceOrphanRun(ctx, b, entry, fenceErr); proofErr != nil {
+						err = errors.Join(err, fenceErr, proofErr)
 						continue
 					}
-					// The resource authority also reports any persistence
-					// failure independently to admission.
-					_ = resources.markNativeCustodyUnknown(sid, fenceErr)
 				}
 			}
 			out[sid] = true
@@ -2051,7 +2057,7 @@ func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
 	for _, id := range ids {
 		b := f.resolveRunBinding(id)
 		if b.nativeID != b.resourceSID {
-			st, _, err := f.aliasStatus(ctx, b, nil)
+			st, _, err := f.aliasStatus(ctx, b, nil, false)
 			if err != nil || !st.Alive {
 				return nil, errors.Join(errIndeterminateCustody, err)
 			}
@@ -2084,9 +2090,11 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 		return errIndeterminateCustody
 	}
 	if b.nativeID != b.resourceSID {
-		st, r, err := f.aliasStatus(ctx, b, retained)
+		st, r, err := f.aliasStatus(ctx, b, retained, true)
 		if err != nil {
-			return err
+			// No source retirement has been proven. In particular, a failed
+			// observation cannot authorize the deferred rewind rollback.
+			return errors.Join(errIndeterminateCustody, err)
 		}
 		if retained != nil && !st.Alive && !r.found {
 			// A retry after source settlement has no birth left to stop.

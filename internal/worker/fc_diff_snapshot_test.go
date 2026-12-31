@@ -1196,6 +1196,7 @@ type fcCycleDriver struct {
 	stdin                io.WriteCloser
 	run                  fcRun
 	slot                 int
+	airGapped            bool
 	input                fcSnapshot
 	state, lastType      string
 	ram                  []byte
@@ -1205,7 +1206,7 @@ type fcCycleDriver struct {
 }
 
 func (d *fcCycleDriver) Restore(_ context.Context, _ string, s fcSnapshot, _ string, network fcNetwork, _ RuntimeCPUPlacement) (fcRun, error) {
-	d.slot = network.Index
+	d.slot, d.airGapped = network.Index, network.Vsock
 	if d.restoreErr != nil {
 		return fcRun{}, d.restoreErr
 	}
@@ -1240,7 +1241,7 @@ func (d *fcCycleDriver) Status(ctx context.Context, _ string) (firecracker.Statu
 	if d.process == nil {
 		return firecracker.Status{}, ctx.Err()
 	}
-	return firecracker.Status{Run: firecracker.RunIdentity(d.run), Alive: true, Slot: d.slot}, d.aliveErr
+	return firecracker.Status{Run: firecracker.RunIdentity(d.run), Alive: true, Slot: d.slot, AirGapped: d.airGapped}, d.aliveErr
 }
 
 func (d *fcCycleDriver) Alive(string) (fcRun, bool, error) {

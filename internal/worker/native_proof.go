@@ -8,27 +8,30 @@ import (
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
-// The network record names the physical slot; its inverse must not already
-// name someone else. Neither a cached slot nor the helper's ID alone proves
-// ownership of the monitor that currently occupies it.
-func (f *Firecracker) matchesNativeSlot(o nativeOwner, slot int) bool {
+// The helper reports transport explicitly in status and by the presence of a
+// network namespace in list. An empty slot is not an air-gapped slot.
+func inventoryStatus(e firecracker.ListEntry) firecracker.Status {
+	return firecracker.Status{Run: e.Run, Slot: e.Slot, Alive: e.Alive, AirGapped: e.Slot != 0 && e.Namespace == "", UFFD: e.UFFD, Pager: e.Pager}
+}
+
+func (f *Firecracker) matchesNativeSlot(o nativeOwner, st firecracker.Status) bool {
 	network, err := f.readNetwork(o.sid())
-	if err != nil || network.Index != slot {
+	if err != nil || network.Index != st.Slot || network.Vsock != st.AirGapped {
 		return false
 	}
 	f.netMu.RLock()
-	cached, owner := f.netByID[o.NativeID], f.netUsed[slot]
+	cached, owner := f.netByID[o.NativeID], f.netUsed[st.Slot]
 	f.netMu.RUnlock()
-	return (cached == 0 || cached == slot) && (owner == "" || owner == o.NativeID)
+	return (cached == 0 || cached == st.Slot) && (owner == "" || owner == o.NativeID)
 }
 
 // Use the same proof for an inventory entry and a targeted status reply. The
 // helper authenticates slot and process birth, while the resource reader checks
 // UID, executable and (if enrolled) membership in the original pinned group.
-func (f *Firecracker) verifiedLiveNative(ctx context.Context, o nativeOwner, r recoveryResident, entry firecracker.ListEntry) bool {
+func (f *Firecracker) verifiedLiveNative(ctx context.Context, o nativeOwner, r recoveryResident, st firecracker.Status) bool {
 	n := f.w.resources
-	if !entry.Alive || entry.ID != o.NativeID || !r.matches(entry) || r.phase == "reserved" || r.exe.inode == 0 ||
-		n.NativeCustodyUnknown(o.sid()) || n.RebootRetiredUnknownCustody(o.sid()) || !f.matchesNativeSlot(o, entry.Slot) {
+	if !st.Alive || !r.matches(st.Run) || r.phase == "reserved" || r.exe.inode == 0 ||
+		n.NativeCustodyUnknown(o.sid()) || n.RebootRetiredUnknownCustody(o.sid()) || !f.matchesNativeSlot(o, st) {
 		return false
 	}
 	var group *RuntimeCPURun
@@ -55,21 +58,96 @@ func (f *Firecracker) verifiedStoppedAlias(o nativeOwner, r recoveryResident, st
 		return st == (firecracker.Status{})
 	}
 	if st.Slot < 1 || st.Slot > 32767 || st.Run.PID < 0 || st.Run.PID == 1 || (st.Run.PID == 0) != (st.Run.StartTicks == 0) ||
-		r.birth.PID != 0 && st.Run != (firecracker.RunIdentity{PID: int(r.birth.PID), StartTicks: r.birth.StartTicks}) {
+		r.birth.PID != 0 && !r.matches(st.Run) {
 		return false
 	}
-	if f.matchesNativeSlot(o, st.Slot) {
+	if f.matchesNativeSlot(o, st) {
 		return true
 	}
 	// A previous removal can have unlinked the record before its final
-	// durability barrier. A vanished record never authenticates a live VM.
+	// barrier. A networked slot still needs its original net-down record.
 	_, err := os.Lstat(f.netPathByNativeID(o.NativeID))
-	return o.State == nativeRetiring && errors.Is(err, os.ErrNotExist)
+	return st.AirGapped && o.State == nativeRetiring && errors.Is(err, os.ErrNotExist)
 }
 
-// Call with the removal exclusion for destructive dispatch. A refused proof
-// must also prevent the deferred startup rollback from issuing a slot kill.
-func (f *Firecracker) aliasStatus(ctx context.Context, b runBinding, retained *fcNetwork) (firecracker.Status, recoveryResident, error) {
+func (f *Firecracker) verifiedAliasStatus(ctx context.Context, o nativeOwner, r recoveryResident, st firecracker.Status) bool {
+	if st.Alive {
+		return f.verifiedLiveNative(ctx, o, r, st)
+	}
+	return f.verifiedStoppedAlias(o, r, st)
+}
+
+var errNativeObservationChanged = errors.New("native observation changed during proof")
+
+// Passive reads may straddle an entire removal or same-ID rewind. Only a
+// contradiction reproduced under exclusion can fence the current resident.
+// No ledger or helper I/O runs under the node mutex.
+func (f *Firecracker) fenceObservedAlias(ctx context.Context, o nativeOwner, r recoveryResident, observed firecracker.Status) error {
+	n, sid := f.w.resources, o.sid()
+	if !r.found || n.beginResidentProof(sid) != nil {
+		return errNativeObservationChanged
+	}
+	defer n.endResidentRemoval(sid)
+	if n.nativeFor(sid) != o {
+		return errNativeObservationChanged
+	}
+	current, err := n.recoveryResident(ctx, o)
+	if err != nil {
+		return err
+	}
+	if current != r {
+		return errNativeObservationChanged
+	}
+	st, err := f.driver.(fcStatusDriver).Status(ctx, o.NativeID)
+	if err != nil {
+		return err
+	}
+	if st.Run != observed.Run || st.Slot != observed.Slot || st.Alive != observed.Alive || st.AirGapped != observed.AirGapped {
+		return errNativeObservationChanged
+	}
+	if f.verifiedAliasStatus(ctx, o, current, st) {
+		return errNativeObservationChanged
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return errors.Join(errIndeterminateCustody, n.markNativeCustodyUnknown(sid, errNativeBinding))
+}
+
+// A failed exact-run pager kill is also a passive inventory observation. It
+// may refer to a retired run even when the SID now owns another resident.
+func (f *Firecracker) fenceOrphanRun(ctx context.Context, b runBinding, entry firecracker.ListEntry, cause error) error {
+	n := f.w.resources
+	if err := n.beginResidentProof(b.resourceSID); err != nil {
+		return errNativeObservationChanged
+	}
+	defer n.endResidentRemoval(b.resourceSID)
+	if f.resolveRunBinding(b.resourceSID) != b {
+		return errNativeObservationChanged
+	}
+	run, found, err := n.ResidentRunIdentity(ctx, b.resourceSID, f.w.config.Home)
+	if err != nil {
+		return err
+	}
+	if !found || run.PID <= 1 || run.StartTicks == 0 || entry.Run != (firecracker.RunIdentity{PID: int(run.PID), StartTicks: run.StartTicks}) {
+		return errNativeObservationChanged
+	}
+	st, err := f.driver.(fcStatusDriver).Status(ctx, b.nativeID)
+	if err != nil {
+		return err
+	}
+	if st != inventoryStatus(entry) {
+		return errNativeObservationChanged
+	}
+	// Persistence errors independently fence admission; the observed
+	// occupant must still appear in the inventory.
+	_ = n.markNativeCustodyUnknown(b.resourceSID, cause)
+	return nil
+}
+
+// Only a replacement claim or removal guard can authorize an immediate fence.
+// Failed observations before native intent are not evidence of a mutation.
+func (f *Firecracker) aliasStatus(ctx context.Context, b runBinding, retained *fcNetwork, exclusive bool) (firecracker.Status, recoveryResident, error) {
 	n := f.w.resources
 	o := n.nativeFor(b.resourceSID)
 	driver, ok := f.driver.(fcStatusDriver)
@@ -77,24 +155,22 @@ func (f *Firecracker) aliasStatus(ctx context.Context, b runBinding, retained *f
 		n.NativeCustodyUnknown(b.resourceSID) || n.RebootRetiredUnknownCustody(b.resourceSID) {
 		return firecracker.Status{}, recoveryResident{}, errIndeterminateCustody
 	}
-	st, err := driver.Status(ctx, b.nativeID)
-	if err != nil {
-		return firecracker.Status{}, recoveryResident{}, errors.Join(errIndeterminateCustody, err)
-	}
 	r, err := n.recoveryResident(ctx, o)
 	if err != nil {
-		return firecracker.Status{}, r, errors.Join(errIndeterminateCustody, err)
+		return firecracker.Status{}, r, err
 	}
-	var verified bool
-	if st.Alive {
-		verified = f.verifiedLiveNative(ctx, o, r, firecracker.ListEntry{ID: b.nativeID, Slot: st.Slot, Run: st.Run, Alive: true})
-	} else {
-		verified = f.verifiedStoppedAlias(o, r, st)
+	st, err := driver.Status(ctx, b.nativeID)
+	if err != nil {
+		return firecracker.Status{}, r, err
 	}
+	verified := f.verifiedAliasStatus(ctx, o, r, st)
 	if err := ctx.Err(); err != nil {
-		return firecracker.Status{}, r, errors.Join(errIndeterminateCustody, err)
+		return firecracker.Status{}, r, err
 	}
-	if !verified || retained != nil && st.Slot != 0 && retained.Index != st.Slot {
+	if !verified || retained != nil && st.Slot != 0 && (retained.Index != st.Slot || retained.Vsock != st.AirGapped) {
+		if !exclusive {
+			return firecracker.Status{}, r, f.fenceObservedAlias(ctx, o, r, st)
+		}
 		return firecracker.Status{}, r, errors.Join(errIndeterminateCustody, n.markNativeCustodyUnknown(b.resourceSID, errNativeBinding))
 	}
 	return st, r, nil

@@ -217,6 +217,9 @@ func (b agentRewindBackend) checkRewindAvailable(i core.Instance) error {
 	if b.lifeCtx.Err() != nil || b.egressAudit.fenced(i.ID) || b.instanceExpired(i) {
 		return ErrRewindBackendUnavailable
 	}
+	if b.resources.NativeCustodyUnknown(i.ID) {
+		return remoteError(custodyPending())
+	}
 	return nil
 }
 
@@ -233,6 +236,15 @@ func (b agentRewindBackend) recordRewind(ctx context.Context, i core.Instance, s
 	}
 	defer tx.Rollback()
 	sid := step.SandboxID
+	// The IMMEDIATE transaction keeps this authority check and either
+	// transition (including a retry of the pending target) indivisible.
+	var fenced bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM authority WHERE key=?)`, custodyUnknownKey+sid).Scan(&fenced); err != nil {
+		return err
+	}
+	if fenced {
+		return remoteError(custodyPending())
+	}
 	phase, next := "ready", "rewind-pending"
 	if complete {
 		phase, next = next, phase
@@ -258,8 +270,8 @@ func (b agentRewindBackend) recordRewind(ctx context.Context, i core.Instance, s
 	if err := expectStepRow(tx.ExecContext(ctx, "UPDATE bindings SET phase=? WHERE id=? AND kind='instance' AND phase=?", next, sid, phase)); err != nil {
 		return err
 	}
-	// Availability may have changed while waiting for the writer. Check
-	// again without Agent.mu, which a concurrent fence may already hold.
+	// The worker can latch custody loss before its notification reaches
+	// SQLite. Recheck before publishing without acquiring Agent.mu.
 	if err := b.checkRewindAvailable(i); err != nil {
 		return err
 	}

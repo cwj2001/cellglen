@@ -745,8 +745,9 @@ func TestFirecrackerRunningIDsKeepsTrackedOrphanUFFDOccupancy(t *testing.T) {
 	tracked := firecracker.ListEntry{ID: i.ID, Slot: fcFencedSlot, Alive: true, UFFD: true, Run: fcFencedBirth}
 	other := firecracker.ListEntry{ID: "ordinary", Slot: 12, Alive: true}
 	d := &fcFencedTestDriver{
-		exitCustodyDriver: exitCustodyDriver{entries: []firecracker.ListEntry{tracked, other}},
-		orphanFence:       func() error { return unix.EIO },
+		exitCustodyDriver: exitCustodyDriver{entries: []firecracker.ListEntry{tracked, other},
+			status: firecracker.Status{Slot: fcFencedSlot, Run: fcFencedBirth, Alive: true, UFFD: true, AirGapped: true}},
+		orphanFence: func() error { return unix.EIO },
 	}
 	f.driver = d
 	var notified string

@@ -391,6 +391,70 @@ func TestUpgradePreflightSQLiteNativeCustody(t *testing.T) {
 	}
 }
 
+func TestUpgradePreflightSQLitePhysicalVolumeStageCustody(t *testing.T) {
+	const authority = `CREATE TABLE authority (key TEXT PRIMARY KEY, value BLOB NOT NULL);`
+	const physical = "sb-325258356c47469aac8d8265ca0a210d"
+	const retained = `INSERT INTO authority VALUES('volume-stage-owner:` + physical + `','{"sandboxID":"box","fences":{"work":1}}');`
+	const blocker = "agent.sqlite has retained physical volume staging custody"
+	for _, tc := range []struct {
+		name, schema, detail string
+		version, exit        int
+	}{
+		{name: "stopped resumed stage", schema: authority + retained, version: 8, detail: blocker, exit: 4},
+		{name: "malformed claim in version zero", schema: authority + `INSERT INTO authority VALUES('volume-stage-owner:',x'ff');`, detail: blocker, exit: 4},
+		{name: "unrelated keys", schema: authority + `INSERT INTO authority VALUES('volume-slots:box','{}'),('volume-stage-ownerX:box','{}');`, version: 8, detail: `"ready":true`},
+		{name: "unreadable authority", schema: `CREATE TABLE authority (unexpected TEXT NOT NULL);`, version: 8, detail: "cannot read agent.sqlite schema or custody", exit: 4},
+		{name: "authority is a view", schema: `CREATE VIEW authority AS SELECT 'unrelated' AS key;`, version: 8, detail: "cannot read agent.sqlite schema or custody", exit: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			setUpgradeNoProfile(t, root)
+			dir := filepath.Join(root, "deploy")
+			agent := createUpgradeSQLiteDeployment(t, dir, tc.version, false)
+			exec := func(query string) {
+				t.Helper()
+				db, err := sql.Open("sqlite3", agent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = db.Exec(query)
+				closeErr := db.Close()
+				if err != nil || closeErr != nil {
+					t.Fatalf("prepare stopped agent journal: exec=%v close=%v", err, closeErr)
+				}
+			}
+			run := func(wantExit int, wantDetail string) {
+				t.Helper()
+				before := snapshotUpgradeFiles(t, dir)
+				var out, diag bytes.Buffer
+				exit := Run(t.Context(), []string{"upgrade", "preflight", "--offline", "--dir", dir, "-o", "json"}, nil, &out, &diag)
+				if exit != wantExit || !strings.Contains(out.String(), wantDetail) {
+					t.Fatalf("exit=%d, out=%q, diag=%q; want exit %d and %q", exit, &out, &diag, wantExit, wantDetail)
+				}
+				assertUpgradeFilesUnchanged(t, dir, before)
+			}
+			exec(tc.schema)
+			if tc.name != "stopped resumed stage" {
+				run(tc.exit, tc.detail)
+				return
+			}
+
+			stage := filepath.Join(filepath.Dir(agent), "staged-volumes", physical, "work-fence-1.ext4")
+			writeUpgradeFile(t, stage, []byte("written after resume"))
+			run(tc.exit, tc.detail)
+			if err := os.Remove(stage); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Dir(stage)); err != nil {
+				t.Fatal(err)
+			}
+			run(tc.exit, tc.detail) // The journal still holds custody even without a stage directory.
+			exec(`DELETE FROM authority WHERE key='volume-stage-owner:` + physical + `'`)
+			run(0, `"ready":true`)
+		})
+	}
+}
+
 func TestUpgradePreflightSQLitePendingRuntimeCPURetirement(t *testing.T) {
 	root := t.TempDir()
 	setUpgradeNoProfile(t, root)

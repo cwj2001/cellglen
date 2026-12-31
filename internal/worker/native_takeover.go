@@ -103,7 +103,7 @@ func (f *Firecracker) claimStandby(ctx context.Context, standbyID, sandboxID str
 	var retireErr error
 	if attempted && !committed {
 		// A second caller must not take the original while cleanup starts.
-		retireErr = n.transitionNative(context.Background(), o, nativeRetiring)
+		retireErr = n.transitionNative(context.Background(), o, nativeRetiring, nil)
 	}
 	// Resolve the WAL outcome before giving either ID back. An interrupted
 	// transfer must never be returned to a caller as authority to resume.
