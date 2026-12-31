@@ -46,7 +46,7 @@ type RuntimeCPURoot struct {
 }
 
 func runtimeCPUCreateParallelism(cpus int) int {
-	return min(max(cpus/4, 4), 8)
+	return min(max(cpus/2, 4), 32)
 }
 
 // RuntimeCPURun owns precisely one exclusive mkdir result, including custody

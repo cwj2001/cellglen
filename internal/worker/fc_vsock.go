@@ -10,6 +10,8 @@ import (
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
+const vsockEnvdAddrSuffix = ".vsock:49983"
+
 // NewVsockHTTPTransport creates an HTTP connection pool for one VM. Close
 // the returned mux to release both active streams and idle connections.
 func NewVsockHTTPTransport(udsPath string, guestCID uint32, opts ...firecracker.VsockOption) (*http.Transport, *firecracker.VsockMux, error) {
@@ -93,7 +95,7 @@ func (f *Firecracker) configureGuestTransport(tr *http.Transport) {
 	f.w.usesVsock = f.usesVsock
 	tcp := tr.DialContext
 	tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		id, vsock := strings.CutSuffix(address, ".vsock:49983")
+		id, vsock := strings.CutSuffix(address, vsockEnvdAddrSuffix)
 		if !vsock {
 			return tcp(ctx, network, address)
 		}

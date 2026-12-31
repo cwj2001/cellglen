@@ -423,6 +423,36 @@ func TestCIDROnlyControlInventoryFlags(t *testing.T) {
 	}
 }
 
+var runtimeCPUWeightCases = []struct {
+	name                  string
+	args                  []string
+	weight, startupWeight uint64
+}{
+	{"default", nil, 100, 1000},
+	{"floor", []string{"--cpu-weight", "1"}, 1, 1000},
+	{"scaled", []string{"--cpu-weight", "500"}, 500, 5000},
+	{"capped", []string{"--cpu-weight", "5000"}, 5000, 10000},
+}
+
+func TestInitRuntimeCPUWeightFlags(t *testing.T) {
+	for _, tc := range runtimeCPUWeightCases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"--dir", t.TempDir(), "--node-uid", "1000"}, tc.args...)
+			opts, _, err := parseInitArgs(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := buildInitNodeResources(opts, filepath.Join(opts.dir, "resources"), filepath.Join(opts.dir, "home"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p := cfg.RuntimeCPU; p == nil || p.Weight != tc.weight || p.StartupWeight != tc.startupWeight {
+				t.Fatalf("runtimeCPU = %+v, want weight %d and startupWeight %d", p, tc.weight, tc.startupWeight)
+			}
+		})
+	}
+}
+
 func TestInitRuntimeCPUQuotaFlags(t *testing.T) {
 	for _, tc := range []struct {
 		name         string

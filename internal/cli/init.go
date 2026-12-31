@@ -566,6 +566,10 @@ func parseInitArgs(args []string) (initOptions, helpKind, error) {
 	return o, helpNone, nil
 }
 
+func defaultStartupCPUWeight(steadyWeight uint64) uint64 {
+	return min(uint64(10000), max(steadyWeight*10, uint64(1000)))
+}
+
 func buildInitNodeResources(opts initOptions, resourcesDir, homeDir string) (worker.NodeResourceConfig, error) {
 	nodeRes := worker.NodeResourceConfig{
 		StateDir:               resourcesDir,
@@ -574,11 +578,12 @@ func buildInitNodeResources(opts initOptions, resourcesDir, homeDir string) (wor
 		StartupCPUMilliPerVCPU: 1000,
 		StartupMemoryPercent:   100,
 		RuntimeCPU: &worker.RuntimeCPUConfig{
-			Root:        opts.cgroupRoot,
-			QuotaUS:     opts.cpuQuotaUS,
-			PeriodUS:    opts.cpuPeriodUS,
-			Weight:      opts.cpuWeight,
-			ScaleByVCPU: !opts.cpuQuotaExplicit,
+			Root:          opts.cgroupRoot,
+			QuotaUS:       opts.cpuQuotaUS,
+			PeriodUS:      opts.cpuPeriodUS,
+			Weight:        opts.cpuWeight,
+			StartupWeight: defaultStartupCPUWeight(opts.cpuWeight),
+			ScaleByVCPU:   !opts.cpuQuotaExplicit,
 		},
 	}
 	if opts.enableDiskQuota {

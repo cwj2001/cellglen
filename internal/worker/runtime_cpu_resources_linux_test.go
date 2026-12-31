@@ -331,7 +331,7 @@ func TestRuntimeCPUCrashRebindRejectsUnsafePolicyChanges(t *testing.T) {
 }
 
 func TestRuntimeCPUDurableIntentPrecedesBoundedCreateGate(t *testing.T) {
-	for cpus, want := range map[int]int{1: 4, 16: 4, 24: 6, 31: 7, 32: 8, 128: 8} {
+	for cpus, want := range map[int]int{1: 4, 8: 4, 16: 8, 24: 12, 31: 15, 32: 16, 64: 32, 128: 32} {
 		if got := runtimeCPUCreateParallelism(cpus); got != want {
 			t.Errorf("%d CPUs: create limit %d, want %d", cpus, got, want)
 		}
