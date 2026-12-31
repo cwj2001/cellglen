@@ -1,0 +1,49 @@
+internal/server/checkpoints.go
+  s_de5bcf1484524f::t_82e357c2b27035 495
+internal/server/create_intent.go
+  s_de5bcf1484524f::t_1d74ca6586e5ac 382
+internal/server/fleet_execution.go
+  s_7327e041682dbd::t_19424112719fa1 1-135
+internal/server/idempotency.go
+  s_de5bcf1484524f::t_52b5c4cae2bddc 389-390,421
+internal/server/idempotency_retention_test.go
+  s_de5bcf1484524f::t_30fef2bc029c96 29,93
+internal/server/scoped_policy.go
+  s_21ad8743acff21::t_d572e78db997be 119-125,128,132,134-137,144,147,150-151,153,155,158-178
+internal/server/server.go
+  s_21ad8743acff21::t_179768aeabcfe2 131,165-169,659-662,681,689,696-702,1201-1286,1288,1291-1292,1298,1302,1304,1312,1315,1318,1329,1332,1336-1337,1342,1344,1353-1354,1356,1358,1361,1364,1380-1381,1393-1394,1400,1403,1407-1408,1413,1422,1424,1426,1428,1430,1432,1438,1442,1445,1457,1459-1462,1529,1535-1541,1543,1545,1632
+internal/server/template_placement.go
+  s_7327e041682dbd::t_ae8459209f2195 41-46,58
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "eab89eaa5699d9c9f834f214ec14154f936e878a",
+  "prompts": {},
+  "sessions": {
+    "s_21ad8743acff21": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "4c5f6a77-b48b-49bb-a4a7-a32b965a88e3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_7327e041682dbd": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "31490a07-4804-4184-bcdc-4fed27b66d1d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_de5bcf1484524f": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "960afa5b-9f2f-4e1a-881b-1bbfb7cf71fa",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
