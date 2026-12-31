@@ -1,0 +1,55 @@
+internal/nodeagent/agent.go
+  s_a1924cbb11c5ee::t_54ad4141186fab 1167-1171
+internal/nodeagent/async.go
+  s_a1924cbb11c5ee::t_4fcbf7ac50267c 239
+internal/nodeagent/balloon_reclaim.go
+  s_a1924cbb11c5ee::t_afdb43ced6d6b0 72,80,600,607,775,885,896
+internal/nodeagent/balloon_reclaim_test.go
+  s_a1924cbb11c5ee::t_1b098948e4e7ab 714,750,797,841,872
+internal/nodeagent/balloon_wiring.go
+  s_a1924cbb11c5ee::t_93101f2b1c7d69 139
+internal/nodeagent/psi_wiring_test.go
+  s_a1924cbb11c5ee::t_a9ae398946fd64 194
+internal/nodeagent/standby_claim.go
+  s_a1924cbb11c5ee::t_392c45e7dc0b77 58-60
+internal/nodeagent/standby_pool.go
+  s_4710362edcddfe::t_63fa3c190aadda 64,87,154-158,164,167-169,171,177,179,184,189-192,194-196,198-200,202-206,211,216,223,307-309,380,479,503,515-529,540-543,547,549,603,605,612-613,676-678,681,726,732-738
+internal/nodeagent/tiered_demoter.go
+  s_4710362edcddfe::t_5f28caa26a265f 144,196,219,370,383,539
+internal/nodeagent/tiered_demoter_test.go
+  s_a1924cbb11c5ee::t_2b44d025dbaeea 475,522
+internal/nodeagent/tiered_demotion_wiring.go
+  s_a1924cbb11c5ee::t_de6e70522fc5ea 107,142
+internal/worker/fc_standby_linux_test.go
+  s_a1924cbb11c5ee::t_28eec92b32452f 33,682-683,692-696,727-732,793-846
+internal/worker/native_takeover_linux_test.go
+  s_a1924cbb11c5ee::t_a6a649512a6555 8,134-205,496-498
+internal/worker/resource_capacity.go
+  s_a1924cbb11c5ee::t_fcbb577b1437a8 191,224
+internal/worker/resources.go
+  s_a1924cbb11c5ee::t_cf3f639df7820f 285,2219,2314-2316,2506
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2ba6719c8fc4b1037f0263011e00441bb06dfb70",
+  "prompts": {},
+  "sessions": {
+    "s_4710362edcddfe": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "cd953070-53e9-4ab8-b893-eec1ae59c130",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a1924cbb11c5ee": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "983f0fbf-abf6-416d-b929-00182c431949",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
