@@ -8,6 +8,7 @@
 <a id="v010-current-release"></a>
 <a id="v020-next"></a>
 
+<a id="v096-current-release"></a>
 <a id="v095-current-release"></a>
 <a id="v094-current-release"></a>
 <a id="v093-current-release"></a>
@@ -19,6 +20,14 @@
 <a id="v080-current-release"></a>
 <a id="v071-current-release"></a>
 <a id="v070-current-release"></a>
+
+## v0.9.6 — Shipped (2026-12-31): Lean Bare-Metal Wave A
+
+- **Controller efficiency:** Shared PostgreSQL pool sizing and metrics, pool-aware adaptive metadata admission, and background idempotency cleanup.
+- **Networked creates:** Refill virgin network namespaces under light load, isolate preparation checks from lifecycle traffic, and write fresh network metadata once without weakening retained-slot rewind pinning.
+- **Live KVM evidence:** Created and verified absent `3,970/3,970` admitted sandboxes with `0` orphans. The networked rolling wave sustained `72.08 VMs/s`; five external preparation probes missed their `10 ms` deadline without sandbox failures.
+
+See the [release notes](CHANGELOG.md#096---2026-12-31), [project status and limits](docs/reference/limits.md), and [live KVM results](docs/operations/benchmarks.md#v096-live-kvm).
 
 ## v0.9.5 — Shipped (2026-12-31): Cold-Restore Optimization, Guest Containment & Builder Operations
 
@@ -105,20 +114,17 @@ See the [release notes](CHANGELOG.md#070---2026-12-22), [project status and limi
 
 CellGlen remains a microVM infrastructure layer. Calling platforms own tenant accounts, scoped tenant API keys, quotas, and billing, using CellGlen's metering and audit events.
 
-## v0.9.6 — Planned: Lean Bare-Metal Wave A
+## v0.9.7 — Planned: Paused File/Hybrid `base-vsock` Anonymous Warm Standby MVP
 
-- Reduce cold-restore overhead on bare-metal execution nodes without weakening workload isolation or resource accounting.
-- Qualify throughput, tail latency, and idle resource use on live KVM before moving to warm standby.
-
-## v0.9.7 — Planned: Anonymous Warm Standby
-
-- Serve new sandbox creates from a pool of pre-initialized capacity with no tenant identity or credentials assigned before claim.
+- Keep a bounded pool of paused, File/Hybrid-backed VMs from resident, pristine, air-gapped `base-vsock` templates. Assign no tenant identity or credentials before claim.
+- Bind tenant identity and policy only on claim. Fall back to a regular cold create when no eligible standby is available.
+- Qualify claim latency, idle resource use, and cleanup on live KVM before broadening template or network support.
 
 <a id="v10-production-scale"></a>
 
 ## v1.0.0 — Longer-Term Horizon: Rolling-Upgrade & Production Freeze
 
-`v1.0.0` is intentionally not scheduled immediately after `v0.9.5`. CellGlen will remain in the `v0.9.x` line through additional stability, throughput, operational-hardening, and production-soak iterations before committing to a long-term API and persisted-format freeze.
+`v1.0.0` is intentionally not scheduled immediately after `v0.9.6`. CellGlen will remain in the `v0.9.x` line through additional stability, throughput, operational-hardening, and production-soak iterations before committing to a long-term API and persisted-format freeze.
 
 - Qualify mixed-version rolling upgrades and publish a formal version support policy.
 - Freeze production APIs, persisted formats and operational defaults only after sustained multi-release stability, large-fleet endurance, failure recovery and rollback qualification.

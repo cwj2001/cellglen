@@ -1,8 +1,47 @@
 # Benchmarks and capacity sizing
 
-This page records **`v0.9.5`** live KVM `T7` cold-restore and guest containment qualification, **`v0.9.4`** live KVM `T7` Layer 1 cold-restore throughput results, **`v0.9.3`** live KVM release qualification and 9-track heavy regression/chaos results, **`v0.9.2`** live KVM release qualification and 10-track benchmark results, **`v0.9.1`** live KVM adversarial limit-break and core-service crash-recovery qualification results, and **`v0.7.1`** live KVM controlled ablations, 24-hour multi-node extreme chaos/oversubscription soak results, and 1,000-VM mixed-spec RAM cliff measurements, followed by earlier release comparisons and the `v0.1.0` bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
+This page records live KVM benchmarks, starting with the [`v0.9.6` Wave A results](#v096-live-kvm), followed by earlier release comparisons and bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
+
+<a id="v096-live-kvm"></a>
+
+## v0.9.6 live KVM Wave A qualification
+
+The two-node run used Wave A candidate `e039f97f`, before the final Helm validation changes and rebase. It was not repeated on the final release revision. The run created and verified absent `3,970/3,970` admitted sandboxes (`100%`), with `0` orphans. Deliberate admission rejections in the keyed PostgreSQL overload tests are not part of that count. Both hosts passed restoration checks and had no remaining VM processes, cgroups, or slots. Throughput counts ready VMs per wall-clock second, including client startup and excluding teardown.
+
+### Air-gapped `base-vsock`
+
+| Workload | Ready | Throughput |
+| --- | ---: | ---: |
+| Sync `c=64` | `64/64` | `88.31 VMs/s` |
+| Sync `c=128` | `128/128` | `85.50 VMs/s` |
+| Sync `c=256` | `256/256` | `81.06 VMs/s` |
+| Sync `c=512` | `512/512` | `69.86 VMs/s` |
+| Sync `c=1000` | `1000/1000` | `62.43 VMs/s` |
+| Async `c=1000` | `1000/1000` | `60.73 VMs/s` |
+
+Sync `c=1000` was `3.51%` below the `64.7 VMs/s` v0.9.5 reference. Async measures readiness, not HTTP `202` acceptance.
+
+### Networked `base-v050` and warm namespaces
+
+| Workload | Ready | Throughput | Warm-pool hits |
+| --- | ---: | ---: | ---: |
+| Burst `c=64` | `64/64` | `53.88 VMs/s` | `49/64` |
+| Burst `c=128` | `128/128` | `61.06 VMs/s` | `105/128` |
+| Rolling 300 creates, `c=64` | `300/300` | **`72.08 VMs/s`** | **`259/300` (`86.33%`)** |
+
+The rolling wave used 16 warm slots per host. All `492/492` networked creates succeeded (`100%`), with `0` preparation and teardown errors. Separately, `5/589` external `net-prepared` diagnostic probes exceeded their `10 ms` deadline (`10.18–10.81 ms`). Those probes did not measure the worker's requests and no sandbox failed, but the diagnostic threshold made the qualification harness exit `1`.
+
+### PostgreSQL pool sizing and placement
+
+- **T7B (PostgreSQL 16):** With `MaxOpen=16` and `32`, `DB.Stats()` recorded zero pool waits in both keyed overload trials. At `c=128`, the higher cap admitted `27/256` creates vs. `21/256` (`+28.6%`); the metadata guard shed the remaining requests. At `c=192`, the corresponding counts were `19/384` and `15/384`.
+- **T7C burst:** At `c=128`, the 32-CPU and 16-CPU nodes received `87:41` creates (`2.12:1`) with all `128` ready.
+- **T7C rolling:** At `c=32`, the same nodes received `175:125` creates, with all `300` ready at `84.22 VMs/s`. The rolling placement split differed from the burst split.
+
+### Step 0 runtime observability
+
+Across the two nodes, `agent.sqlite` recorded `17,372` operations over `8,088` commit attempts (`2.15` per attempt); `resources.sqlite` recorded `27,790` over `16,821` (`1.65` per attempt). Startup logs recorded `7,287,200` UFFD prefill pages and `1,082,213` prefill ioctls across `3,970` ready VMs, averaging `1,835.6` pages (`7.17 MiB`) per VM.
 
 <a id="v095-live-kvm"></a>
 
