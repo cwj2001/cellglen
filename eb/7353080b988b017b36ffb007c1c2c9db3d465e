@@ -1,0 +1,97 @@
+internal/nodeagent/completion_lifetime.go
+  s_a89da1666f69a0::t_8153e0da6b3093 49-61,69,72-73,76
+internal/nodeagent/executor.go
+  s_a89da1666f69a0::t_09a8160c8f8405 68-71,2079,2582-2583,2588,2592,2597
+internal/nodeagent/native_evidence_test.go
+  s_ba80151ce4bae6::t_5c1fbe71084c59 1-117
+internal/nodeagent/rewind_journal.go
+  s_a89da1666f69a0::t_6c4c4b201e25e3 269,280-292,367-401,405-406,411,413-414,421,424,429,434,438,442-462,464,467-470,472-513,515,518-532,534-541
+internal/nodeagent/rewind_retirement_test.go
+  s_a89da1666f69a0::t_784b376c13801f 1-225
+internal/nodeagent/startup_recovery.go
+  s_a89da1666f69a0::t_0365bd1e85bf10 8,50-52,58-60,63-68,75-83,85
+internal/nodeagent/volume_adoption.go
+  s_a89da1666f69a0::t_73f4ce1480dfd5 183-184,370
+internal/nodeagent/volume_commit.go
+  s_a89da1666f69a0::t_1cd31c3c5f4657 219,233-244
+internal/nodeagent/volume_staging.go
+  s_a89da1666f69a0::t_7391ec7daa1b26 1-312
+internal/nodeagent/volume_staging_test.go
+  s_a89da1666f69a0::t_383488473ceaf6 1-326
+internal/nodeagent/volumes_controller_store_test.go
+  s_a89da1666f69a0::t_6018e0725b6890 105
+internal/nodeagent/volumes_lifecycle.go
+  s_a89da1666f69a0::t_592968fefc5c59 86,444,455,483-491,494-502,506,517-523,571,574,607-610,614-616,619-638,643,663-665,673-679,716-717,722-725,737,909-911,913-924,928-937,1265,1324-1328
+internal/worker/bootstrap_restore_test.go
+  s_ba80151ce4bae6::t_c4839575d2b1da 180
+internal/worker/fc_engine.go
+  s_ba80151ce4bae6::t_2897aa6701254a 86-89,93,296,728-731,738-744,747-750,1063-1065,1831,1968-1985,1987,1989,2002-2018,2020,2022-2023,2052-2059,2082-2083,2086-2096
+internal/worker/fc_multi_template_test.go
+  s_ba80151ce4bae6::t_c1843e3cebbaaf 571
+internal/worker/fc_rewind.go
+  s_ba80151ce4bae6::t_7c0581a9709b85 119
+internal/worker/fc_rewind_test.go
+  s_ba80151ce4bae6::t_662fa7a562ea20 249
+internal/worker/fc_suspension.go
+  s_ba80151ce4bae6::t_95cf66f5ccd221 23-34,105,220,243,268,558
+internal/worker/fc_suspension_test.go
+  s_ba80151ce4bae6::t_53e0ded99e0104 432
+internal/worker/fc_uffd_hybrid_linux_test.go
+  s_ba80151ce4bae6::t_568a7e72283d25 227
+internal/worker/fc_uffd_linux.go
+  s_4ec14217983b20::t_f3cceda31a4f4a 36,942-943,946-951,955-961,976,978,1017,1043-1045,1057,1069-1070,1076-1078,1165-1168,1170-1173,1183-1191,1193,1196-1203
+internal/worker/fc_uffd_linux_test.go
+  s_4ec14217983b20::t_ee35cb6ef10a7d 16,32,2505-2646
+internal/worker/ledger_native_accounting_linux_test.go
+  s_a89da1666f69a0::t_de322a45fc70d3 1-398
+internal/worker/native_durability.go
+  s_a89da1666f69a0::t_7cb4077f6d509f 1-38
+internal/worker/native_proof.go
+  s_ba80151ce4bae6::t_789e18ceac808a 1-101
+internal/worker/native_proof_linux_test.go
+  s_ba80151ce4bae6::t_ed01de3b0975f1 1-275
+internal/worker/native_recovery.go
+  s_a89da1666f69a0::t_7557f55b6ea100 128-145,192-193
+internal/worker/native_recovery_linux_test.go
+  s_a89da1666f69a0::t_8d4eaf1c621535 104,111,122,131,133
+internal/worker/native_takeover.go
+  s_a89da1666f69a0::t_32033b9b045f93 219-224
+internal/worker/native_takeover_linux_test.go
+  s_ba80151ce4bae6::t_801039fd5b3930 28-34,39-42,289-329
+internal/worker/resources.go
+  s_a89da1666f69a0::t_6c303da6107bc5 274,692-694,1434-1435,1652,1698,1700,1744-1774,1776,1778,1781,1784-1797,1799,1806,1824,2249-2253,2257,2327-2332,2353-2358,2771,2778-2782,2786-2788
+internal/worker/runtime_cpu_custody.go
+  s_a89da1666f69a0::t_1f404d08ca58b2 110-113,115-122
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "eb7353080b988b017b36ffb007c1c2c9db3d465e",
+  "prompts": {},
+  "sessions": {
+    "s_4ec14217983b20": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "f3178f8b-5df8-40f6-96f5-bd932fe06dc8",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_ba80151ce4bae6": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "2a699aff-1f66-4eab-8845-51b8bc777931",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
