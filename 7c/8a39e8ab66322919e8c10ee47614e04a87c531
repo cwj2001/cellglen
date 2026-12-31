@@ -1,0 +1,33 @@
+deploy/helm/cellglen/templates/_helpers.tpl
+  s_a89da1666f69a0::t_cb77c386b8edbf 463-465,467-477
+deploy/helm/cellglen/values.schema.json
+  s_a89da1666f69a0::t_31ee1e749fe328 767-773
+deploy/helm/cellglen/values.yaml
+  s_a89da1666f69a0::t_10bd0f42386c99 267-270
+validation/test_helm_chart.py
+  s_de5bcf1484524f::t_5b7c029746c810 1065-1066,1096-1097,1104-1105,1180-1200,1214-1216
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7c8a39e8ab66322919e8c10ee47614e04a87c531",
+  "prompts": {},
+  "sessions": {
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_de5bcf1484524f": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "960afa5b-9f2f-4e1a-881b-1bbfb7cf71fa",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
