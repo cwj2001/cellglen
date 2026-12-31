@@ -8,6 +8,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Further release plans are tracked in [ROADMAP.md](ROADMAP.md).
 
+## [0.9.6] - 2026-12-31
+
+CellGlen `v0.9.6` reduces controller and host-side work on the create path and adds instrumentation for database, restore, and placement costs. These changes shipped together in [PR #74](https://github.com/cwj2001/cellglen/pull/74).
+
+### Added
+
+- **Shared controller PostgreSQL pool:** `postgresMaxOpenConns` and `postgresMaxIdleConns` size the shared pool (defaults: `16` and `4`). Strict JSON and Helm validation enforce the bounds. Helm omits default settings for rolling-upgrade compatibility; leave overrides unset until all controllers support them, and remove overrides before rolling back. `/v1/diagnostics/red/metrics` exports Prometheus pool metrics from scrape-time `DB.Stats()`.
+- **Runtime observability:** `SQLiteBatcher` exposes `cellglen_sqlite_batch_{ops,commit_attempts,queue_wait_seconds,commit_duration_seconds}_total`; UFFD startup logs include `uffd_prefill_pages` and `uffd_prefill_ioctls`; sampled P2C placement diagnostics show the compared candidates and placement inputs.
+
+### Changed
+
+- **PostgreSQL metadata admission and cleanup:** Adaptive `metadataGuard` bounds reserve pool headroom using `floor(3*N/4)` for a pool of `N` open connections. Fixed windows, the AIMD algorithm, and rolling-upgrade compatibility are preserved. Expired PostgreSQL idempotency rows are no longer reaped on the `finishPostgres` path. A background reaper uses a partial index and `FOR UPDATE SKIP LOCKED`, drains a bounded number of batches per sweep, and stops on `Server.Close()`.
+- **Network preparation under load:** A single `vmm-helper` producer refills `netnsPool` below half the watermark (integer division, with a minimum low watermark of one), pausing at `12` or more active `net-up` operations. The pool still holds only virgin namespaces. `net-prepared` uses a dedicated `preparedSem` permit while retaining locked policy authorization. Above `24` CPUs, the upper tier of `networkMutationCaps` scales as `min(max(cpus, 8), 64)`.
+- **Create and rewind:** Coalesce network metadata writes only for fresh creates. Retained-slot rewinds keep separate, idempotent VM base pinning.
+
+### Live KVM qualification
+
+The two-node Wave A candidate (`e039f97f`) created and verified absent all `3,970/3,970` admitted sandboxes (`100%`, `0` orphans). This count excludes deliberate admission rejections in the PostgreSQL overload trials. See the [full results](docs/operations/benchmarks.md#v096-live-kvm).
+
+- **`base-vsock`:** Sync `c=64/128/256/512/1000` reached `88.31/85.50/81.06/69.86/62.43 VMs/s`; Async `c=1000` reached `60.73 VMs/s`.
+- **Networked `base-v050`:** A rolling 300-create wave (`c=64`, 16 warm slots per host) sustained **`72.08 VMs/s`** with an **`86.33%` warm-pool hit rate** (`259/300`). All `492/492` networked creates succeeded with `0` preparation and teardown errors. The diagnostic criterion failed: `5/589` external `net-prepared` probes timed out against a `10 ms` deadline (`10.18–10.81 ms`), with `0` sandbox failures.
+- **PostgreSQL and placement:** In `T7B`, PostgreSQL 16 recorded `0` connection-pool waits with either `MaxOpen=16` or `32`. At `c=128`, admitted creates went from `21` to `27` (`+28.6%`). In `T7C`, the burst split across the larger and smaller nodes was `87:41` (`2.12:1`); the separate rolling trial split `175:125` at `84.22 VMs/s`.
+- **Observability baseline:** `agent.sqlite` and `resources.sqlite` averaged `2.15` and `1.65` operations per commit attempt, respectively. UFFD averaged `1,835.6` prefill pages per VM (`7.17 MiB`) across `3,970` VMs.
+
 ## [0.9.5] - 2026-12-31
 
 CellGlen `v0.9.5` improves cold-restore startup, keeps guest management responsive when workloads exhaust their PID budget, and adds a standalone `systemd` profile for remote template builders.
@@ -565,7 +589,8 @@ Initial open-source release of CellGlen: self-hosted, E2B-compatible Firecracker
 - **Documentation & repeatable verification suites**:
   - Full operator and integration documentation under [`docs/`](docs/index.md), benchmark baselines in [`docs/operations/benchmarks.md`](docs/operations/benchmarks.md), repeatable harnesses in [`validation/benchmarks/`](validation/benchmarks/README.md), and the zero-trust demo in [`examples/zero-trust-demo/`](examples/zero-trust-demo/README.md).
 
-[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.9.2...HEAD
+[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.9.6...HEAD
+[0.9.6]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.6
 [0.9.2]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.2
 [0.9.1]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.1
 [0.9.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.0
