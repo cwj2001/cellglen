@@ -1,0 +1,21 @@
+internal/nodeagent/standby_pool.go
+  s_97ee2db0b3865b::t_5a8f006cc1af99 67-68,142-144,146-150,157,169,174-176,178-180,198-200,229,234-240,740-742,759,762
+internal/nodeagent/standby_retirement_test.go
+  s_97ee2db0b3865b::t_1529bbdc2842d5 108-114,116,127-137,139,145-174
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0f075d016e989638a2c246530b9f54e6678fd799",
+  "prompts": {},
+  "sessions": {
+    "s_97ee2db0b3865b": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "ce09ba56-6858-4432-a39a-79a146aa2476",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
