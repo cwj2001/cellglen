@@ -155,6 +155,9 @@ func (p *substitutionPlan) redactions(patterns []string) []string {
 }
 
 func (p *substitutionPlan) checkHeaders(h http.Header, owned map[string][]byte) *substitutionDenial {
+	// Reject ambiguous media before selecting a codec, but always scan for
+	// foreign placeholders first, independent of header and value order.
+	ambiguous := p.body && len(h.Values("Content-Type")) > 1
 	listed := connectionListedHeaders(h)
 	for k, values := range h {
 		lower := strings.ToLower(k)
@@ -183,13 +186,15 @@ func (p *substitutionPlan) checkHeaders(h http.Header, owned map[string][]byte) 
 			if denial != nil {
 				return denial
 			}
-			if hit {
-				if len(values) != 1 {
-					return invalidSubstitutionHeader
-				}
+			if hit && len(values) != 1 {
+				ambiguous = true
+			} else if hit && !ambiguous {
 				p.headers = append(p.headers, http.CanonicalHeaderKey(k))
 			}
 		}
+	}
+	if ambiguous {
+		return invalidSubstitutionHeader
 	}
 	return nil
 }
@@ -211,6 +216,28 @@ func (p *substitutionPlan) rewriteHeaders(h http.Header) *substitutionDenial {
 	return nil
 }
 
+// net/url allocates the full escaped string. Charge the two extra bytes
+// per %XX first, unless even the worst case fits. Query spaces become '+';
+// path segments leave a small set of reserved bytes unescaped.
+func fitsURLEscape(v string, surface PlaceholderSurface, remaining int) bool {
+	if 3*len(v) <= remaining {
+		return true
+	}
+	remaining -= len(v)
+	for i := range len(v) {
+		c := v[i]
+		if urlUnreserved(c) || surface == SurfaceQuery && c == ' ' ||
+			surface == SurfacePath && strings.IndexByte("$&+:=@", c) >= 0 {
+			continue
+		}
+		remaining -= 2
+		if remaining < 0 {
+			return false
+		}
+	}
+	return remaining >= 0
+}
+
 func (p *substitutionPlan) rewritePath(u *url.URL) *substitutionDenial {
 	const limit = 16 << 10
 	hit, denial := p.inspect(u.Path, SurfacePath, "")
@@ -227,8 +254,9 @@ func (p *substitutionPlan) rewritePath(u *url.URL) *substitutionDenial {
 		raw = rest
 		if match, _ := p.inspect(segment, SurfacePath, ""); match {
 			var ok bool
-			segment, ok = p.replace(segment, SurfacePath, limit-decoded.Len()-1)
-			if !ok || segment == "." || segment == ".." {
+			remaining := limit - escaped.Len() - 1
+			segment, ok = p.replace(segment, SurfacePath, remaining)
+			if !ok || segment == "." || segment == ".." || !fitsURLEscape(segment, SurfacePath, remaining) {
 				return invalidSubstitutionPath
 			}
 			piece = url.PathEscape(segment)
@@ -293,18 +321,14 @@ func (p *substitutionPlan) rewritePairs(raw string, surface PlaceholderSurface, 
 			continue
 		}
 		prefix := raw[start : end-len(rawVal)]
-		newVal, ok := p.replace(val, SurfaceQuery, limit-len(out)-len(prefix))
-		if !ok {
-			failure = tooLarge
-			continue
-		}
-		encoded := url.QueryEscape(newVal)
-		if len(out)+len(prefix)+len(encoded) > limit {
+		remaining := limit - len(out) - len(prefix)
+		newVal, ok := p.replace(val, SurfaceQuery, remaining)
+		if !ok || !fitsURLEscape(newVal, SurfaceQuery, remaining) {
 			failure = tooLarge
 			continue
 		}
 		out = append(out, prefix...)
-		out = append(out, encoded...)
+		out = append(out, url.QueryEscape(newVal)...)
 		start = end
 	}
 	if failure != nil {

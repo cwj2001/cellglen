@@ -390,6 +390,7 @@ type secretsNetworkMockService struct {
 	lastCreateCreds []egressbroker.DynamicRoute
 	lastUpdateCreds []egressbroker.DynamicRoute
 	lastUpdateReq   *nodeagent.UpdateNetworkRequest
+	updateCalls     int
 	updateErr       error
 }
 
@@ -422,6 +423,7 @@ func (m *secretsNetworkMockService) Create(ctx context.Context, req nodeagent.Cr
 func (m *secretsNetworkMockService) UpdateNetwork(_ context.Context, req nodeagent.UpdateNetworkRequest) (core.Instance, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.updateCalls++
 	inst, ok := m.instances[req.ID]
 	if !ok {
 		return core.Instance{}, nodeagent.ErrNotFound
@@ -458,7 +460,7 @@ func (m *secretsNetworkMockService) UpdateNetwork(_ context.Context, req nodeage
 
 var _ nodeagent.NetworkUpdateService = (*secretsNetworkMockService)(nil)
 
-func newSecretsNetworkTestServer(t *testing.T, substitutions bool) (*httptest.Server, *secretsNetworkMockService, string, string) {
+func newSecretsNetworkTestServer(t *testing.T, substitutions bool) (*httptest.Server, *secretsNetworkMockService, string, *sandboxGateway) {
 	t.Helper()
 	dataDir := t.TempDir()
 	apiKey := "cg_test_secrets_network_key"
@@ -522,11 +524,12 @@ func newSecretsNetworkTestServer(t *testing.T, substitutions bool) (*httptest.Se
 
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return srv, svc, apiKey, dataDir
+	return srv, svc, apiKey, gw
 }
 
 func TestE2BSecretsCRUDAndEncryptionAtRest(t *testing.T) {
-	srv, _, apiKey, dataDir := newSecretsNetworkTestServer(t, false)
+	srv, _, apiKey, gw := newSecretsNetworkTestServer(t, false)
+	dataDir := gw.cfg.DataDir
 	do := func(method, path, body string) (*http.Response, string) {
 		t.Helper()
 		var r io.Reader
@@ -1023,25 +1026,83 @@ func TestE2BNetworkSubstitutionRejectionParity(t *testing.T) {
 }
 
 func TestE2BNetworkSubstitutionRequiresNodeCapabilityOnUpdate(t *testing.T) {
-	srv, svc, apiKey, _ := newSecretsNetworkTestServer(t, false)
+	srv, svc, apiKey, gw := newSecretsNetworkTestServer(t, false)
 	res, raw := doE2BReq(t, srv, apiKey, "POST", "/v2/sandboxes", `{}`)
 	var created struct{ SandboxID string }
 	if res.StatusCode != 201 || json.Unmarshal(raw, &created) != nil || created.SandboxID == "" {
 		t.Fatalf("legacy create failed: %d %s", res.StatusCode, raw)
 	}
+	const secret = "fixture-network-secret"
+	if res, raw := doE2BReq(t, srv, apiKey, "POST", "/secrets", `{"name":"fixture-token","value":"`+secret+`"}`); res.StatusCode != 201 {
+		t.Fatalf("seeding secret failed: %d %s", res.StatusCode, raw)
+	}
+
 	path := "/sandboxes/" + created.SandboxID + "/network"
 	const headers = `{"allowOut":["api.example.test"],"rules":{"api.example.test":[{"transform":{"headers":{"X-Legacy":"legacy-value"}}}]}}`
-	if res, raw = doE2BReq(t, srv, apiKey, "PUT", path, headers); res.StatusCode != 204 {
+	if res, raw := doE2BReq(t, srv, apiKey, "PUT", path, headers); res.StatusCode != 204 {
 		t.Fatalf("legacy update failed: %d %s", res.StatusCode, raw)
 	}
-	const subs = `{"allowOut":["api.example.test"],"rules":{"api.example.test":[{"transform":{"substitutions":[{"placeholder":"fixture-ph-primary","value":"fixture-secret"}]}}]}}`
-	if res, raw = doE2BReq(t, srv, apiKey, "PUT", path, subs); res.StatusCode != 501 || bytes.Contains(raw, []byte("fixture-secret")) {
-		t.Fatalf("unsupported update: %d %s", res.StatusCode, raw)
+	const subs = `{"allowOut":["api.example.test"],"rules":{"api.example.test":[{"transform":{"substitutions":[{"placeholder":"fixture-ph-primary","value":"${e2b.secrets.fixture-token}"}]}}]}}`
+	missingSecret := strings.Replace(subs, "fixture-token", "missing", 1)
+
+	d := gw.router
+	owner, err := d.resolve(created.SandboxID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	svc.mu.Lock()
-	defer svc.mu.Unlock()
-	if len(svc.lastUpdateCreds) != 1 || string(svc.lastUpdateCreds[0].Headers["X-Legacy"]) != "legacy-value" {
-		t.Fatal("unsupported update changed the node's network")
+	replacementSvc := &secretsNetworkMockService{e2bCompatMockService: svc.e2bCompatMockService}
+	t.Cleanup(func() { egressbroker.ClearDynamicRoutes(replacementSvc.lastUpdateCreds) })
+	for _, tc := range []struct {
+		name                                  string
+		observed, supported, fenced, replaced bool
+		want                                  int
+	}{
+		{name: "observed unsupported", observed: true, want: 501},
+		{name: "unobserved", supported: true, want: 503},
+		{name: "fenced", observed: true, supported: true, fenced: true, want: 503},
+		{name: "replaced", observed: true, supported: true, replaced: true, want: 503},
+		{name: "observed supported", observed: true, supported: true, want: 204},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d.mu.Lock()
+			owner.capabilityObserved = tc.observed
+			owner.info.DynamicPlaceholderSubstitutions = tc.supported
+			owner.registryFencedAt = time.Time{}
+			if tc.fenced {
+				owner.registryFencedAt = time.Now()
+			}
+			d.byID[owner.config.ID] = owner
+			if tc.replaced {
+				// The sandbox still resolves by its old execution route.
+				d.byID[owner.config.ID] = &executionNode{
+					config: owner.config, info: owner.info, service: replacementSvc, capabilityObserved: true,
+				}
+			}
+			d.mu.Unlock()
+
+			if tc.want != 204 {
+				if res, raw := doE2BReq(t, srv, apiKey, "PUT", path, missingSecret); res.StatusCode != tc.want {
+					t.Fatalf("capability refusal must precede secret resolution: got %d, want %d: %s", res.StatusCode, tc.want, raw)
+				}
+			}
+			res, raw := doE2BReq(t, srv, apiKey, "PUT", path, subs)
+			if res.StatusCode != tc.want || bytes.Contains(raw, []byte(secret)) {
+				t.Fatalf("substitution update: got %d, want %d; response leaked secret: %t", res.StatusCode, tc.want, bytes.Contains(raw, []byte(secret)))
+			}
+			svc.mu.Lock()
+			defer svc.mu.Unlock()
+			if replacementSvc.updateCalls != 0 {
+				t.Fatal("update fell back to the replacement")
+			}
+			if tc.want == 204 {
+				if svc.updateCalls != 2 || len(svc.lastUpdateCreds) != 1 || len(svc.lastUpdateCreds[0].Substitutions) != 1 ||
+					string(svc.lastUpdateCreds[0].Substitutions[0].Secret) != secret {
+					t.Fatal("capable update did not dispatch the resolved substitution")
+				}
+			} else if svc.updateCalls != 1 || len(svc.lastUpdateCreds) != 1 || string(svc.lastUpdateCreds[0].Headers["X-Legacy"]) != "legacy-value" {
+				t.Fatal("refused update reached the owner or changed the node's network")
+			}
+		})
 	}
 }
 

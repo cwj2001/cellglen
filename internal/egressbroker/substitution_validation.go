@@ -101,15 +101,18 @@ func (seen *substitutionNames) add(sub PlaceholderSubstitution) error {
 	return nil
 }
 
+func urlUnreserved(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+		c == '.' || c == '_' || c == '~' || c == '-'
+}
+
 func validDynamicPlaceholder(s string) bool {
 	if len(s) < minDynamicPlaceholderLength || len(s) > maxDynamicPlaceholderLength ||
 		(len(s) < generatedPlaceholderLength && strings.EqualFold(s[:len(PlaceholderPrefix)], PlaceholderPrefix)) {
 		return false
 	}
 	for i := range len(s) {
-		c := s[i]
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
-			c == '.' || c == '_' || c == '~' || c == '-') {
+		if !urlUnreserved(s[i]) {
 			return false
 		}
 	}
@@ -135,6 +138,11 @@ func normalizeSubstitution(sub PlaceholderSubstitution, fixedHeaders map[string]
 			}
 		}
 		sub.Surfaces = slices.Clone(sub.Surfaces)
+	}
+	// HTTP trims outer spaces on the wire. A trimmed echo could escape
+	// redaction of the original value. Tabs are forbidden on every surface.
+	if slices.Contains(sub.Surfaces, SurfaceHeader) && (sub.Secret[0] == ' ' || sub.Secret[len(sub.Secret)-1] == ' ') {
+		return PlaceholderSubstitution{}, errors.New("outer spaces forbidden in dynamic header substitution secret")
 	}
 	path := slices.Contains(sub.Surfaces, SurfacePath)
 	for _, c := range sub.Secret {

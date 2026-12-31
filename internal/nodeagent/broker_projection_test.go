@@ -13,6 +13,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 const (
@@ -50,15 +51,18 @@ func TestBrokerProjectionAdmissionUpdateAndDisconnect(t *testing.T) {
 	protected := team
 	protected.Name, protected.Origin = "protected", "https://static.example.com"
 	protected.EnvVar, protected.RequirePlaceholder = "node_tls_reject_unauthorized", "fixture_protected_env"
+	replacement := team
+	replacement.Name, replacement.Origin = "replacement", "https://replacement.example.com"
+	replacement.EnvVar, replacement.RequirePlaceholder = "STATIC_REPLACEMENT", "fixture_static_replacement"
 	h.cfg.EgressBroker = &egressbroker.Config{Routes: []egressbroker.CredentialRouteConfig{
-		team, protected, {Name: "exact", Origin: "https://api.example.com:443", Secretless: true},
+		team, protected, replacement, {Name: "exact", Origin: "https://api.example.com:443", Secretless: true},
 	}}
 	eng := &updateNetworkTestEngine{domainLifecycleEngine: &domainLifecycleEngine{}, genByID: make(map[string]uint32)}
 	backend := &struct {
 		*suspensionStateEngine
 		rulesPolicy
 		networkUpdateEngine
-	}{base, rulesPolicy{names: []string{"exact", "protected", "team"}}, eng}
+	}{base, rulesPolicy{names: []string{"exact", "protected", "replacement", "team"}}, eng}
 	startRemoteSuspensionHarness(t, h, backend, false)
 	a := h.agent
 	a.egressDNS.listen = loopbackDNSListen
@@ -69,18 +73,19 @@ func TestBrokerProjectionAdmissionUpdateAndDisconnect(t *testing.T) {
 	create.Egress, create.DynamicCredentials = policy, projectionRoutes(63)
 	i, err := h.client.Create(ctx, create)
 	mustOK(t, err)
-	assertProjection := func(wantCount int) {
+	assertFullProjection := func() string {
 		t.Helper()
 		init, err := a.BrokerInitFor(i.ID, []string{"team"})
 		mustOK(t, err)
-		if init.CAPEM == "" || len(init.EnvVars) != wantCount || init.EnvVars[projectionStaticEnv] != projectionStaticPlaceholder {
+		if init.CAPEM == "" || len(init.EnvVars) != 64 || init.EnvVars[projectionStaticEnv] != projectionStaticPlaceholder {
 			t.Fatal("unexpected guest broker projection")
 		}
-		if wantCount == 64 && (init.EnvVars["DYNAMIC_000"] != "fixture_dynamic_000" || init.EnvVars["DYNAMIC_062"] != "fixture_dynamic_062") {
+		if init.EnvVars["DYNAMIC_000"] != "fixture_dynamic_000" || init.EnvVars["DYNAMIC_062"] != "fixture_dynamic_062" {
 			t.Fatal("dynamic environment keys did not reach the guest projection")
 		}
+		return init.CAPEM
 	}
-	assertProjection(64)
+	assertFullProjection()
 	update := func(id string, p egress.Request, routes []egressbroker.DynamicRoute) error {
 		_, err := h.client.UpdateNetwork(ctx, UpdateNetworkRequest{ID: i.ID, OperationID: id, Egress: p, DynamicCredentials: routes})
 		return err
@@ -88,8 +93,8 @@ func TestBrokerProjectionAdmissionUpdateAndDisconnect(t *testing.T) {
 	mustOK(t, update("baseline", policy, projectionRoutes(63)))
 	current, err := h.client.Instance(ctx, i.ID)
 	mustOK(t, err)
-	ca, _, initial, stream := a.sandboxBrokerSessionWithCtx(i.ID)
-	defer egressbroker.ClearDynamicRoutes(initial)
+	_, _, initial, stream := a.sandboxBrokerSessionWithCtx(i.ID)
+	egressbroker.ClearDynamicRoutes(initial)
 	for _, tc := range []struct {
 		name   string
 		route  string
@@ -134,7 +139,7 @@ func TestBrokerProjectionAdmissionUpdateAndDisconnect(t *testing.T) {
 	if after.Egress.Digest != current.Egress.Digest || updateCalls != 1 || stream.Err() != nil {
 		t.Fatal("rejected updates changed policy, reached the native engine, or revoked the live session")
 	}
-	assertProjection(64)
+	originalPEM := assertFullProjection()
 
 	a.egressBroker.mu.Lock()
 	binding := a.egressBroker.listeners["birth-"+i.ID]
@@ -144,43 +149,81 @@ func TestBrokerProjectionAdmissionUpdateAndDisconnect(t *testing.T) {
 	}
 	listener := binding.listener
 	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM([]byte(ca.CertPEMString())) {
+	if !roots.AppendCertsFromPEM([]byte(originalPEM)) {
 		t.Fatal("invalid sandbox CA")
 	}
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: time.Second}, "tcp", listener.Addr().String(), &tls.Config{
-		RootCAs: roots, ServerName: "api.example.com", MinVersion: tls.VersionTLS12,
-	})
-	mustOK(t, err)
+	trust := &tls.Config{RootCAs: roots, ServerName: "api.example.com", MinVersion: tls.VersionTLS12}
+	connect := func(stage string) *tls.Conn {
+		t.Helper()
+		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: time.Second}, "tcp", listener.Addr().String(), trust)
+		if err != nil {
+			t.Fatalf("%s: TLS handshake with the original guest CA: %v", stage, err)
+		}
+		return conn
+	}
+	conn := connect("before update")
 	defer conn.Close()
 
+	revised := policy
+	revised.CredentialRoutes = []string{replacement.Name}
 	rotated := projectionRoutes(1)
 	rotated[0].Substitutions[0].Secret = []byte("fixture-dynamic-after")
-	mustOK(t, update("rotate", policy, rotated))
+
+	eng.updMu.Lock()
+	eng.failNext = &worker.ImmutableNetworkModeError{}
+	eng.updMu.Unlock()
+	var refused *Error
+	if err := update("rotate-refused", revised, rotated); !errors.As(err, &refused) || !NotAccepted(err) || refused.Code != "immutable_network_mode" {
+		t.Fatalf("expected refusal after staging the replacement: %v", err)
+	}
+	if stream.Err() != nil || assertFullProjection() != originalPEM {
+		t.Fatal("refused replacement altered the live session")
+	}
+
+	mustOK(t, update("rotate", revised, rotated))
 	mustOK(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
 	_, err = conn.Read(make([]byte, 1))
 	var netErr net.Error
 	if err == nil || errors.As(err, &netErr) && netErr.Timeout() || stream.Err() == nil {
 		t.Fatalf("successful rotation did not disconnect the old broker stream: %v", err)
 	}
-	newCA, _, active, _ := a.sandboxBrokerSessionWithCtx(i.ID)
+	reconnected := connect("after changing named grants and rotating the dynamic credential")
+	reconnected.Close()
+
+	updated, err := h.client.Instance(ctx, i.ID)
+	mustOK(t, err)
+	if grants := updated.Egress.CredentialRouteGrants; len(grants) != 1 || grants[0].Name != replacement.Name || grants[0].Origin != replacement.Origin {
+		t.Fatal("network update did not replace the named grant")
+	}
+	_, _, active, _ := a.sandboxBrokerSessionWithCtx(i.ID)
 	defer egressbroker.ClearDynamicRoutes(active)
-	if newCA != ca || len(active) != 1 || len(active[0].Substitutions) != 1 ||
+	if len(active) != 1 || len(active[0].Substitutions) != 1 ||
 		active[0].Substitutions[0].Placeholder != "fixture_dynamic_000" || string(active[0].Substitutions[0].Secret) != "fixture-dynamic-after" {
 		t.Fatal("rotation did not retain the explicit placeholder while replacing the broker secret")
 	}
-	guest, err := a.BrokerInitFor(i.ID, []string{"team"})
+	guest, err := a.BrokerInitFor(i.ID, revised.CredentialRoutes)
 	mustOK(t, err)
-	want := map[string]string{projectionStaticEnv: projectionStaticPlaceholder, "DYNAMIC_000": "fixture_dynamic_000"}
+	want := map[string]string{"STATIC_REPLACEMENT": "fixture_static_replacement", "DYNAMIC_000": "fixture_dynamic_000"}
 	eng.updMu.Lock()
-	updatedEnv := eng.lastBroker.EnvVars
+	workerInit := eng.lastBroker
 	eng.updMu.Unlock()
-	if !maps.Equal(want, updatedEnv) || !maps.Equal(want, guest.EnvVars) {
-		t.Fatal("rotated broker and guest environment projections differ")
+	if workerInit.CAPEM != originalPEM || guest.CAPEM != originalPEM ||
+		!maps.Equal(want, workerInit.EnvVars) || !maps.Equal(want, guest.EnvVars) {
+		t.Fatal("worker and guest must receive the original CA with only the replacement environment")
 	}
-	mustOK(t, update("omit-rules", policy, nil))
-	assertProjection(1)
-	if len(a.activeDynamicBrokerHosts(i.ID)) != 0 {
-		t.Fatal("omitting rules retained old substitutions")
+	mustOK(t, update("omit-rules", revised, nil))
+	guest, err = a.BrokerInitFor(i.ID, revised.CredentialRoutes)
+	mustOK(t, err)
+	if guest.CAPEM != originalPEM || !maps.Equal(guest.EnvVars, map[string]string{"STATIC_REPLACEMENT": "fixture_static_replacement"}) ||
+		len(a.activeDynamicBrokerHosts(i.ID)) != 0 {
+		t.Fatal("omitting rules did not preserve just the named route's projection and CA")
+	}
+	mustOK(t, update("disable-broker", egress.Request{}, nil))
+	mustOK(t, update("reenable-broker", revised, nil))
+	guest, err = a.BrokerInitFor(i.ID, revised.CredentialRoutes)
+	mustOK(t, err)
+	if guest.CAPEM == "" || guest.CAPEM == originalPEM {
+		t.Fatal("re-enabling the broker must not reuse a retired CA")
 	}
 	mustOK(t, h.client.Remove(ctx, i.ID))
 }

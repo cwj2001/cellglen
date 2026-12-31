@@ -184,7 +184,7 @@ Workload egress defaults to **deny**. Choose **either** the E2B selector fields 
   - Entries accept numeric IP/CIDRs and canonical exact FQDNs (`api.example.com`) or subdomain wildcards (`*.cdn.example.com`, at least two suffix labels—`*` and `*.com` are rejected). URLs, ports, and zone IDs return `400`.
   - Requested set is `(baseline - denyOut) union allowOut`, where `baseline` is all TCP/UDP only when `allow_internet_access: true` (otherwise empty).
   - `allowPublicTraffic` accepts only `false`. In an E2B Python SDK create network object, set `allow_public_traffic=False`; the CellGlen Python SDK takes wire keys inside `network`, e.g. `network={"allowPublicTraffic": False}`. Unsupported fields include `egressProxy`, `maskRequestHost`, and `httpsPorts`.
-  - `network.rules` maps HTTPS host patterns to arrays of `transform` rules with fixed `headers`, [placeholder substitutions](../guides/credentials.md#select-credentials-with-placeholders), or both. `match` (`methods`, `pathPrefixes`) is for substitutions only; it cannot scope fixed headers. Values can reference `${e2b.secrets.<name>}`; the controller resolves references and rejects unknown secrets with `400`. Use vault references rather than putting credential values in rules.
+  - `network.rules` maps HTTPS host patterns to arrays of `transform` rules with fixed `headers`, [placeholder substitutions](#tier-2-placeholder-substitutions), or both. Values can reference `${e2b.secrets.<name>}`; the controller resolves references and rejects unknown secrets with `400`. Use vault references rather than putting credential values in rules.
 - **Native `egress` selector** (for per-transport/port precision and [credential brokering](../guides/credentials.md)):
   ```json
   {
@@ -198,6 +198,26 @@ Workload egress defaults to **deny**. Choose **either** the E2B selector fields 
 
 - **Ceiling intersection**: the owning node intersects workload destinations with `/etc/cellglen/vmm-helper.json` (out-of-ceiling entries are dropped; a nonempty request with an empty intersection returns `400 egress_not_permitted`; named credential routes must appear in the ceiling).
 - **Response metadata**: exposes `egress: {version, digest, effective, dns, ipv6}` plus `domains`, `domainDeny`, `credentialRoutes`, and `brokerHosts` when present (policy metadata only, never secrets). Live updates never modify existing snapshots.
+
+#### Tier-2 placeholder substitutions
+
+Use `network.rules` on `POST /v2/sandboxes` or top-level `rules` on `PUT /sandboxes/{id}/network`. Each `transform.substitutions` entry replaces a guest-visible `placeholder` with its resolved `value` on the execution host. One request can use several tokens. Replacements are not scanned again. See the [vault and rotation example](../guides/credentials.md#select-credentials-with-placeholders).
+
+| Field or boundary | Contract |
+| --- | --- |
+| Compatibility | Upgrade node agents **before** the controller. Creation and retries require an observed `dynamicPlaceholderSubstitutions: true` for nonempty substitutions. A substitution update returns `503` if the owner is unobserved, replaced or fenced; `501` if an active, observed owner lacks support. Fixed headers alone do not require this capability. |
+| Route selection | HTTPS port `443`. Exact host wins over wildcard; otherwise the longest suffix wins. Rules from different patterns do not merge. `match.methods` and `match.pathPrefixes` restrict substitutions only. A rule with `match` cannot set fixed headers. Every rule needs nonempty `headers` or `substitutions`. |
+| Named grants | `credentialRoutes` retain exact single-header selection. On create, native `egress` and `network` are mutually exclusive. On update, native `egress` can accompany top-level `rules`, but a named grant and dynamic substitutions cannot claim the same exact host and port. |
+| Quotas | Per host: 48 rules, 16 fixed headers, 32 substitutions. Per sandbox: 64 substitutions and 65,507 bytes of canonical rules JSON including base64-encoded values. |
+| `placeholder`, `envVar` | Explicit tokens: 12–128 ASCII letters, digits or `._~-`; `cg_ph_` tokens need at least 30 characters. Omit `placeholder` only with `envVar` to generate `cg_ph_` plus 24 hex digits. Tokens cannot duplicate or contain one another, ignoring case. Broker environment names must be unique and unprotected; 64 keys total including named routes. |
+| `value` | Required; 4–16,384 UTF-8 bytes after expansion, no ASCII controls. Header credentials cannot start or end with a space. Path credentials cannot contain `/` or `\`. |
+| `surfaces` | Defaults to `["header"]`. Select distinct `header`, `query`, `path`, `body` surfaces. An unauthorized token in an inspected component returns `403`, including header names, query/form keys and JSON object keys. |
+| Headers | `headerNames`: up to 32 case-insensitive names, only with `header`. An empty list matches eligible headers. Fixed headers, `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, connection-listed fields, `Keep-Alive`, `Proxy-*`, `TE`, `Upgrade`, `Trailer`, `Content-Type`, `Content-Encoding` and `Accept-Encoding` are excluded. A hit in a multi-value field or a rewritten value over 16 KiB returns `400`. |
+| URL | `queryParams`: up to 32 case-sensitive decoded keys, only with `query`. An empty list matches all values. Changed values and path segments are URL-encoded. Query limit: 64 KiB (`414`); rewritten path limit: 16 KiB (`400`). |
+| Body | Only a matching `body` rule enables inspection. Duplicate `Content-Type` is rejected (`400`); fixed headers cannot set `Content-Type` or `Content-Encoding` on a body route. JSON (`application/json` or `application/*+json`, UTF-8) string values and `application/x-www-form-urlencoded` values are eligible. Input and encoded output each have a limit of 1 MiB or `maxRequestBodyBytes`, whichever is smaller (`413`). Compressed, multipart and other opaque bodies stream unchecked and unchanged. |
+| Response redaction | Protects injected substitution and file/provider values of at least 4 bytes, sensitive fixed header values of at least 8 bytes and the URL/JSON escapes actually used for substitutions. More than 128 distinct required patterns returns `403` before dispatch. Other transformations and WebSocket frames after upgrade are not covered. |
+| Live replacement | Omitted rules are cleared. While brokering stays enabled, the sandbox retains its CA even if named grants change. Existing connections close; reconnect using the same explicit placeholder to pick up a rotated value. Only new processes receive updated environment defaults. Admission refusal leaves the old policy intact; uncertain failures after application starts require reconciliation. |
+| Hibernation | Without `dynamicRulesKeyFile` at freeze time, reapply dynamic rules after hibernation. Sealed rules use v1 without substitutions and v2 with them. A node unable to authenticate the envelope version or key refuses resume; it does not restore a partial policy. |
 
 ### Update a running sandbox
 

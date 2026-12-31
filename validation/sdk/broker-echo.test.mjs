@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { assertBrokerAbsent, assertBrokerEcho, assertSubstitutionEcho } from './broker-echo.mjs'
@@ -18,6 +19,33 @@ test('upstream receipt proves the rotated value independently of guest redaction
   assert.throws(() => assertBrokerEcho(echo('Bearer stale', '[REDACTED]'), header, synthetic), /expected header/)
   assert.throws(() => assertBrokerEcho(correct, 'X-Other', synthetic), /expected header/)
   assertBrokerAbsent('{"headerSHA256":{}}', header, synthetic)
+})
+
+test('optional Tier-2 acceptance reports a skipped scenario without claiming success', () => {
+  const result = spawnSync(process.execPath, ['e2b-compat.mjs'], {
+    cwd: import.meta.dirname, encoding: 'utf8', env: {},
+  })
+  assert.match(result.stdout, /Tier-2 substitution: SKIPPED/)
+  assert.match(result.stderr, /CELLGLEN_API_URL and CELLGLEN_API_KEY are required/)
+  assert.doesNotMatch(result.stdout, /PASSED/)
+})
+
+test('mandatory Tier-2 acceptance refuses incomplete lab settings before starting the SDK', () => {
+  const lab = {
+    CELLGLEN_TEMPLATE: 'python',
+    CELLGLEN_TEST_HTTPS_HOST: 'api.mock.test',
+    CELLGLEN_TEST_HTTPS_ECHO_URL: 'https://api.mock.test/echo',
+  }
+  for (const missing of Object.keys(lab)) {
+    const result = spawnSync(process.execPath, ['e2b-compat.mjs'], {
+      cwd: import.meta.dirname, encoding: 'utf8',
+      env: { ...lab, [missing]: '', CELLGLEN_REQUIRE_SUBSTITUTION_ACCEPTANCE: '1' },
+    })
+    assert.equal(result.status, 2)
+    assert.match(result.stdout, /Tier-2 substitution: SKIPPED/)
+    assert.match(result.stderr, /CELLGLEN_REQUIRE_SUBSTITUTION_ACCEPTANCE=1/)
+    assert.doesNotMatch(result.stdout, /ALL CHECKS PASSED/)
+  }
 })
 
 test('substitution receipts require both body formats, encoded echoes and the current key', () => {

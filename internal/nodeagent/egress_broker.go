@@ -576,8 +576,7 @@ func (a *Agent) ensureSandboxBrokerSessionState(sandboxID string, routes []strin
 }
 
 // stageSandboxBrokerSession prepares a replacement broker session without
-// mutating or closing the currently active session, so a failed UpdateNetwork
-// preserves existing static CAs and cg_ph_ placeholders untouched.
+// mutating or closing the currently active session.
 func (a *Agent) stageSandboxBrokerSession(sandboxID string, captured egress.Captured, admission *egressbroker.RouteAdmission, dynamicRoutes []egressbroker.DynamicRoute) (*sandboxBrokerSession, error) {
 	b := a.egressBroker
 	if b == nil || b.broker == nil {
@@ -593,10 +592,10 @@ func (a *Agent) stageSandboxBrokerSession(sandboxID string, captured egress.Capt
 	if b.closed || a.selfFenced.Load() {
 		return nil, ErrClosed
 	}
-	// Only a previously installed CA may be shared. Even when names have
-	// not changed, placeholders and env keys come from this admission.
+	// Trust belongs to the live sandbox, not its named grants. Share only
+	// its installed CA; the staged authority and env come from this admission.
 	var ca *egressbroker.EphemeralCA
-	if existing := b.sessions[sandboxID]; existing != nil && slices.Equal(existing.routes, routes) {
+	if existing := b.sessions[sandboxID]; existing != nil {
 		ca = existing.ca
 	}
 	if ca == nil {

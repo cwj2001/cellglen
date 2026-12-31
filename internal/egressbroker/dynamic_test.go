@@ -172,6 +172,30 @@ func TestDynamicSubstitutionCanonicalOwnership(t *testing.T) {
 	ClearDynamicRoutes(cloned)
 }
 
+func TestSubstitutionHeaderWhitespace(t *testing.T) {
+	for _, tc := range []struct {
+		secret   string
+		surfaces []PlaceholderSurface
+		valid    bool
+	}{
+		{" leading", nil, false}, // omitted surfaces default to header
+		{"trailing ", []PlaceholderSurface{SurfaceQuery, SurfaceHeader}, false},
+		{"\tleading", []PlaceholderSurface{SurfaceHeader}, false},
+		{"trailing\t", nil, false},
+		{"internal space", nil, true},
+		{" both ", []PlaceholderSurface{SurfaceQuery, SurfaceBody, SurfacePath}, true},
+	} {
+		route := tier2FixtureRoute()
+		route.Substitutions[0].Secret = []byte(tc.secret)
+		route.Substitutions[0].Surfaces = tc.surfaces
+		got, err := ValidateDynamicRoutes([]DynamicRoute{route})
+		if (err == nil) != tc.valid || tc.valid && string(got[0].Substitutions[0].Secret) != tc.secret {
+			t.Errorf("wrong whitespace handling for surfaces %v: %v", tc.surfaces, err)
+		}
+		ClearDynamicRoutes(got)
+	}
+}
+
 func TestDynamicSubstitutionRejectsUnsafeRules(t *testing.T) {
 	editSub := func(fn func(*PlaceholderSubstitution)) func(*DynamicRoute) {
 		return func(r *DynamicRoute) { fn(&r.Substitutions[0]) }

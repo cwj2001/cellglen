@@ -201,6 +201,9 @@ func TestSubstitutionAuthorization(t *testing.T) {
 		{"header-name", "POST", "/v1", http.Header{"X-" + strings.ToUpper(accountA): {"foo"}}, "", "", 403},
 		{"header-value", "POST", "/v1", http.Header{"X-Not-Token": {accountA}}, "", "", 403},
 		{"multi-header", "POST", "/v1", http.Header{"X-Token": {accountA, "also"}}, "", "", 400},
+		{"multi-header-foreign-last", "POST", "/v1", http.Header{"X-Token": {accountA, other}}, "", "", 403},
+		{"multi-header-foreign-first", "POST", "/v1", http.Header{"X-Token": {other, accountA}}, "", "", 403},
+		{"multi-header-foreign-elsewhere", "POST", "/v1", http.Header{"X-Token": {accountA, "also"}, "X-Other": {other}}, "", "", 403},
 		{"case-duplicate", "POST", "/v1", http.Header{"X-Token": {accountA}, "x-token": {"also"}}, "", "", 400},
 		{"fixed-owner", "POST", "/v1", http.Header{"X-Owned": {accountB}}, "", "", 403},
 		{"connection-option", "POST", "/v1", http.Header{"Connection": {"X-Token"}, "X-Token": {accountA}}, "", "", 403},
@@ -224,6 +227,10 @@ func TestSubstitutionAuthorization(t *testing.T) {
 		{"form-bad", "POST", "/v1", nil, formType, "x=%ZZ", 400},
 		{"form-bad-foreign", "POST", "/v1", nil, formType, "bad=%ZZ&key=" + encoded, 403},
 		{"form-bad-raw", "POST", "/v1", nil, formType, "key=" + accountA + "%ZZ", 403},
+		{"media-json-first", "POST", "/v1", http.Header{"Content-Type": {jsonType, "text/plain"}}, "", `"` + accountB + `"`, 400},
+		{"media-json-last", "POST", "/v1", http.Header{"Content-Type": {"text/plain", jsonType}}, "", `"` + accountB + `"`, 400},
+		{"media-form-first", "POST", "/v1", http.Header{"Content-Type": {formType, "text/plain"}}, "", "k=" + accountB, 400},
+		{"media-form-last", "POST", "/v1", http.Header{"Content-Type": {"text/plain", formType}}, "", "k=" + accountB, 400},
 		{"media-stripped", "POST", "/v1", http.Header{"Connection": {"Content-Type"}}, jsonType, `"` + accountB + `"`, 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -455,6 +462,89 @@ func TestSubstitutionRequestLimits(t *testing.T) {
 		if resp.StatusCode != 413 {
 			t.Errorf("chunked input or expanded output escaped configured cap: %d", resp.StatusCode)
 		}
+	}
+}
+
+func TestSubstitutionEncodedLimits(t *testing.T) {
+	// Each raw replacement fits with room to spare. The exact boundary is
+	// determined by the wire encoding, including earlier fields and quotes.
+	const secret = "!!!\" +&\u2028\u2029"
+	const query = "%21%21%21%22+%2B%26%E2%80%A8%E2%80%A9"
+	const segment = "%21%21%21%22%20+&%E2%80%A8%E2%80%A9"
+	const quoted = `!!!\" +&\u2028\u2029`
+	const bodyLimit = 64
+	var calls atomic.Int32
+	up, _, ca := startDomainTLSUpstream(t, t.TempDir(), "ca.pem", []string{protocolHost}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		switch r.Header.Get("Content-Type") {
+		case "application/json":
+			if len(body) != bodyLimit || !strings.HasSuffix(string(body), `\t\u0000`+quoted+`"`) {
+				t.Error("wrong JSON encoding at limit")
+			}
+		case "application/x-www-form-urlencoded":
+			if len(body) != bodyLimit || !strings.HasSuffix(string(body), query) {
+				t.Error("wrong form encoding at limit")
+			}
+		default:
+			if r.URL.RawQuery != "" {
+				if len(r.URL.RawQuery) != 64<<10 || !strings.HasSuffix(r.URL.RawQuery, query) {
+					t.Error("wrong query encoding at limit")
+				}
+			} else if len(r.URL.EscapedPath()) != 16<<10 || !strings.HasSuffix(r.URL.EscapedPath(), segment) {
+				t.Error("wrong path encoding at limit")
+			}
+		}
+		w.WriteHeader(204)
+	}))
+	b, err := NewBroker(Config{DynamicCAFile: ca, MaxRequestBodyBytes: bodyLimit}, protocolOptions(up))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.Close)
+	g := protocolGrant()
+	g.DynamicRoutes[0].Substitutions = []PlaceholderSubstitution{{
+		Placeholder: accountA, Secret: []byte(secret), Surfaces: []PlaceholderSurface{SurfaceQuery, SurfacePath, SurfaceBody},
+	}}
+	for _, tc := range []struct {
+		name, media, prefix, suffix, encoded string
+		limit, over                          int
+	}{
+		{"query", "", "k=" + accountA + "&k=", "", query, 64 << 10, 414},
+		{"path", "", "/" + accountA + "/", "", segment, 16 << 10, 400},
+		{"form", "application/x-www-form-urlencoded", "k=a&v=", "", query, bodyLimit, 413},
+		{"json", "application/json", `  "`, `\t\u0000`, quoted, bodyLimit, 413},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			end := ""
+			if tc.name == "json" {
+				end = `"`
+			}
+			fixed := strings.ReplaceAll(tc.prefix, accountA, tc.encoded) + tc.suffix + tc.encoded + end
+			for extra, status := range []int{204, tc.over} {
+				input := tc.prefix + strings.Repeat("x", tc.limit-len(fixed)+extra) + tc.suffix + accountA + end
+				path, body := "/", input
+				h := make(http.Header)
+				switch tc.name {
+				case "query":
+					path, body = "/?"+input, ""
+				case "path":
+					path, body = input, ""
+				default:
+					h.Set("Content-Type", tc.media)
+				}
+				w := substitutionRequest(t, b, g, protocolHost, "POST", path, h, body)
+				if w.Code != status {
+					t.Fatalf("encoded size %d: got %d, want %d", tc.limit+extra, w.Code, status)
+				}
+			}
+		})
+	}
+	if calls.Load() != 4 {
+		t.Fatal("over-limit encoding reached upstream")
 	}
 }
 

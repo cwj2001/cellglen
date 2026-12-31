@@ -484,20 +484,25 @@ func (s *sandboxGateway) e2bUpdateNetwork(w http.ResponseWriter, r *http.Request
 		s.instanceError(w, err)
 		return
 	}
-	updater, ok := node.service.(nodeagent.NetworkUpdateService)
-	if !ok {
-		reject(w, http.StatusNotImplemented, "runtime network updates are not supported")
-		return
-	}
-
 	if hasNetworkRuleSubstitutions(parsedRules) {
 		s.router.mu.RLock()
-		supported := s.router.byID[node.config.ID] == node && node.supportsPlaceholderSubstitutions()
+		observed, supported := node.capabilityObserved, node.info.DynamicPlaceholderSubstitutions
+		active := s.router.byID[node.config.ID] == node && !s.isNodeFencedLocked(node)
 		s.router.mu.RUnlock()
+		if !observed || !active {
+			reject(w, http.StatusServiceUnavailable, "execution node unavailable")
+			return
+		}
 		if !supported {
 			reject(w, http.StatusNotImplemented, "execution node does not support dynamic placeholder substitutions")
 			return
 		}
+	}
+
+	updater, ok := node.service.(nodeagent.NetworkUpdateService)
+	if !ok {
+		reject(w, http.StatusNotImplemented, "runtime network updates are not supported")
+		return
 	}
 
 	dynCreds, err := s.resolveNetworkRules(r.Context(), parsedRules)

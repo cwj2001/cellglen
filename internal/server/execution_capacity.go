@@ -218,7 +218,7 @@ func (d *executionRouter) sampleCapacity(r *capacityRequest) {
 					weight = n.placement.headroom().startupSlots(demand.cpuMilli)
 				}
 			} else {
-				if r.requiresPlaceholderSubstitutions && !n.supportsPlaceholderSubstitutions() ||
+				if r.requiresPlaceholderSubstitutions && n.capabilityObserved && !n.info.DynamicPlaceholderSubstitutions ||
 					!r.labels.allows(n) || !d.allowsScheduling(n, r.tolerations) {
 					continue
 				}

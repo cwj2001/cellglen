@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const maxBodySubstitutionBytes = 1 << 20
@@ -80,7 +81,7 @@ func (p *substitutionPlan) bufferBody(ctx context.Context, w http.ResponseWriter
 	listed := connectionListedHeaders(r.Header)
 	_, stripType := listed["content-type"]
 	_, stripEncoding := listed["content-encoding"]
-	if len(r.Header.Values("Content-Type")) != 1 || stripType || stripEncoding {
+	if stripType || stripEncoding {
 		return nil, invalidSubstitutionHeader
 	}
 	limit := int(min(maxRequest, maxBodySubstitutionBytes))
@@ -117,6 +118,36 @@ func (p *substitutionPlan) bufferBody(ctx context.Context, w http.ResponseWriter
 	}
 	clear(raw)
 	return rewritten, denied
+}
+
+// Encoder buffers the entire value before calling Write. Account for the
+// quotes and SetEscapeHTML(false) escapes before handing it a large string.
+func fitsJSONString(v string, remaining int) bool {
+	remaining -= 2
+	if 6*len(v) <= remaining {
+		return true
+	}
+	remaining -= len(v)
+	for i, r := range v {
+		switch r {
+		case '"', '\\', '\b', '\f', '\n', '\r', '\t':
+			remaining--
+		case '\u2028', '\u2029':
+			remaining -= 3 // three UTF-8 bytes become six ASCII bytes
+		case utf8.RuneError:
+			if _, n := utf8.DecodeRuneInString(v[i:]); n == 1 {
+				remaining -= 5 // invalid byte becomes \ufffd
+			}
+		default:
+			if r < 0x20 {
+				remaining -= 5
+			}
+		}
+		if remaining < 0 {
+			return false
+		}
+	}
+	return remaining >= 0
 }
 
 func quoteJSONString(v string) []byte {
@@ -180,16 +211,11 @@ func (p *substitutionPlan) rewriteJSON(raw []byte, limit int) ([]byte, *substitu
 		}
 		remaining := limit - len(out) - (begin - start)
 		replaced, ok := p.replace(v, SurfaceBody, remaining-2)
-		if !ok {
+		if !ok || !fitsJSONString(replaced, remaining) {
 			clear(out)
 			return nil, substitutionBodyTooLarge
 		}
 		quoted := quoteJSONString(replaced)
-		if len(quoted) > remaining {
-			clear(quoted)
-			clear(out)
-			return nil, substitutionBodyTooLarge
-		}
 		out = append(out, raw[start:begin]...)
 		out = append(out, quoted...)
 		clear(quoted)

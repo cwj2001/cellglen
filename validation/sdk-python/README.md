@@ -140,4 +140,5 @@ With `CELLGLEN_TEMPLATE=python`, `CELLGLEN_TEST_HTTPS_HOST=api.mock.test` and
 `CELLGLEN_TEST_HTTPS_ECHO_URL=https://api.mock.test/echo`, the suite also uses
 `mock-infra`'s `/substitution/{token}` endpoint to check header, query, path,
 JSON and form injection and redaction before and after a live key rotation
-from a single guest process.
+from a single guest process. Set `CELLGLEN_REQUIRE_SUBSTITUTION_ACCEPTANCE=1`
+to fail before starting the suite if this scenario would be skipped.
