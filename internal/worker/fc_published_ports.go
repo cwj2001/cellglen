@@ -70,7 +70,8 @@ func (f *Firecracker) UpdatePublishedPorts(ctx context.Context, i core.Instance,
 	ctx, cancel := f.w.operation(ctx)
 	defer cancel()
 	helper := f.w.config.Helper
-	updated, err := firecracker.UpdateNetwork(f.w.config.HelperContext(ctx), helper, i.ID, n.Index, plan)
+	nativeID := f.resolveRunBinding(i.ID).nativeID
+	updated, err := firecracker.UpdateNetwork(f.w.config.HelperContext(ctx), helper, nativeID, n.Index, plan)
 	if err != nil {
 		return fmt.Errorf("update published ports: %w", err)
 	}

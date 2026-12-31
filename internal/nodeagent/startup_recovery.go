@@ -2,8 +2,77 @@ package nodeagent
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/worker"
 )
+
+// Builders and anonymous native runs must resolve custody before either
+// inventory validation or the reboot path's ordinary binding reclamation.
+func (a *Agent) recoverStartupNativeRuns(parent context.Context) (map[string]bool, error) {
+	ctx, cancel := context.WithTimeout(parent, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+	defer cancel()
+	if reaper, ok := a.engine.(interface{ ReapOrphanedBuildVMs(context.Context) error }); ok {
+		if err := reaper.ReapOrphanedBuildVMs(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if recovery, ok := a.engine.(interface {
+		RecoverNativeRuns(context.Context, func(context.Context, string) (worker.NativeOperationEvidence, error)) (map[string]bool, error)
+	}); ok {
+		return recovery.RecoverNativeRuns(ctx, a.nativeOperationEvidence)
+	}
+	return nil, nil
+}
+
+// Pending is independent of witness validity. Report only an authenticated
+// launch completion to the native owner; ordinary reconciliation owns all
+// journal changes and must still prove the current run and application.
+func (a *Agent) nativeOperationEvidence(ctx context.Context, sid string) (worker.NativeOperationEvidence, error) {
+	var evidence worker.NativeOperationEvidence
+	tx, err := a.journal.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return evidence, err
+	}
+	defer tx.Rollback()
+
+	var phase string
+	err = tx.QueryRowContext(ctx, "SELECT phase FROM bindings WHERE id=? AND kind='instance'", sid).Scan(&phase)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return evidence, err
+	}
+	evidence.RewindPending = phase == "rewind-pending"
+
+	rows, err := tx.QueryContext(ctx, `SELECT o.key,o.digest,i.payload FROM operations o
+		LEFT JOIN intents i ON i.key=o.key WHERE o.sid=? AND o.phase='pending'`, sid)
+	if err != nil {
+		return evidence, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		evidence.Pending = true
+		var key, acceptedDigest string
+		var intent []byte
+		if err := rows.Scan(&key, &acceptedDigest, &intent); err != nil {
+			return evidence, err
+		}
+		var q command
+		if json.Unmarshal(intent, &q) != nil || q.Key != key || (q.Operation != "create" && q.Operation != "restore") ||
+			q.Create == nil || q.Create.ID != sid || digestPayload(intent) != acceptedDigest || digest(q) != acceptedDigest {
+			continue
+		}
+		w, err := a.readCompletion(key)
+		if err == nil && w.Entity == sid && w.Operation == q.Operation && w.CommandSHA256 == acceptedDigest &&
+			!w.Result.CustodyUnknown && a.validateCompletionLifetimeInTx(tx, q, w) == nil {
+			evidence.Witnessed = true
+			break
+		}
+	}
+	return evidence, errors.Join(rows.Err(), rows.Close(), ctx.Err())
+}
 
 // Startup inventory first rules out contradictory native ownership. A queued
 // binding has never crossed the native handoff; no witness, provisioning or

@@ -136,7 +136,7 @@ func TestControllerVolumeBootstrapRequiresProofOfEmptyState(t *testing.T) {
 			m, err := volumes.NewManager(volumes.ManagerConfig{Store: unavailableVolumeInventory{err: tc.err}})
 			mustOK(t, err)
 			a := &Agent{cfg: cfg, journal: j, volumeMgr: m, volumeRecoveryBudget: 10 * time.Millisecond}
-			err = a.recoverVolumes(t.Context())
+			err = a.recoverVolumes(t.Context(), nil)
 			if tc.start && err != nil || !tc.start && !errors.Is(err, tc.err) {
 				t.Fatalf("recovery error %v, want start=%v or original catalog error %v", err, tc.start, tc.err)
 			}

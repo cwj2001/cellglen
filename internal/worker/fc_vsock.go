@@ -29,26 +29,28 @@ type fcGuestVsock struct {
 
 // Only a durable no-NIC reservation may create a mux. Evicting connections
 // leaves that fact intact so a paused guest never falls back to TCP on wake.
-func (f *Firecracker) markVsockLocked(id string) {
+func (f *Firecracker) markVsockLocked(nativeID string) {
 	if f.vsocks == nil {
 		f.vsocks = make(map[string]*fcGuestVsock)
 	}
-	if _, ok := f.vsocks[id]; !ok {
-		f.vsocks[id] = nil
+	if _, ok := f.vsocks[nativeID]; !ok {
+		f.vsocks[nativeID] = nil
 	}
 }
 
-func (f *Firecracker) usesVsock(id string) bool {
+func (f *Firecracker) usesVsock(sid string) bool {
+	nativeID := f.resolveRunBinding(sid).nativeID
 	f.netMu.RLock()
 	defer f.netMu.RUnlock()
-	_, ok := f.vsocks[id]
+	_, ok := f.vsocks[nativeID]
 	return ok
 }
 
 // VsockTransport returns the current sandbox's pool, or nil for a TCP guest.
-func (f *Firecracker) VsockTransport(id string) (*http.Transport, error) {
+func (f *Firecracker) VsockTransport(sid string) (*http.Transport, error) {
+	nativeID := f.resolveRunBinding(sid).nativeID
 	f.netMu.RLock()
-	v, ok := f.vsocks[id]
+	v, ok := f.vsocks[nativeID]
 	f.netMu.RUnlock()
 	if !ok {
 		return nil, nil
@@ -58,11 +60,11 @@ func (f *Firecracker) VsockTransport(id string) (*http.Transport, error) {
 	}
 	f.netMu.Lock()
 	defer f.netMu.Unlock()
-	if v, ok = f.vsocks[id]; !ok {
+	if v, ok = f.vsocks[nativeID]; !ok {
 		return nil, net.ErrClosed
 	}
 	if v == nil {
-		path, err := firecracker.HostVsockUDSPath(f.jailStateDir, id)
+		path, err := firecracker.HostVsockUDSPath(f.jailStateDir, nativeID)
 		if err != nil {
 			return nil, err
 		}
@@ -71,16 +73,17 @@ func (f *Firecracker) VsockTransport(id string) (*http.Transport, error) {
 			return nil, err
 		}
 		v = &fcGuestVsock{tr, mux}
-		f.vsocks[id] = v
+		f.vsocks[nativeID] = v
 	}
 	return v.tr, nil
 }
 
-func (f *Firecracker) EvictVsock(id string) {
+func (f *Firecracker) EvictVsock(sid string) {
+	nativeID := f.resolveRunBinding(sid).nativeID
 	f.netMu.Lock()
-	v := f.vsocks[id]
+	v := f.vsocks[nativeID]
 	if v != nil {
-		f.vsocks[id] = nil
+		f.vsocks[nativeID] = nil
 	}
 	f.netMu.Unlock()
 	if v != nil {

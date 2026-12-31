@@ -464,7 +464,7 @@ func (a *Agent) noVolumeRecoveryState(ctx context.Context) bool {
 
 // recoverVolumes runs before serving or reconciling operations. The leases
 // identify the exact staged files, including suspended and sparse bindings.
-func (a *Agent) recoverVolumes(ctx context.Context) error {
+func (a *Agent) recoverVolumes(ctx context.Context, protected map[string]bool) error {
 	manager := a.volumeMgr
 	if manager == nil {
 		return nil
@@ -538,7 +538,7 @@ func (a *Agent) recoverVolumes(ctx context.Context) error {
 			continue
 		}
 		entry.summary = set.summary()
-		if a.rebootDetected {
+		if a.rebootDetected && !protected[id] {
 			dead, err := a.bootVolatile(ctx, id)
 			if err != nil {
 				return err

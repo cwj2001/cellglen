@@ -345,6 +345,52 @@ func TestUpgradePreflightSQLiteCustodyAndSidecars(t *testing.T) {
 	}
 }
 
+func TestUpgradePreflightSQLiteNativeCustody(t *testing.T) {
+	const metadata = `CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);`
+	for _, tc := range []struct {
+		name, schema, detail string
+		exit                 int
+	}{
+		{name: "old-ledger", detail: `"ready":true`},
+		{name: "unrelated-metadata", schema: metadata + `INSERT INTO metadata VALUES('identity', 'stored');`, detail: `"ready":true`},
+		{name: "binding-only", schema: metadata + `INSERT INTO metadata VALUES('native_binding:sandbox', 'not decoded');`,
+			detail: "resources.sqlite has retained native custody", exit: 4},
+		{name: "owner-only-v2", schema: `ALTER TABLE policy ADD COLUMN version INTEGER NOT NULL DEFAULT 2;` +
+			metadata + `INSERT INTO metadata VALUES('native_owner:physical', 'not decoded');`,
+			detail: "resources.sqlite has retained native custody", exit: 4},
+		{name: "unreadable-metadata", schema: `CREATE TABLE metadata (unexpected TEXT NOT NULL);`,
+			detail: "cannot read resources.sqlite schema or custody", exit: 4},
+		{name: "metadata-not-table", schema: `CREATE VIEW metadata AS SELECT 'unrelated' AS key;`,
+			detail: "cannot read resources.sqlite schema or custody", exit: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			setUpgradeNoProfile(t, root)
+			dir := filepath.Join(root, "deploy")
+			createUpgradeSQLiteDeployment(t, dir, 8, false)
+			if tc.schema != "" {
+				db, err := sql.Open("sqlite3", filepath.Join(dir, "resources", "resources.sqlite"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = db.Exec(tc.schema)
+				closeErr := db.Close()
+				if err != nil || closeErr != nil {
+					t.Fatalf("prepare stopped resource ledger: exec=%v close=%v", err, closeErr)
+				}
+			}
+
+			before := snapshotUpgradeFiles(t, dir)
+			var out, diag bytes.Buffer
+			exit := Run(t.Context(), []string{"upgrade", "preflight", "--dir", dir, "-o", "json"}, nil, &out, &diag)
+			if exit != tc.exit || !strings.Contains(out.String(), tc.detail) {
+				t.Fatalf("exit=%d, out=%q, diag=%q; want exit %d and %q", exit, &out, &diag, tc.exit, tc.detail)
+			}
+			assertUpgradeFilesUnchanged(t, dir, before)
+		})
+	}
+}
+
 func TestUpgradePreflightSQLitePendingRuntimeCPURetirement(t *testing.T) {
 	root := t.TempDir()
 	setUpgradeNoProfile(t, root)

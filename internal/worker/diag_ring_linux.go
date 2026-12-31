@@ -28,13 +28,13 @@ func (r *RuntimeCPURun) oomKilled(receipt RuntimeCPUReceipt) bool {
 	return ok && kills != 0
 }
 
-func (f *Firecracker) openVMSerial(id string) (*os.File, os.FileInfo) {
+func (f *Firecracker) openVMSerial(nativeID string) (*os.File, os.FileInfo) {
 	if f.jailStateDir == "" {
 		return nil, nil
 	}
 	// Pin one run's serial inode across the status and tail reads. The jail
 	// only grants traversal to the node, not permission to list the directory.
-	path := filepath.Join(f.jailStateDir, "vms", id, "serial.log")
+	path := filepath.Join(f.jailStateDir, "vms", nativeID, "serial.log")
 	fd, err := unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{
 		Flags:   unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK,
 		Resolve: unix.RESOLVE_NO_SYMLINKS,
@@ -52,7 +52,7 @@ func (f *Firecracker) openVMSerial(id string) (*os.File, os.FileInfo) {
 }
 
 func (f *Firecracker) readVMExitMetadata(ctx context.Context, id string) *diagnostics.VMExit {
-	file, _ := f.openVMSerial(id)
+	file, _ := f.openVMSerial(f.resolveRunBinding(id).nativeID)
 	if file != nil {
 		defer file.Close()
 	}
@@ -88,7 +88,7 @@ func (f *Firecracker) readVMLogs(ctx context.Context, id string, stopping bool) 
 	if !identifier.MatchString(id) {
 		return logs
 	}
-	file, info := f.openVMSerial(id)
+	file, info := f.openVMSerial(f.resolveRunBinding(id).nativeID)
 	logs.Exit = f.vmExit(ctx, id, file)
 	if file == nil {
 		return logs

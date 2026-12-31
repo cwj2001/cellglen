@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
@@ -28,6 +29,8 @@ var fcFencedBirth = firecracker.RunIdentity{PID: math.MaxInt32, StartTicks: 123}
 type fcFencedTestDriver struct {
 	exitCustodyDriver
 	cleaned     int
+	cleanedID   string
+	cleanCheck  func() error
 	orphanFence func() error
 }
 
@@ -35,7 +38,13 @@ func (d *fcFencedTestDriver) CleanDeadSlot(_ context.Context, id string, slot in
 	if id == "" || slot != d.status.Slot || run != d.status.Run || d.status.Alive || !d.status.AirGapped {
 		return errors.New("mismatched dead slot cleanup")
 	}
+	if d.cleanCheck != nil {
+		if err := d.cleanCheck(); err != nil {
+			return err
+		}
+	}
 	d.cleaned++
+	d.cleanedID = id
 	d.status = firecracker.Status{}
 	return nil
 }
@@ -211,6 +220,123 @@ esac
 			}
 		})
 	}
+}
+
+func TestFirecrackerRemoveFencedNativeAlias(t *testing.T) {
+	ctx := t.Context()
+	f, claim, i := fcFencedPlain(t)
+	n := claim.node
+	fcFencedRegister(t, claim, fcFencedBirth)
+	fcMust(t, claim.Finish(true, true))
+	fcFencedLocalResidue(t, f, i.ID, true, true)
+
+	store, err := templatebuild.OpenBaseStore(t.TempDir())
+	fcMust(t, err)
+	f.BaseStore = store
+	basePath := filepath.Join(t.TempDir(), "base.ext4")
+	fcMust(t, os.WriteFile(basePath, make([]byte, 4096), 0600))
+	base, err := store.AcquireBase(ctx, basePath)
+	fcMust(t, err)
+	network, err := f.readNetwork(i.ID)
+	fcMust(t, err)
+	network.BaseImageSHA256 = base.ID
+	fcMust(t, f.writeNetwork(i.ID, network))
+	const nativeID = "sb-22222222222222222222222222222222"
+	bindTestAlias(t, f, i.ID, nativeID)
+	fcMust(t, f.pinSnapshotBase(base.ID, "vm:"+nativeID))
+	fcMust(t, n.RestoreCustodyFence(ctx, i.ID))
+
+	keys := []string{nativeBindingKey + i.ID, nativeOwnerKey + nativeID}
+	mustState := func(want string) {
+		t.Helper()
+		for _, key := range keys {
+			var state string
+			err := n.db.QueryRowContext(ctx, `SELECT json_extract(value, '$.state') FROM metadata WHERE key=?`, key).Scan(&state)
+			fcMust(t, err)
+			if state != want {
+				t.Fatalf("custody state %s=%q, want %q", key, state, want)
+			}
+		}
+	}
+	paths := []string{f.vmDirByNativeID(nativeID), f.netPathByNativeID(nativeID), f.materializedSnapshotDir(i.ID)}
+	d := &fcFencedTestDriver{exitCustodyDriver: exitCustodyDriver{
+		status: firecracker.Status{Slot: fcFencedSlot, Run: fcFencedBirth, AirGapped: true},
+	}}
+	f.driver = d
+	refuses := func() {
+		t.Helper()
+		if err := f.RemoveFenced(ctx, i); !errors.Is(err, errIndeterminateCustody) || d.cleaned != 0 {
+			t.Fatalf("unproven retirement dispatched physical cleanup: %v", err)
+		}
+		mustState(nativeClaimed)
+		for _, path := range paths {
+			_, err := os.Stat(path)
+			fcMust(t, err)
+		}
+		if !n.NativeCustodyUnknown(i.ID) || n.Status().CommittedMemoryBytes != 1<<30 || f.netUsed[fcFencedSlot] != nativeID {
+			t.Fatalf("refused removal lost custody: status=%+v slots=%v", n.Status(), f.netUsed)
+		}
+	}
+
+	d.status.Run.StartTicks++
+	refuses()
+	if err := f.ProveInstanceAbsent(ctx, i.ID); !errors.Is(err, errIndeterminateCustody) || d.statusID != nativeID {
+		t.Fatalf("stale birth proved absence or queried the wrong ID: id=%q err=%v", d.statusID, err)
+	}
+	d.status.Run = fcFencedBirth
+
+	supervised := make(chan struct{})
+	f.uffd.handlers = map[string]fcUFFDRegistration{nativeID: {supervised: supervised}}
+	probes := d.probes
+	refuses()
+	if d.probes != probes {
+		t.Fatal("an unfinished physical UFFD supervisor did not block native proof")
+	}
+	close(supervised)
+
+	_, err = n.db.Exec(`CREATE TRIGGER reject_alias_retirement BEFORE UPDATE ON metadata
+		WHEN OLD.key LIKE 'native_owner:%' BEGIN SELECT RAISE(ABORT, 'injected retirement failure'); END`)
+	fcMust(t, err)
+	refuses()
+	_, err = n.db.Exec(`DROP TRIGGER reject_alias_retirement`)
+	fcMust(t, err)
+
+	d.cleanCheck = func() error {
+		mustState(nativeRetiring)
+		return unix.EIO
+	}
+	if err := f.RemoveFenced(ctx, i); !errors.Is(err, unix.EIO) || f.retiringNet[nativeID] != fcFencedSlot ||
+		n.Status().CommittedMemoryBytes != 1<<30 {
+		t.Fatalf("failed cleanup lost retirement custody: err=%v slots=%v status=%+v", err, f.retiringNet, n.Status())
+	}
+	d.cleanCheck = func() error {
+		mustState(nativeRetiring)
+		return nil
+	}
+	fcMust(t, f.RemoveFenced(ctx, i))
+	if d.cleaned != 1 || d.cleanedID != nativeID || d.kills+d.uffdKills+d.aliveChecks != 0 {
+		t.Fatalf("unexpected native cleanup: %+v", d)
+	}
+	for _, path := range paths {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("physical residue remains at %q: %v", path, err)
+		}
+	}
+	for _, key := range keys {
+		var value string
+		if err := n.db.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key=?", key).Scan(&value); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("settlement retained alias metadata %s: %v", key, err)
+		}
+	}
+	removed, err := store.GCUnreferencedBases(ctx)
+	fcMust(t, err)
+	if _, pager := f.uffd.handlers[nativeID]; pager || len(removed) != 1 || removed[0] != base.ID ||
+		f.netUsed[fcFencedSlot] != "" || f.netByID[nativeID] != 0 || f.retiringNet[nativeID] != 0 ||
+		n.NativeCustodyUnknown(i.ID) || n.Status().CommittedMemoryBytes != 0 {
+		t.Fatalf("physical custody remains: pager=%t bases=%v slots=%v status=%+v", pager, removed, f.netUsed, n.Status())
+	}
+	fcMust(t, f.ProveInstanceAbsent(ctx, i.ID))
+	fcMust(t, f.RemoveFenced(ctx, i))
 }
 
 func TestFirecrackerRemoveFencedSerializesWithClaimsAndRemoval(t *testing.T) {

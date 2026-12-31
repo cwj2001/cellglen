@@ -198,6 +198,11 @@ func (a *Agent) reapAbandonedStarting(ctx context.Context) int {
 	return reaped
 }
 
+func (a *Agent) hasNativeBinding(sid string) bool {
+	engine, ok := a.engine.(interface{ HasNativeBinding(string) bool })
+	return ok && engine.HasNativeBinding(sid)
+}
+
 func (a *Agent) isAbandonedStartingEligibleLocked(c startingCandidate) bool {
 	if a.active[c.id] || a.restoreRefs[c.id] > 0 || a.ambiguousAdmissions[c.id] || a.custodyUnknown[c.id] {
 		return false
@@ -229,7 +234,7 @@ func (a *Agent) isAbandonedStartingEligibleLocked(c startingCandidate) bool {
 		}
 	case "instance":
 		var dto instanceDTO
-		if json.Unmarshal(c.payload, &dto) != nil {
+		if a.hasNativeBinding(c.id) || json.Unmarshal(c.payload, &dto) != nil {
 			return false
 		}
 		var protected bool

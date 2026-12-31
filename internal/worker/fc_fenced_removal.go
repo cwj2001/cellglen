@@ -29,7 +29,8 @@ func (f *Firecracker) RemoveFenced(ctx context.Context, i core.Instance) error {
 	}
 	defer resources.endResidentRemoval(i.ID)
 
-	st, network, err := f.proveFencedRunEnded(ctx, i.ID)
+	nativeID := f.resolveRunBinding(i.ID).nativeID
+	st, network, err := f.proveFencedRunEnded(ctx, i.ID, nativeID)
 	if err != nil {
 		return err
 	}
@@ -37,8 +38,11 @@ func (f *Firecracker) RemoveFenced(ctx context.Context, i core.Instance) error {
 	if slot == 0 {
 		slot = network.Index
 	}
-	if err := f.reserveNetworkRetirement(i.ID, slot); err != nil {
+	if err := f.reserveNetworkRetirement(nativeID, slot); err != nil {
 		return err
+	}
+	if err := resources.beginNativeRetirement(ctx, i.ID, home); err != nil {
+		return errors.Join(errIndeterminateCustody, err)
 	}
 	if st.Slot != 0 {
 		if st.AirGapped {
@@ -46,12 +50,12 @@ func (f *Firecracker) RemoveFenced(ctx context.Context, i core.Instance) error {
 			if !ok {
 				return errIndeterminateCustody
 			}
-			err = cleaner.CleanDeadSlot(ctx, i.ID, st.Slot, st.Run)
+			err = cleaner.CleanDeadSlot(ctx, nativeID, st.Slot, st.Run)
 		} else {
 			if f.auditDetach != nil && network.Receipt.Birth != "" {
 				f.auditDetach(st.Slot, network.Receipt.Birth)
 			}
-			_, err = f.helper(ctx, "net-down", "--id", i.ID, "--slot", strconv.Itoa(st.Slot),
+			_, err = f.helper(ctx, "net-down", "--id", nativeID, "--slot", strconv.Itoa(st.Slot),
 				"--pid", strconv.Itoa(st.Run.PID), "--start-ticks", strconv.FormatUint(st.Run.StartTicks, 10))
 		}
 		if err != nil {
@@ -62,7 +66,7 @@ func (f *Firecracker) RemoveFenced(ctx context.Context, i core.Instance) error {
 	f.takeNetworkPlan(i.ID)
 	// The handler and its supervisor are already finished. Close only returns
 	// the historical pager failure, not an outstanding cleanup error.
-	_ = f.closeUFFD(i.ID)
+	_ = f.closeUFFD(nativeID)
 	if err := f.stopSharedFSForVM(i.ID); err != nil {
 		return err
 	}
@@ -72,31 +76,31 @@ func (f *Firecracker) RemoveFenced(ctx context.Context, i core.Instance) error {
 			return err
 		}
 	}
-	if err := f.unpinSnapshotBase(network.BaseImageSHA256, "vm:"+i.ID); err != nil {
+	if err := f.unpinSnapshotBase(network.BaseImageSHA256, "vm:"+nativeID); err != nil {
 		return err
 	}
 	if err := os.Remove(f.netPath(i.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := resources.settleResidentRemoval(i.ID, home, true); err != nil {
+	if err := resources.settleResidentRemoval(i.ID, home, true, false); err != nil {
 		return err
 	}
-	f.releaseNetworkIndex(i.ID, slot)
+	f.releaseNetworkIndex(nativeID, slot)
 	f.reapTemplateBackings()
 	return nil
 }
 
 // proveFencedRunEnded gathers evidence only. In particular it never attempts
 // orphan UFFD fencing or converts a missing plain-mode birth into a death proof.
-func (f *Firecracker) proveFencedRunEnded(ctx context.Context, id string) (firecracker.Status, fcNetwork, error) {
-	if !f.uffdRemovalReady(id) {
+func (f *Firecracker) proveFencedRunEnded(ctx context.Context, id, nativeID string) (firecracker.Status, fcNetwork, error) {
+	if !f.uffdRemovalReady(nativeID) {
 		return firecracker.Status{}, fcNetwork{}, errIndeterminateCustody
 	}
 	driver, ok := f.driver.(fcCustodyDriver)
 	if !ok {
 		return firecracker.Status{}, fcNetwork{}, errIndeterminateCustody
 	}
-	st, err := driver.Status(ctx, id)
+	st, err := driver.Status(ctx, nativeID)
 	if err != nil || st.Alive || st.Slot < 0 || st.Slot > 32767 ||
 		(st.Slot == 0 && st != (firecracker.Status{})) ||
 		(st.Run.PID == 0) != (st.Run.StartTicks == 0) || st.Run.PID < 0 || st.Run.PID == 1 {
@@ -108,10 +112,10 @@ func (f *Firecracker) proveFencedRunEnded(ctx context.Context, id string) (firec
 	}
 	if st.Slot != 0 {
 		f.netMu.RLock()
-		cachedSlot, slotOwner := f.netByID[id], f.netUsed[st.Slot]
+		cachedSlot, slotOwner := f.netByID[nativeID], f.netUsed[st.Slot]
 		f.netMu.RUnlock()
 		if (networkErr == nil && (network.Index != st.Slot || network.Vsock != st.AirGapped)) ||
-			(cachedSlot != 0 && cachedSlot != st.Slot) || (slotOwner != "" && slotOwner != id) {
+			(cachedSlot != 0 && cachedSlot != st.Slot) || (slotOwner != "" && slotOwner != nativeID) {
 			return firecracker.Status{}, fcNetwork{}, errIndeterminateCustody
 		}
 	}
@@ -162,7 +166,7 @@ func (f *Firecracker) proveFencedInstanceAbsent(ctx context.Context, id string) 
 		return errors.Join(errIndeterminateCustody, err)
 	}
 	defer resources.endResidentRemoval(id)
-	if _, _, err := f.proveFencedRunEnded(ctx, id); err != nil {
+	if _, _, err := f.proveFencedRunEnded(ctx, id, f.resolveRunBinding(id).nativeID); err != nil {
 		return err
 	}
 	if err := f.proveNoVMResidue(id); err != nil {

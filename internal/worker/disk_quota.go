@@ -269,7 +269,11 @@ func (n *NodeResources) prepareDiskQuotaPolicy(tx *sql.Tx) error {
 	if err := tx.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('disk_resident','disk_cache')").Scan(&extraTables); err != nil {
 		return err
 	}
-	if residents != 0 || extraTables != 0 {
+	retained, err := retainedNativeCustody(tx)
+	if err != nil {
+		return err
+	}
+	if residents != 0 || extraTables != 0 || retained {
 		return errors.New("disk quota enrollment requires a fresh or explicitly drained resource pool")
 	}
 	p := n.cfg.Disk

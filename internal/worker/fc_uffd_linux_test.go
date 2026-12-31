@@ -40,7 +40,7 @@ func fcUFFDFDCount(t *testing.T) int {
 }
 
 func (f *Firecracker) startUFFD(id string, backing firecracker.UFFDBacking) (*firecracker.UFFDHandler, string, error) {
-	return f.listenUFFD(id, backing, firecracker.UFFDOptions{})
+	return f.listenUFFD(id, id, backing, firecracker.UFFDOptions{})
 }
 
 func fcUFFDAttach(t *testing.T, h *firecracker.UFFDHandler, fd int, addr, size uint64) {

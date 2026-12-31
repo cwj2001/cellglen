@@ -141,7 +141,9 @@ func projectUnknownCustody(tx *sql.Tx, id string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if phase != "unknown" {
+	// The custody marker fences the run independently of its phase. Keep
+	// the pending rewind target and its binding phase in agreement.
+	if phase != "unknown" && phase != "rewind-pending" {
 		if _, err := tx.Exec("UPDATE bindings SET phase='unknown' WHERE id=?", id); err != nil {
 			return false, err
 		}

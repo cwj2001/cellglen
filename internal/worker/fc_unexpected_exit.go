@@ -24,7 +24,7 @@ func (f *Firecracker) ListLiveSandboxIDs(ctx context.Context) (map[string]bool, 
 	live := make(map[string]bool, len(entries))
 	for _, entry := range entries {
 		if entry.Alive {
-			live[entry.ID] = true
+			live[f.resourceSID(entry.ID)] = true
 		}
 	}
 	return live, nil
@@ -40,7 +40,7 @@ func (f *Firecracker) runExited(ctx context.Context, id string, slot int, run fc
 	if run.PID <= 1 || run.StartTicks == 0 {
 		return false, errors.New("missing Firecracker run identity")
 	}
-	status, err := driver.Status(ctx, id)
+	status, err := driver.Status(ctx, f.resolveRunBinding(id).nativeID)
 	if err != nil {
 		return false, err
 	}

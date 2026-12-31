@@ -145,7 +145,9 @@ func TestNewFirecrackerWarnsAboutUndersizedFlatQuota(t *testing.T) {
 		var logs strings.Builder
 		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 		p := &RuntimeCPUConfig{Root: "/delegated/workloads", QuotaUS: tc.quota, PeriodUS: 100000, Weight: 100, ScaleByVCPU: tc.scale}
-		_, err := NewFirecracker(c, &NodeResources{cfg: NodeResourceConfig{RuntimeCPU: p}})
+		resources := openNumeric(t, filepath.Join(t.TempDir(), "resources"), Guaranteed, 8<<30, numericReader())
+		resources.cfg.RuntimeCPU = p
+		_, err := NewFirecracker(c, resources)
 		fcMust(t, err)
 		if got := strings.Contains(logs.String(), "scaleByVcpu: true"); got != tc.warn || got && !strings.Contains(logs.String(), "maxVCPUs=2") {
 			t.Fatalf("warning for %+v: %q", p, logs.String())
@@ -298,7 +300,8 @@ func TestFirecrackerIsolatesCorruptStaticTemplate(t *testing.T) {
 	loadFCJailConfig = func(string) (firecracker.JailConfig, error) {
 		return firecracker.JailConfig{Home: cfg.Home, Firecracker: cfg.Firecracker, Kernel: cfg.Kernel, NodeUID: os.Getuid(), StateDir: cfg.Home, CgroupRoot: cfg.Home, Slots: 1}, nil
 	}
-	resources := &NodeResources{cfg: NodeResourceConfig{RuntimeCPU: &RuntimeCPUConfig{Root: cfg.Home, ScaleByVCPU: true}}}
+	resources := openNumeric(t, filepath.Join(t.TempDir(), "resources"), Guaranteed, 8<<30, numericReader())
+	resources.cfg.RuntimeCPU = &RuntimeCPUConfig{Root: cfg.Home, ScaleByVCPU: true}
 	engine, err := NewFirecracker(cfg, resources)
 	if err != nil {
 		t.Fatal(err)

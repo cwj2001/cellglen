@@ -412,7 +412,7 @@ func (f *Firecracker) scanTemplateBackings(yield func(string) bool) bool {
 		if !vm.IsDir() {
 			continue
 		}
-		origin, err := f.readVMOrigin(vm.Name())
+		origin, err := f.readVMOriginByNativeID(vm.Name())
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}

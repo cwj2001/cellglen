@@ -147,18 +147,19 @@ func (f *Firecracker) ConfigureBalloon(ctx context.Context, sandboxID string, cf
 	if err != nil {
 		return FCBalloonConfigureResult{}, err
 	}
-	effective, err := driver.GetBalloonConfig(ctx, sandboxID)
+	nativeID := f.resolveRunBinding(sandboxID).nativeID
+	effective, err := driver.GetBalloonConfig(ctx, nativeID)
 	if err != nil {
 		return FCBalloonConfigureResult{}, err
 	}
 	if effective.StatsPollingIntervalS > 0 && cfg.StatsPollingIntervalS > 0 && effective.StatsPollingIntervalS != cfg.StatsPollingIntervalS {
-		if err := driver.SetBalloonStatsInterval(ctx, sandboxID, cfg.StatsPollingIntervalS); err != nil {
+		if err := driver.SetBalloonStatsInterval(ctx, nativeID, cfg.StatsPollingIntervalS); err != nil {
 			return FCBalloonConfigureResult{}, err
 		}
 		effective.StatsPollingIntervalS = cfg.StatsPollingIntervalS
 	}
 	if effective.AmountMiB != cfg.AmountMiB {
-		if err := driver.SetBalloonTarget(ctx, sandboxID, cfg.AmountMiB); err != nil {
+		if err := driver.SetBalloonTarget(ctx, nativeID, cfg.AmountMiB); err != nil {
 			return FCBalloonConfigureResult{}, err
 		}
 		effective.AmountMiB = cfg.AmountMiB
@@ -171,7 +172,7 @@ func (f *Firecracker) SetBalloonTarget(ctx context.Context, sandboxID string, am
 	if err != nil {
 		return err
 	}
-	return driver.SetBalloonTarget(ctx, sandboxID, amountMiB)
+	return driver.SetBalloonTarget(ctx, f.resolveRunBinding(sandboxID).nativeID, amountMiB)
 }
 
 func (f *Firecracker) GetBalloonStats(ctx context.Context, sandboxID string) (FCBalloonStats, error) {
@@ -179,7 +180,7 @@ func (f *Firecracker) GetBalloonStats(ctx context.Context, sandboxID string) (FC
 	if err != nil {
 		return FCBalloonStats{}, err
 	}
-	return driver.GetBalloonStats(ctx, sandboxID)
+	return driver.GetBalloonStats(ctx, f.resolveRunBinding(sandboxID).nativeID)
 }
 
 type FCBalloonClientOption func(*FCBalloonClient) error

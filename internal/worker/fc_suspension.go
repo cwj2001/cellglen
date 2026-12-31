@@ -42,7 +42,7 @@ func (f *Firecracker) fcSuspensionRun(i core.Instance) (RunIdentity, error) {
 // fcVMState observes the VMM's last completed transition. It never settles an
 // uncertain mutation by itself; callers pair it with the witness phase.
 func (f *Firecracker) fcVMState(ctx context.Context, i core.Instance, want string) error {
-	state, err := f.driver.State(ctx, i.ID)
+	state, err := f.driver.State(ctx, f.resolveRunBinding(i.ID).nativeID)
 	if err != nil {
 		return err
 	}
@@ -64,9 +64,9 @@ func (f *Firecracker) BeginResidentResume(ctx context.Context, i core.Instance, 
 	return run, cancel, nil
 }
 
-func (f *Firecracker) pauseVM(ctx context.Context, id string) error {
+func (f *Firecracker) pauseVM(ctx context.Context, sid string) error {
 	defer phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "pause_vm").End()
-	return f.driver.Pause(ctx, id)
+	return f.driver.Pause(ctx, f.resolveRunBinding(sid).nativeID)
 }
 
 func (f *Firecracker) PauseResident(ctx context.Context, i core.Instance, intent SuspensionIntent) (err error) {
@@ -300,7 +300,7 @@ func (f *Firecracker) ResumeResident(ctx context.Context, i core.Instance, stora
 	}
 	if record.Phase == "resume-intent" {
 		// PATCH /vm Resumed is idempotent on a running VMM.
-		if err = f.driver.Resume(ctx, i.ID); err != nil {
+		if err = f.driver.Resume(ctx, f.resolveRunBinding(i.ID).nativeID); err != nil {
 			return err
 		}
 	}
@@ -401,7 +401,8 @@ func (f *Firecracker) reserveHibernation(ctx context.Context, i core.Instance, s
 
 // The caller exclusively created dir and owns its cleanup or reconciliation.
 func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, dir string, claim *DiskCacheClaim) error {
-	vm := f.vmDir(i.ID)
+	nativeID := f.resolveRunBinding(i.ID).nativeID
+	vm := f.vmDirByNativeID(nativeID)
 	geom, err := validateFCRootfsWithQuota(vm, i.DiskSizeMB, f.w.resources)
 	if err != nil {
 		return err
@@ -409,7 +410,7 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 	source := fcHibernationSource{rootfs: filepath.Join(vm, "rootfs.ext4"), templateID: i.TemplateID, inodes: uint32(geom.InodesCount)}
 	// Missing origins (old workers), evicted templates and mismatches require
 	// a self-contained Full. Only known balloon discards turn dirty holes into zeroes.
-	o, originErr := f.readVMOrigin(i.ID)
+	o, originErr := f.readVMOriginByNativeID(nativeID)
 	if originErr == nil && o.BaseSnapshotID != "" && fcFileHasSize(source.rootfs, o.BaseRootfsBytes) {
 		defer f.releaseTemplate(f.pinTemplateBase(o.BaseSnapshotID))
 		source.base, _ = o.fcSnapshotBase.open(ctx, filepath.Join(f.Config().Home, "snapshots", o.BaseSnapshotID))
@@ -419,7 +420,7 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 		return err
 	}
 	if source.base != nil {
-		source.hotChunks = f.sealHotChunkHint(i.ID)
+		source.hotChunks = f.sealHotChunkHint(nativeID)
 	}
 	// Only staging files depend on exact SEEK_DATA/SEEK_HOLE semantics.
 	source.dirtyRAM = source.base != nil && !o.DirtyBitmapReset && o.ParentFullMemPath == "" &&
@@ -433,13 +434,13 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 		}
 	}
 	span := phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "snapshot_create")
-	err = capture(ctx, i.ID, dir)
+	err = capture(ctx, nativeID, dir)
 	span.End()
 	if err != nil {
 		return err
 	}
 	if source.dirtyRAM {
-		if h := f.uffdHandler(i.ID); h != nil {
+		if h := f.uffdHandler(nativeID); h != nil {
 			source.removed = h.RemovedRanges()
 		}
 	}
@@ -598,15 +599,16 @@ func (f *Firecracker) ProveInstanceAbsent(ctx context.Context, id string) error 
 	if tracked && acceptedRunState(run) != "run-ended" {
 		return errors.New("accepted run absence unproven")
 	}
+	nativeID := f.resolveRunBinding(id).nativeID
 	if driver, ok := f.driver.(fcCustodyDriver); ok {
-		st, err := driver.Status(ctx, id)
+		st, err := driver.Status(ctx, nativeID)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
 		if err != nil || st.Alive {
 			return errors.New("Firecracker VM absence unproven")
 		}
-	} else if _, alive, err := f.driver.Alive(id); err != nil || alive {
+	} else if _, alive, err := f.driver.Alive(nativeID); err != nil || alive {
 		return errors.New("Firecracker VM absence unproven")
 	}
 	if err := f.proveNoVMResidue(id); err != nil {

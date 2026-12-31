@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -29,7 +30,8 @@ func TestNewFirecrackerMountsGuestVolumesByDefault(t *testing.T) {
 	loadFCJailConfig = func(string) (firecracker.JailConfig, error) {
 		return firecracker.JailConfig{Home: c.Home, Firecracker: c.Firecracker, Kernel: c.Kernel, NodeUID: os.Getuid(), StateDir: c.Home, CgroupRoot: c.Home, Slots: 1}, nil
 	}
-	resources := &NodeResources{cfg: NodeResourceConfig{RuntimeCPU: &RuntimeCPUConfig{Root: c.Home, ScaleByVCPU: true}}}
+	resources := openNumeric(t, filepath.Join(t.TempDir(), "resources"), Guaranteed, 8<<30, numericReader())
+	resources.cfg.RuntimeCPU = &RuntimeCPUConfig{Root: c.Home, ScaleByVCPU: true}
 	f, err := NewFirecracker(c, resources)
 	fcMust(t, err)
 	if !f.mountGuestVolumes {
@@ -692,6 +694,63 @@ func TestFCAttachLiveVolume(t *testing.T) {
 				t.Fatalf("old guest returned no actionable error: %v", err)
 			}
 		})
+	}
+}
+
+func TestFCAliasedLiveVolumeAttachDetachAndRollback(t *testing.T) {
+	f, _, i, _ := fcSuspensionFixture(t)
+	const nativeID = "sb-22222222222222222222222222222222"
+	bindTestAlias(t, f, i.ID, nativeID)
+	f.template, f.validatedTemplate.VolumeSlots = "/template", 2
+	var effects []string
+	f.driver = &fcLiveVolumeTestDriver{
+		attach: func(_ context.Context, id string, slot int, path string, readOnly bool) error {
+			if id != nativeID || slot != 1 || path != "/images/disk" || !readOnly {
+				t.Fatalf("wrong native attach: %s %d %s %t", id, slot, path, readOnly)
+			}
+			effects = append(effects, "attach")
+			return nil
+		},
+		detach: func(_ context.Context, id string, slot int) error {
+			if id != nativeID || slot != 1 {
+				t.Fatalf("wrong native detach: %s %d", id, slot)
+			}
+			effects = append(effects, "detach")
+			return nil
+		},
+	}
+	mountStatus := http.StatusNoContent
+	f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
+		req, err := decodeFCGuestVolumeRequest(r, i.AccessToken)
+		fcMust(t, err)
+		defer r.Body.Close()
+		want := guestvolume.Request{Device: "/dev/vdc", MountPath: "/workspace", ReadOnly: true, SizeBytes: 16 << 20}
+		if r.URL.Host != testSlotOneEnvd || req != want {
+			t.Fatalf("wrong guest volume request: %s %+v", r.URL, req)
+		}
+		switch r.URL.Path {
+		case guestvolume.MountPath:
+			effects = append(effects, "mount")
+			return &http.Response{StatusCode: mountStatus, Body: http.NoBody}, nil
+		case guestvolume.UnmountPath:
+			effects = append(effects, "unmount")
+			return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+		default:
+			t.Fatalf("unexpected guest operation: %s", r.URL.Path)
+			return nil, nil
+		}
+	})
+
+	drive := FCVolumeDrive{Slot: 1, VolumeID: "disk", HostPath: "/images/disk", SizeBytes: 16 << 20, ReadOnly: true}
+	fcMust(t, f.AttachLiveVolume(t.Context(), i, drive))
+	fcMust(t, f.DetachLiveVolume(t.Context(), i, drive))
+	mountStatus = http.StatusUnprocessableEntity
+	err := f.AttachLiveVolume(t.Context(), i, drive)
+	if !errors.Is(err, fcGuestVolumeStatus(mountStatus)) || errors.Is(err, ErrLiveVolumeRollback) {
+		t.Fatalf("failed attach did not roll back under the native ID: %v", err)
+	}
+	if want := []string{"attach", "mount", "unmount", "detach", "attach", "mount", "detach"}; !slices.Equal(effects, want) {
+		t.Fatalf("volume transition order: %v, want %v", effects, want)
 	}
 }
 

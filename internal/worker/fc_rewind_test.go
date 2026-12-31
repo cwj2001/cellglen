@@ -138,13 +138,14 @@ func TestFCStepRewindRefusesRetiredHooksBeforeStoppingSource(t *testing.T) {
 type fcRewindDriver struct {
 	*fcCycleDriver
 	stopped, removed int
+	stopID, removeID string
 	network          fcNetwork
 	stopErr          error
 	afterStop        func()
 }
 
 func (d *fcRewindDriver) StopForRewind(ctx context.Context, id string, slot int) error {
-	d.stopped = slot
+	d.stopped, d.stopID = slot, id
 	if d.stopErr != nil {
 		return d.stopErr
 	}
@@ -158,7 +159,7 @@ func (d *fcRewindDriver) StopForRewind(ctx context.Context, id string, slot int)
 }
 
 func (d *fcRewindDriver) KillSlot(ctx context.Context, id string, slot int) error {
-	d.removed = slot
+	d.removed, d.removeID = slot, id
 	return d.Kill(ctx, id)
 }
 
@@ -297,6 +298,51 @@ func TestFCStepRewindRollsBackRetainedSlot(t *testing.T) {
 			}
 			d.checkRollback(t, f, i, n, err)
 		})
+	}
+}
+
+func TestFCStepRewindAliasedCancellationAfterStop(t *testing.T) {
+	for _, transport := range []string{"network", "vsock"} {
+		t.Run(transport, func(t *testing.T) {
+			f, d, i, snap, n := fcRewindFixture(t, transport == "vsock")
+			const nativeID = "sb-9bea73c663de46978daa1aa9381b97cc"
+			bindTestAlias(t, f, i.ID, nativeID)
+
+			oldRun := d.run
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			d.afterStop = cancel
+			err := f.RestoreStepInPlace(ctx, i, core.Storage{}, snap)
+			if !errors.Is(err, context.Canceled) || d.stopped != n.Index || d.stopID != nativeID || d.run != oldRun {
+				t.Fatalf("source stop or cancellation did not precede replacement: stop=%s/%d run=%+v error=%v", d.stopID, d.stopped, d.run, err)
+			}
+			d.checkRollback(t, f, i, n, err)
+			assertAliasedRewindRemoved(t, f, d, i.ID, nativeID, n.Index)
+		})
+	}
+}
+
+func assertAliasedRewindRemoved(t *testing.T, f *Firecracker, d *fcRewindDriver, logicalSID, nativeID string, slot int) {
+	t.Helper()
+	if d.removeID != nativeID || d.removed != slot || d.process != nil {
+		t.Fatalf("physical cleanup did not kill the retained native slot: id=%s slot=%d process=%v", d.removeID, d.removed, d.process != nil)
+	}
+	for _, path := range []string{f.vmDirByNativeID(nativeID), f.netPathByNativeID(nativeID)} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("physical cleanup left %s: %v", path, err)
+		}
+	}
+	if f.netUsed[slot] != "" || f.netByID[nativeID] != 0 || f.usesVsock(nativeID) {
+		t.Fatal("physical cleanup left a native slot reservation")
+	}
+	var residents, aliases int
+	fcMust(t, f.w.resources.db.QueryRow(`SELECT
+		(SELECT count(*) FROM resident WHERE sid IN (?, ?)),
+		(SELECT count(*) FROM metadata WHERE key IN (?, ?))`,
+		logicalSID, nativeID, "native_binding:"+logicalSID, "native_owner:"+nativeID).Scan(&residents, &aliases))
+	binding := f.resolveRunBinding(logicalSID)
+	if residents != 0 || aliases != 0 || binding.nativeID != logicalSID {
+		t.Fatalf("retirement leaked custody: residents=%d aliases=%d logical binding=%+v", residents, aliases, binding)
 	}
 }
 

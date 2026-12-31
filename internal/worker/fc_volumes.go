@@ -234,7 +234,8 @@ func (f *Firecracker) AttachLiveVolume(ctx context.Context, i core.Instance, dri
 	if SharedDirOverlaps(n.SharedDirs, drive.MountPath) {
 		return fmt.Errorf("%w: volume path overlaps a shared directory", volumes.ErrInvalidInput)
 	}
-	if err := driver.AttachVolume(ctx, i.ID, drive.Slot, drive.HostPath, drive.ReadOnly); err != nil {
+	nativeID := f.resolveRunBinding(i.ID).nativeID
+	if err := driver.AttachVolume(ctx, nativeID, drive.Slot, drive.HostPath, drive.ReadOnly); err != nil {
 		if errors.Is(err, firecracker.ErrVolumeChangeUnknown) {
 			return errors.Join(ErrLiveVolumeRollback, err)
 		}
@@ -257,7 +258,7 @@ func (f *Firecracker) AttachLiveVolume(ctx context.Context, i core.Instance, dri
 			return fmt.Errorf("%w: %w; verify guest unmount: %w", ErrLiveVolumeRollback, mountErr, err)
 		}
 	}
-	if err := driver.DetachVolume(rollbackCtx, i.ID, drive.Slot); err != nil {
+	if err := driver.DetachVolume(rollbackCtx, nativeID, drive.Slot); err != nil {
 		return fmt.Errorf("%w: %w; restore placeholder: %w", ErrLiveVolumeRollback, mountErr, err)
 	}
 	return mountErr
@@ -269,10 +270,11 @@ func (f *Firecracker) DetachLiveVolume(ctx context.Context, i core.Instance, dri
 	if err != nil {
 		return err
 	}
+	nativeID := f.resolveRunBinding(i.ID).nativeID
 	if err := f.requestGuestVolume(ctx, i, guestvolume.UnmountPath, drive, MountFresh); err != nil {
 		return fmt.Errorf("%w: unmount Firecracker volume in guest: %w", volumes.ErrVolumeBusy, err)
 	}
-	if err := driver.DetachVolume(ctx, i.ID, drive.Slot); err != nil {
+	if err := driver.DetachVolume(ctx, nativeID, drive.Slot); err != nil {
 		return fmt.Errorf("detach Firecracker volume drive: %w", err)
 	}
 	return nil

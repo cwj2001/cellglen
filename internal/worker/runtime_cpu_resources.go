@@ -216,7 +216,11 @@ func (n *NodeResources) prepareRuntimeCPUPolicy(tx *sql.Tx) error {
 	if err := tx.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name='runtime_cpu_run'").Scan(&cpuTables); err != nil {
 		return err
 	}
-	if residents != 0 || cpuTables != 0 {
+	retained, err := retainedNativeCustody(tx)
+	if err != nil {
+		return err
+	}
+	if residents != 0 || cpuTables != 0 || retained {
 		return errors.New("runtimeCPU enrollment requires an explicitly drained legacy pool with no CPU custody")
 	}
 	mode := string(n.cfg.MemoryPolicy)

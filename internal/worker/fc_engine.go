@@ -281,11 +281,20 @@ func fcSnapshotID(ref string) (string, error) {
 	}
 	return id, nil
 }
-func (f *Firecracker) vmDir(id string) string { return filepath.Join(f.w.config.Home, "vms", id) }
-func (f *Firecracker) materializedSnapshotDir(id string) string {
+func (f *Firecracker) vmDir(sid string) string {
+	return f.vmDirByNativeID(f.resolveRunBinding(sid).nativeID)
+}
+func (f *Firecracker) vmDirByNativeID(id string) string {
+	return filepath.Join(f.w.config.Home, "vms", id)
+}
+func (f *Firecracker) materializedSnapshotDir(sid string) string {
+	id := f.resolveRunBinding(sid).nativeID
 	return filepath.Join(f.Config().Home, "snapshots", "mat-"+digestBytes([]byte(id))[:32])
 }
-func (f *Firecracker) netPath(id string) string {
+func (f *Firecracker) netPath(sid string) string {
+	return f.netPathByNativeID(f.resolveRunBinding(sid).nativeID)
+}
+func (f *Firecracker) netPathByNativeID(id string) string {
 	return filepath.Join(f.w.config.Home, "networks", id+".json")
 }
 
@@ -300,7 +309,8 @@ func (f *Firecracker) DirectPeerAddr(id string) (netip.Addr, error) {
 	return firecracker.SlotPeerAddr(slot)
 }
 
-func (f *Firecracker) slotForInstance(id string) (int, error) {
+func (f *Firecracker) slotForInstance(sid string) (int, error) {
+	id := f.resolveRunBinding(sid).nativeID
 	f.netMu.RLock()
 	if slot, ok := f.netByID[id]; ok && slot >= 1 && slot <= 32767 {
 		f.netMu.RUnlock()
@@ -315,7 +325,7 @@ func (f *Firecracker) slotForInstance(id string) (int, error) {
 	if slot, ok := f.netByID[id]; ok && slot >= 1 && slot <= 32767 {
 		return slot, nil
 	}
-	data, err := os.ReadFile(f.netPath(id))
+	data, err := os.ReadFile(f.netPathByNativeID(id))
 	if err != nil {
 		return 0, errors.New("sandbox network record unavailable")
 	}
@@ -356,7 +366,8 @@ func (f *Firecracker) helper(ctx context.Context, verb string, args ...string) (
 	return out.b.Bytes(), nil
 }
 
-func (f *Firecracker) downNetwork(ctx context.Context, id string, slot int) error {
+func (f *Firecracker) downNetwork(ctx context.Context, sid string, slot int) error {
+	id := f.resolveRunBinding(sid).nativeID
 	// Failed net-up may roll back its root record while the node still owns a
 	// reservation. Observe missing custody rather than asking root to act on an
 	// unknown identifier.
@@ -370,7 +381,7 @@ func (f *Firecracker) downNetwork(ctx context.Context, id string, slot int) erro
 	}
 	// Signal planned reader teardown before root kills the NFLOG process.
 	if err == nil && f.auditDetach != nil {
-		data, readErr := os.ReadFile(f.netPath(id))
+		data, readErr := os.ReadFile(f.netPathByNativeID(id))
 		var network fcNetwork
 		if readErr == nil && json.Unmarshal(data, &network) == nil && network.Index == slot && network.Receipt.Birth != "" {
 			f.auditDetach(slot, network.Receipt.Birth)
@@ -394,6 +405,7 @@ func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Stora
 			return n, errors.New("invalid network port")
 		}
 	}
+	nativeID := f.resolveRunBinding(i.ID).nativeID
 	cached := f.takeNetworkPlan(i.ID)
 	var plan firecracker.NetworkPlan
 	if i.StorageMode != "none" || cached != nil && !restore {
@@ -404,7 +416,7 @@ func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Stora
 		if !restore && cached.matches(request, i.Egress.Digest) {
 			plan = cached.plan
 		} else if i.StorageMode != "none" {
-			plan, err = firecracker.PrepareNetwork(f.w.config.HelperContext(ctx), f.w.config.Helper, i.ID, n.Index, request)
+			plan, err = firecracker.PrepareNetwork(f.w.config.HelperContext(ctx), f.w.config.Helper, nativeID, n.Index, request)
 			if err != nil {
 				return n, err
 			}
@@ -424,7 +436,7 @@ func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Stora
 		}
 		plan.CredentialBrokerPorts = ports
 	}
-	applied, err := firecracker.ApplyNetwork(f.w.config.HelperContext(ctx), f.w.config.Helper, i.ID, n.Index, plan, guestPorts)
+	applied, err := firecracker.ApplyNetwork(f.w.config.HelperContext(ctx), f.w.config.Helper, nativeID, n.Index, plan, guestPorts)
 	if err != nil {
 		return n, err
 	}
@@ -513,7 +525,7 @@ func (f *Firecracker) UpdateNetwork(ctx context.Context, i core.Instance, newEgr
 	}
 	ctx, cancel := f.w.operation(ctx)
 	defer cancel()
-	updated, err := firecracker.UpdateNetwork(f.w.config.HelperContext(ctx), f.w.config.Helper, i.ID, n.Index, plan)
+	updated, err := firecracker.UpdateNetwork(f.w.config.HelperContext(ctx), f.w.config.Helper, f.resolveRunBinding(i.ID).nativeID, n.Index, plan)
 	if err != nil {
 		cause := fmt.Errorf("net-update: %w", err)
 		if errors.Is(err, firecracker.ErrNetworkHelperNotDispatched) {
@@ -574,7 +586,7 @@ func (f *Firecracker) PlanEgress(ctx context.Context, id string, request egress.
 	if err != nil {
 		return egress.Captured{}, err
 	}
-	plan, err := firecracker.PrepareNetwork(f.w.config.HelperContext(ctx), f.w.config.Helper, id, 1, r)
+	plan, err := firecracker.PrepareNetwork(f.w.config.HelperContext(ctx), f.w.config.Helper, f.resolveRunBinding(id).nativeID, 1, r)
 	if err != nil {
 		return plan.Policy, err
 	}
@@ -678,7 +690,7 @@ func (f *Firecracker) SetEgressAuditObserver(attach func(context.Context, string
 		if network.Receipt.Birth == "" {
 			continue // A durable reservation has not installed a namespace yet.
 		}
-		live = append(live, liveSlot{id, network.Index, network.Receipt})
+		live = append(live, liveSlot{f.resourceSID(id), network.Index, network.Receipt})
 	}
 	attachErr := startup.Check(len(live), 16, func(i int) error {
 		s := &live[i]
@@ -708,7 +720,8 @@ func (f *Firecracker) writeNetwork(id string, n fcNetwork) error {
 	if err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(filepath.Dir(f.netPath(id)), ".network-")
+	path := f.netPath(id)
+	file, err := os.CreateTemp(filepath.Dir(path), ".network-")
 	if err != nil {
 		return err
 	}
@@ -718,7 +731,7 @@ func (f *Firecracker) writeNetwork(id string, n fcNetwork) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(file.Name(), f.netPath(id))
+	return os.Rename(file.Name(), path)
 }
 
 func (f *Firecracker) scanNetworksLocked(dir string) error {
@@ -735,6 +748,9 @@ func (f *Firecracker) scanNetworksLocked(dir string) error {
 		id, ok := strings.CutSuffix(e.Name(), ".json")
 		if !ok {
 			continue
+		}
+		if f.resolveRunBinding(id).nativeID != id {
+			return errors.New("logical sandbox has a duplicate physical network record")
 		}
 		b, readErr := os.ReadFile(filepath.Join(dir, e.Name()))
 		if errors.Is(readErr, os.ErrNotExist) {
@@ -786,7 +802,7 @@ func (f *Firecracker) reserveNetworkRetirement(id string, slot int) error {
 	if conflicts() {
 		return errIndeterminateCustody
 	}
-	dir := filepath.Dir(f.netPath(id))
+	dir := filepath.Dir(f.netPathByNativeID(id))
 	if !f.netLoaded || f.netDir != dir {
 		if err := f.scanNetworksLocked(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return errors.Join(errIndeterminateCustody, err)
@@ -918,7 +934,8 @@ func (f *Firecracker) reserveNetwork(id string) (fcNetwork, error) {
 	return f.reserveSlot(id, fcNetwork{})
 }
 
-func (f *Firecracker) reserveSlot(id string, n fcNetwork) (fcNetwork, error) {
+func (f *Firecracker) reserveSlot(sid string, n fcNetwork) (fcNetwork, error) {
+	id := f.resolveRunBinding(sid).nativeID
 	// Query outside both reservation locks. A stale hint can cost a cold
 	// miss, but cannot bypass the builder lease or grant any slot custody.
 	var hints fcPreparedSnapshot
@@ -934,7 +951,7 @@ func (f *Firecracker) reserveSlot(id string, n fcNetwork) (fcNetwork, error) {
 		return n, err
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	dir := filepath.Dir(f.netPath(id))
+	dir := filepath.Dir(f.netPathByNativeID(id))
 	f.netMu.Lock()
 	defer f.netMu.Unlock()
 	if !f.netLoaded || f.netDir != dir {
@@ -1023,10 +1040,10 @@ func (f *Firecracker) reserveSlot(id string, n fcNetwork) (fcNetwork, error) {
 			return n, errors.New("Firecracker network indices exhausted")
 		}
 	}
-	if _, err = os.Stat(f.netPath(id)); !os.IsNotExist(err) {
+	if _, err = os.Stat(f.netPathByNativeID(id)); !os.IsNotExist(err) {
 		return n, errors.New("Firecracker network already owned")
 	}
-	if err = f.writeNetwork(id, n); err != nil {
+	if err = f.writeNetwork(sid, n); err != nil {
 		return n, err
 	}
 	f.netUsed[n.Index] = id
@@ -1452,12 +1469,17 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			diskInodes = saturatingAdd(diskInodes, 1)
 		}
 	}
-	claim, err = f.w.resources.acquireWithDisk(ctx, i.ID, f.w.config.Home, i.CPUCount, f.w.resources.StartupCPUDemand(i.CPUCount), int64(i.MemoryMB)<<20, rootfsBytes, extraBytes, diskInodes, int64(rootfsGeom.InodesCount))
+	var replacement nativeOwner
+	if retained != nil {
+		replacement = f.w.resources.nativeFor(i.ID)
+	}
+	claim, err = f.w.resources.acquireRun(ctx, replacement, i.ID, f.w.config.Home, i.CPUCount, f.w.resources.StartupCPUDemand(i.CPUCount), int64(i.MemoryMB)<<20, rootfsBytes, extraBytes, diskInodes, int64(rootfsGeom.InodesCount))
 	if err != nil {
 		return
 	}
 	mark("native restore")
-	_, vmErr := os.Lstat(f.vmDir(i.ID))
+	nativeID := f.resolveRunBinding(i.ID).nativeID
+	_, vmErr := os.Lstat(f.vmDirByNativeID(nativeID))
 	_, netErr := os.Lstat(f.netPath(i.ID))
 	// A fresh, locally absent ID still goes through exclusive slot reservation
 	// and the root helper's custody checks. Recovery must also prove UFFD custody.
@@ -1519,7 +1541,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	}
 	// Don't drop a same-base pin, even briefly.
 	if prevBase != "" && prevBase != baseID {
-		if err = f.unpinSnapshotBase(prevBase, "vm:"+i.ID); err != nil {
+		if err = f.unpinSnapshotBase(prevBase, "vm:"+nativeID); err != nil {
 			return
 		}
 	}
@@ -1532,7 +1554,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	if baseID != "" {
 		// A live VM needs its own pin. A failed rewind and rollback can
 		// leave the base recorded without a pin; re-pinning is idempotent.
-		if err = f.pinSnapshotBase(baseID, "vm:"+i.ID); err != nil {
+		if err = f.pinSnapshotBase(baseID, "vm:"+nativeID); err != nil {
 			return
 		}
 		var path string
@@ -1620,12 +1642,12 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		} else {
 			bootArgs = tpl.manifest.BootArgs()
 		}
-		run, err = boot.Boot(ctx, i.ID, machine, disk, n, placement, bootArgs)
+		run, err = boot.Boot(ctx, nativeID, machine, disk, n, placement, bootArgs)
 	} else if memBackend == firecracker.MemBackendUffd {
 		run, terminated, err = f.restoreWithUFFD(ctx, i.ID, input, disk, n, placement, snap == nil, overlay, remote)
 		remote = nil // restoreWithUFFD consumes the backing even on failure.
 	} else {
-		run, err = f.driver.Restore(ctx, i.ID, input, disk, n, placement)
+		run, err = f.driver.Restore(ctx, nativeID, input, disk, n, placement)
 	}
 	if err != nil {
 		if !terminated && run.PID != 0 {
@@ -1850,7 +1872,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		err = f.w.provePortListeners(ctx, i, snap == nil)
 	}
 	if err == nil {
-		if h := f.sealTemplateHotSet(i.ID); h != nil {
+		if h := f.sealTemplateHotSet(nativeID); h != nil {
 			st := h.Stats()
 			rec := phasetrace.FromContext(ctx)
 			rec.AddCounter(phasetrace.CategoryUFFD, "faults", int64(st.Faults))
@@ -1924,17 +1946,18 @@ func (f *Firecracker) IsRunning(ctx context.Context, i core.Instance) (bool, err
 	if !identifier.MatchString(i.ID) {
 		return false, errors.New("invalid instance ID")
 	}
+	nativeID := f.resolveRunBinding(i.ID).nativeID
 	if driver, ok := f.driver.(fcCustodyDriver); ok {
-		s, err := driver.Status(ctx, i.ID)
+		s, err := driver.Status(ctx, nativeID)
 		if err != nil {
 			return false, err
 		}
 		if s.Alive && s.UFFD {
-			return f.checkUFFDRun(ctx, driver, i.ID, s.Slot, s.Run, s.Pager)
+			return f.checkUFFDRun(ctx, driver, nativeID, s.Slot, s.Run, s.Pager)
 		}
 		return s.Alive, nil
 	}
-	_, alive, err := f.driver.Alive(i.ID)
+	_, alive, err := f.driver.Alive(nativeID)
 	return alive, err
 }
 func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
@@ -1948,10 +1971,11 @@ func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
 			if !entry.Alive || f.isReservedBuilderEntry(entry.ID, entry.Slot) {
 				continue
 			}
+			sid := f.resourceSID(entry.ID)
 			if entry.UFFD {
 				resources := f.w.resources
-				if resources != nil && (resources.NativeCustodyUnknown(entry.ID) || resources.RebootRetiredUnknownCustody(entry.ID)) {
-					out[entry.ID] = true
+				if resources != nil && (resources.NativeCustodyUnknown(sid) || resources.RebootRetiredUnknownCustody(sid)) {
+					out[sid] = true
 					continue
 				}
 				alive, fenceErr := f.checkUFFDRun(ctx, driver, entry.ID, entry.Slot, entry.Run, entry.Pager)
@@ -1965,24 +1989,24 @@ func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
 						err = errors.Join(err, fenceErr)
 						continue
 					}
-					_, tracked, receiptErr := resources.ResidentRunIdentity(ctx, entry.ID, f.Config().Home)
+					_, tracked, receiptErr := resources.ResidentRunIdentity(ctx, sid, f.Config().Home)
 					if receiptErr != nil || !tracked {
 						err = errors.Join(err, fenceErr, receiptErr)
 						continue
 					}
 					// The resource authority also reports any persistence
 					// failure independently to admission.
-					_ = resources.markNativeCustodyUnknown(entry.ID, fenceErr)
+					_ = resources.markNativeCustodyUnknown(sid, fenceErr)
 				}
 			}
-			out[entry.ID] = true
+			out[sid] = true
 		}
 		return out, err
 	}
 	ids, e := f.driver.List()
 	out := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		out[id] = true
+		out[f.resourceSID(id)] = true
 	}
 	return out, e
 }
@@ -1997,13 +2021,22 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 		return errors.New("invalid instance ID")
 	}
 	resources, home := f.w.resources, f.Config().Home
-	if err := f.waitUFFDFence(ctx, i.ID); err != nil {
+	nativeID := f.resolveRunBinding(i.ID).nativeID
+	if err := f.waitUFFDFence(ctx, nativeID); err != nil {
 		return err
 	}
 	if err := resources.beginResidentRemoval(i.ID, home, true); err != nil {
 		return err
 	}
 	defer resources.endResidentRemoval(i.ID)
+	if f.resolveRunBinding(i.ID).nativeID != nativeID {
+		return errIndeterminateCustody
+	}
+	if retained == nil {
+		if err := resources.beginNativeRetirement(ctx, i.ID, home); err != nil {
+			return err
+		}
+	}
 	f.takeNetworkPlan(i.ID)
 	if closeErr := f.stopSharedFSForVM(i.ID); closeErr != nil {
 		defer func() { err = errors.Join(err, closeErr) }()
@@ -2028,12 +2061,12 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 	}
 	err = f.dispatchVMRemoval(i.ID, func() error {
 		if d, ok := f.driver.(fcRewindStopper); retained != nil && ok {
-			return d.StopForRewind(ctx, i.ID, n.Index)
+			return d.StopForRewind(ctx, nativeID, n.Index)
 		}
 		if sk, ok := f.driver.(fcSlotKiller); networkErr == nil && ok {
-			return sk.KillSlot(ctx, i.ID, n.Index)
+			return sk.KillSlot(ctx, nativeID, n.Index)
 		}
-		return f.driver.Kill(ctx, i.ID)
+		return f.driver.Kill(ctx, nativeID)
 	})
 	if retained == nil {
 		f.diagnostics.record(ctx, logs, err == nil)
@@ -2043,14 +2076,14 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 	}
 	f.EvictVsock(i.ID)
 	// Retire the stopped run's memory even when rewind keeps its slot.
-	if memErr := f.closeUFFD(i.ID); memErr != nil {
+	if memErr := f.closeUFFD(nativeID); memErr != nil {
 		defer func() { err = errors.Join(err, memErr) }()
 	}
 	if err := os.RemoveAll(f.materializedSnapshotDir(i.ID)); err != nil {
 		return err
 	}
 	if retained == nil {
-		if err := f.reserveNetworkRetirement(i.ID, n.Index); err != nil {
+		if err := f.reserveNetworkRetirement(nativeID, n.Index); err != nil {
 			return err
 		}
 		if networkErr == nil {
@@ -2059,7 +2092,7 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 					return err
 				}
 			}
-			if err := f.unpinSnapshotBase(n.BaseImageSHA256, "vm:"+i.ID); err != nil {
+			if err := f.unpinSnapshotBase(n.BaseImageSHA256, "vm:"+nativeID); err != nil {
 				return err
 			}
 			if err := os.Remove(f.netPath(i.ID)); err != nil {
@@ -2073,11 +2106,11 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 		return err
 	}
 	f.reapTemplateBackings()
-	if err := resources.settleResidentRemoval(i.ID, home, false); err != nil {
+	if err := resources.settleResidentRemoval(i.ID, home, false, retained != nil); err != nil {
 		return err
 	}
 	if retained == nil {
-		f.releaseNetworkIndex(i.ID, n.Index)
+		f.releaseNetworkIndex(nativeID, n.Index)
 	}
 	return nil
 }

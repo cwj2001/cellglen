@@ -147,6 +147,27 @@ func (d upgradeDeployment) inspect(ctx context.Context, check *upgradeCheck) {
 			if count != 0 {
 				check.note("blocker", fmt.Sprintf("resources.sqlite has %d resident custody blockers", count))
 			}
+			// Older ledgers may omit metadata. A present but unreadable
+			// metadata table must not be mistaken for an empty one.
+			var metadataType string
+			err := tx.QueryRowContext(ctx, `SELECT type FROM sqlite_master
+				WHERE name='metadata' COLLATE NOCASE AND type IN ('table','view')`).Scan(&metadataType)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if err == nil {
+				if metadataType != "table" {
+					return errors.New("resources metadata is not a table")
+				}
+				var retained bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata
+					WHERE key LIKE 'native_binding:%' OR key LIKE 'native_owner:%')`).Scan(&retained); err != nil {
+					return err
+				}
+				if retained {
+					check.note("blocker", "resources.sqlite has retained native custody; settle it with the current binary before downgrade")
+				}
+			}
 			if version == 2 {
 				var hasRuns bool
 				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='runtime_cpu_run')`).Scan(&hasRuns); err != nil {

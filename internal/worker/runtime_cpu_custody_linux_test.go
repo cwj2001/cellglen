@@ -571,7 +571,7 @@ func TestFencedSettlementRollsBackWithResident(t *testing.T) {
 	fcMust(t, err)
 	fcMust(t, n.beginResidentRemoval(c.sid, home, false))
 	defer n.endResidentRemoval(c.sid)
-	if err := n.settleResidentRemoval(c.sid, home, true); err == nil {
+	if err := n.settleResidentRemoval(c.sid, home, true, false); err == nil {
 		t.Fatal("expected rejected resident deletion")
 	}
 	var markers int
@@ -581,7 +581,7 @@ func TestFencedSettlementRollsBackWithResident(t *testing.T) {
 	}
 	_, err = n.db.Exec("DROP TRIGGER reject_removal")
 	fcMust(t, err)
-	fcMust(t, n.settleResidentRemoval(c.sid, home, true))
+	fcMust(t, n.settleResidentRemoval(c.sid, home, true, false))
 	if settled, err := n.fencedRemovalSettled(t.Context(), c.sid, home); err != nil || !settled {
 		t.Fatalf("committed proof missing: %v", err)
 	}
