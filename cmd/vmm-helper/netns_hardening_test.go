@@ -281,10 +281,11 @@ fi
 	}
 }
 
-func sweepTestTopology(t *testing.T, cfg firecracker.JailConfig, n int, ino uint64) orphanNetTopology {
-	t.Helper()
+func sweepTestTopology(cfg firecracker.JailConfig, n int, ino uint64) (orphanNetTopology, error) {
 	uid, err := cfg.VMMUID(n)
-	uffdMust(t, err)
+	if err != nil {
+		return orphanNetTopology{}, err
+	}
 	return orphanNetTopology{dev: 7, ino: ino, nsid: 0,
 		host: sweepLink{name: veth(n), kind: "veth", index: 13, peer: 2, peerNSID: 0},
 		links: []sweepLink{
@@ -292,6 +293,17 @@ func sweepTestTopology(t *testing.T, cfg firecracker.JailConfig, n int, ino uint
 			{name: "uplink", kind: "veth", index: 2, peer: 13},
 			{name: "tap0", kind: "tun", tapOwner: uint32(uid), persistentTAP: true},
 		},
+	}, nil
+}
+
+func checkSweepLock(t *testing.T, h *authority, n int, held bool) {
+	t.Helper()
+	unlock, ok, err := h.tryLockSlot(n)
+	if ok {
+		unlock()
+	}
+	if err != nil || ok == held {
+		t.Errorf("slot %d: acquired=%t err=%v, want held=%t", n, ok, err, held)
 	}
 }
 
@@ -314,6 +326,7 @@ func TestStartupNetworkSweepRequiresCustodyAndOwnTopology(t *testing.T) {
 	defer close(unblock)
 	uffdMust(t, h.teardown.Enqueue(5, func() error { <-unblock; return nil }, nil, nil))
 
+	var seenMu sync.Mutex
 	seen := make(map[int]bool)
 	h.netOps.orphanSweep = &orphanNetSweep{
 		namespaces: func() ([]string, error) {
@@ -329,8 +342,13 @@ func TestStartupNetworkSweepRequiresCustodyAndOwnTopology(t *testing.T) {
 			return []string{veth(1), veth(13), "cgv014", "cgveth-14", "cgv+14", veth(20)}, h.save(state{ID: "raced", Index: 15})
 		},
 		inspect: func(n int) (orphanNetTopology, error) {
+			seenMu.Lock()
 			seen[n] = true
-			p := sweepTestTopology(t, h.config, n, uint64(n))
+			seenMu.Unlock()
+			p, err := sweepTestTopology(h.config, n, uint64(n))
+			if err != nil {
+				return p, err
+			}
 			switch n {
 			case 2:
 				p.links = p.links[:2] // helper died before creating the TAP
@@ -378,6 +396,135 @@ func TestStartupNetworkSweepRequiresCustodyAndOwnTopology(t *testing.T) {
 	}
 }
 
+func TestStartupNetworkSweepHoldsLocksInBoundedWaves(t *testing.T) {
+	const width = defaultWarmCloseWorkers
+	for _, count := range []int{width + 3, 64, 256} {
+		synctest.Test(t, func(t *testing.T) {
+			h, f := slotNetworkFixture(t)
+			other, err := f.open(h.slots.Name())
+			uffdMust(t, err)
+			defer other.close()
+			h.config.Slots, other.config.Slots = count, count
+			var names []string
+			var drained []int
+			for n := 1; n <= count; n++ {
+				names = append(names, namespace(count+1-n)) // Reverse the discovery order.
+				f.ns[n], f.links[n] = uint64(n), true
+				if n <= count-2 {
+					drained = append(drained, n)
+				}
+			}
+
+			inspecting, deleting := make(chan int, count), make(chan int, count)
+			allowInspect, allowDelete := make(chan struct{}), make(chan struct{})
+			scans := 0
+			h.netOps.orphanSweep = &orphanNetSweep{
+				namespaces: func() ([]string, error) { return names, nil },
+				hostNames:  func() ([]string, error) { return nil, nil },
+				inspect: func(n int) (orphanNetTopology, error) {
+					checkSweepLock(t, other, n, true)
+					inspecting <- n
+					<-allowInspect
+					return sweepTestTopology(h.config, n, uint64(n))
+				},
+				scanTasks: func(string) (map[netnsID]struct{}, error) {
+					start := scans*width + 1
+					scans++
+					end := min(scans*width, count)
+					for n := start; n <= end; n++ {
+						checkSweepLock(t, other, n, true)
+					}
+					if end < count {
+						checkSweepLock(t, other, end+1, false)
+						return nil, nil
+					}
+					// The final two namespaces are occupied and externally replaced.
+					f.mu.Lock()
+					f.ns[count]++
+					f.mu.Unlock()
+					return map[netnsID]struct{}{{7, uint64(count - 1)}: {}}, nil
+				},
+			}
+			deleteNetns := h.netOps.deleteNetns
+			h.netOps.deleteNetns = func(n int) error {
+				checkSweepLock(t, other, n, true)
+				deleting <- n
+				<-allowDelete
+				return deleteNetns(n)
+			}
+
+			done := false
+			go func() { h.sweepOrphanedSlotNets(); done = true }()
+			synctest.Wait()
+			if len(inspecting) != width || scans != 0 {
+				t.Errorf("%d slots: inspecting=%d scans=%d", count, len(inspecting), scans)
+			}
+			close(allowInspect)
+			synctest.Wait()
+			if len(inspecting) != width || scans != 1 || len(deleting) != width || done {
+				t.Errorf("%d slots: inspected=%d scans=%d deleting=%d done=%t", count, len(inspecting), scans, len(deleting), done)
+			}
+			close(allowDelete)
+			synctest.Wait()
+			wantScans := (count + width - 1) / width
+			if !done || scans != wantScans || f.ns[count-1] != uint64(count-1) || f.ns[count] != uint64(count+1) {
+				t.Fatalf("%d slots: done=%t scans=%d (want %d) remaining=%v", count, done, scans, wantScans, f.ns)
+			}
+			checkWarmDrainEvents(t, f, drained)
+			for n := 1; n <= count; n++ {
+				checkSweepLock(t, other, n, false)
+			}
+		})
+	}
+}
+
+func TestStartupNetworkSweepAbortsOnIncompleteTaskScan(t *testing.T) {
+	h, f := slotNetworkFixture(t)
+	proc := t.TempDir()
+	uffdMust(t, os.Mkdir(filepath.Join(proc, "42"), 0700)) // live PID without an observable task directory
+	// An unverified first wave needs no scan. Failure in the second wave
+	// must release its locks and prevent even inspecting the third.
+	h.config.Slots = 2*defaultWarmCloseWorkers + 1
+	var names []string
+	for n := 1; n <= h.config.Slots; n++ {
+		names = append(names, namespace(n))
+		f.ns[n], f.links[n] = uint64(n), true
+	}
+	scans := 0
+	h.netOps.orphanSweep = &orphanNetSweep{
+		namespaces: func() ([]string, error) { return names, nil },
+		hostNames:  func() ([]string, error) { return nil, nil },
+		inspect: func(n int) (orphanNetTopology, error) {
+			if n <= defaultWarmCloseWorkers {
+				return orphanNetTopology{}, os.ErrNotExist
+			}
+			if n == h.config.Slots {
+				t.Error("continued sweeping after an incomplete scan")
+			}
+			return sweepTestTopology(h.config, n, uint64(n))
+		},
+		scanTasks: func(string) (map[netnsID]struct{}, error) {
+			scans++
+			checkSweepLock(t, h, defaultWarmCloseWorkers+1, true)
+			return occupiedNetNamespaces(proc)
+		},
+	}
+	h.sweepOrphanedSlotNets()
+	if scans != 1 {
+		t.Fatalf("task scans = %d, want 1", scans)
+	}
+	f.checkEvents(t)
+	for n := 1; n <= h.config.Slots; n++ {
+		checkSweepLock(t, h, n, false)
+	}
+}
+
+func netNamespaceHasTasks(proc string, dev, ino uint64) (bool, error) {
+	occupied, err := occupiedNetNamespaces(proc)
+	_, active := occupied[netnsID{dev, ino}]
+	return active, err
+}
+
 func TestNetNamespaceHasTasksFindsNonLeader(t *testing.T) {
 	proc := t.TempDir()
 	leader := filepath.Join(proc, "42", "task", "42", "ns")
@@ -388,8 +535,16 @@ func TestNetNamespaceHasTasksFindsNonLeader(t *testing.T) {
 	}
 	uffdMust(t, os.WriteFile(filepath.Join(leader, "net"), nil, 0600))
 	uffdMust(t, os.WriteFile(filepath.Join(thread, "net"), nil, 0600))
-	var st unix.Stat_t
+	var st, main unix.Stat_t
+	uffdMust(t, unix.Stat(filepath.Join(leader, "net"), &main))
 	uffdMust(t, unix.Stat(filepath.Join(thread, "net"), &st))
+	occupied, err := occupiedNetNamespaces(proc)
+	uffdMust(t, err)
+	_, hasLeader := occupied[netnsID{uint64(main.Dev), main.Ino}]
+	_, hasThread := occupied[netnsID{uint64(st.Dev), st.Ino}]
+	if !hasLeader || !hasThread || len(occupied) != 2 {
+		t.Fatalf("expected only the two live thread namespaces, got %v", occupied)
+	}
 	active, err := netNamespaceHasTasks(proc, uint64(st.Dev), st.Ino)
 	if err != nil || !active {
 		t.Fatalf("missed the thread's namespace: active=%t err=%v", active, err)
@@ -399,6 +554,11 @@ func TestNetNamespaceHasTasksFindsNonLeader(t *testing.T) {
 	if err != nil || active {
 		t.Fatalf("departed task was not ignored: active=%t err=%v", active, err)
 	}
+	uffdMust(t, os.Symlink("net", filepath.Join(thread, "net")))
+	if partial, err := occupiedNetNamespaces(proc); err == nil || partial != nil {
+		t.Fatalf("unobservable thread namespace yielded a partial scan: %v, %v", partial, err)
+	}
+	uffdMust(t, os.Remove(filepath.Join(thread, "net")))
 	uffdMust(t, os.Mkdir(filepath.Join(proc, "45"), 0700))
 	if _, err := netNamespaceHasTasks(proc, uint64(st.Dev), st.Ino); err == nil {
 		t.Fatal("treated an unobservable live process as an empty namespace")
@@ -415,6 +575,10 @@ func TestStartupNetworkSweepMissingNetnsDirectory(t *testing.T) {
 		inspect: func(n int) (orphanNetTopology, error) {
 			inspected = n == 1
 			return orphanNetTopology{}, os.ErrNotExist
+		},
+		scanTasks: func(string) (map[netnsID]struct{}, error) {
+			t.Error("scanned tasks without a verified blank namespace")
+			return nil, nil
 		},
 	}
 	h.sweepOrphanedSlotNets()
@@ -483,16 +647,16 @@ func TestDaemonInitialPoolStartsAfterSocketAndSweep(t *testing.T) {
 		hostNames:  func() ([]string, error) { return []string{veth(1)}, nil },
 		inspect: func(n int) (orphanNetTopology, error) {
 			if st, err := os.Lstat(d.socketPath); err != nil || st.Mode()&os.ModeSocket == 0 {
-				t.Fatalf("socket not bound before sweep: %v", err)
+				t.Errorf("socket not bound before sweep: %v", err)
 			}
 			if d.cached.refs != 1 || h.netnsPool.started {
-				t.Fatal("startup did not hold initial authority or started the pool before its sweep")
+				t.Error("startup did not hold initial authority or started the pool before its sweep")
 			}
 			if l, err := unprivLockPolicy(policyPath, true); err == nil {
 				l.Close()
-				t.Fatal("shared policy lock not held through sweep")
+				t.Error("shared policy lock not held through sweep")
 			}
-			return sweepTestTopology(t, h.config, n, 99), nil
+			return sweepTestTopology(h.config, n, 99)
 		},
 		hasTasks: func(uint64, uint64) (bool, error) { return false, nil },
 	}
