@@ -1,0 +1,16 @@
+cmd/vmm-helper/netns_hardening_test.go
+  h_ccf8ab871ccace 284,286-288,296-306,329,345,347-351,399-527,538-539,541-547,557-561,579-582,650,653,657,659
+cmd/vmm-helper/netns_sweep.go
+  h_ccf8ab871ccace 11,14,21-22,27,78,82-85,100,104-106,113-121,126-153,155-174,176-179,181-192,194-205,207-223,225-226,421,424,426,442,451,453,456
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a7ed2ef0cf73d0cbc12642fe3cd33e0ea2ec0c7d",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
