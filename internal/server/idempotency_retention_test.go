@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/testpg"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -143,6 +146,13 @@ func TestInMemoryIdempotencyEvictionPreservesActiveBoundRetry(t *testing.T) {
 func idempotencyRetentionDB(t *testing.T) (*sql.DB, bool) {
 	t.Helper()
 	cfg := testpg.New(t)
+	db, defaultStatementTimeoutInjected := openRetentionDB(t, cfg)
+	execRetentionSQL(t, db, `CREATE SCHEMA "`+cfg.Schema+`"`)
+	return db, defaultStatementTimeoutInjected
+}
+
+func openRetentionDB(t *testing.T, cfg testpg.Config) (*sql.DB, bool) {
+	t.Helper()
 	conn, defaultStatementTimeoutInjected, err := store.ReadPostgresConfigForMigration(cfg.DSNFile, store.PostgresTLSStrict)
 	if err != nil {
 		t.Fatal(err)
@@ -150,7 +160,6 @@ func idempotencyRetentionDB(t *testing.T) (*sql.DB, bool) {
 	conn.RuntimeParams["search_path"] = cfg.Schema
 	db := stdlib.OpenDB(*conn)
 	t.Cleanup(func() { db.Close() })
-	execRetentionSQL(t, db, `CREATE SCHEMA "`+cfg.Schema+`"`)
 	return db, defaultStatementTimeoutInjected
 }
 
@@ -413,6 +422,31 @@ func TestPostgresIdempotencyReapTickBoundedDrain(t *testing.T) {
 	requireDrain(0, 10) // An idle tick still checks once.
 }
 
+func TestPostgresIdempotencyReapTickRedactsError(t *testing.T) {
+	defer slog.SetDefault(slog.Default())
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{errors.New("sensitive-connection-details"), "postgres operation failed"},
+		{fmt.Errorf("sensitive-wrapper: %w", &pgconn.PgError{Code: "22000", Message: "sensitive-message"}), "postgres operation failed (SQLSTATE 22000)"},
+	} {
+		// Fail at the driver boundary before dialing, even without a test DSN.
+		db := stdlib.OpenDB(pgx.ConnConfig{}, stdlib.OptionBeforeConnect(func(context.Context, *pgx.ConnConfig) error {
+			return tc.err
+		}))
+		var logs strings.Builder
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+		c := idempotencyStore{pg: db}
+		c.reapTick(t.Context())
+		db.Close()
+		text := logs.String()
+		if !strings.Contains(text, "level=WARN") || !strings.Contains(text, `error="`+tc.want+`"`) || strings.Contains(text, "sensitive-") {
+			t.Fatalf("unexpected reaper warning: %s", text)
+		}
+	}
+}
+
 func TestPostgresIdempotencyReapTickParentCancellation(t *testing.T) {
 	c := newRetentionStore(t)
 	db := c.pg
@@ -441,25 +475,7 @@ func TestPostgresIdempotencyReapTickParentCancellation(t *testing.T) {
 	}()
 	poll, stop := context.WithTimeout(t.Context(), time.Second)
 	defer stop()
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		var waiting bool
-		if err := db.QueryRowContext(poll, `SELECT EXISTS (SELECT 1 FROM pg_locks
-			WHERE relation = 'cellglen_create_idempotency'::regclass AND NOT granted)`).Scan(&waiting); err != nil {
-			t.Fatal(err)
-		}
-		if waiting {
-			break
-		}
-		select {
-		case <-done:
-			t.Fatal("tick returned before attempting to reap")
-		case <-poll.Done():
-			t.Fatal("reap did not reach the locked table")
-		case <-ticker.C:
-		}
-	}
+	waitRetentionReapLockState(t, poll, db, done, true)
 	cancel()
 	select {
 	case <-done:
@@ -470,6 +486,78 @@ func TestPostgresIdempotencyReapTickParentCancellation(t *testing.T) {
 	if err := tx.QueryRowContext(t.Context(), `SELECT count(*) FROM cellglen_create_idempotency`).
 		Scan(&remaining); err != nil || remaining != 1 {
 		t.Fatalf("canceled tick: remaining=%d want=1 error=%v", remaining, err)
+	}
+}
+
+func waitRetentionReapLockState(t *testing.T, poll context.Context, db *sql.DB, done <-chan struct{}, wantWaiting bool) {
+	t.Helper()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var waiting bool
+		if err := db.QueryRowContext(poll, `SELECT EXISTS (SELECT 1 FROM pg_locks
+			WHERE relation = 'cellglen_create_idempotency'::regclass AND NOT granted)`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting == wantWaiting {
+			return
+		}
+		select {
+		case <-done:
+			t.Fatal("tick returned before attempting to reap")
+		case <-poll.Done():
+			t.Fatalf("reaper lock wait state did not become waiting=%t", wantWaiting)
+		case <-ticker.C:
+		}
+	}
+}
+
+func TestPostgresIdempotencyReaperServerClose(t *testing.T) {
+	pg := testpg.New(t)
+	cfg := registryControllerConfig(t, newControllerCA(t))
+	cfg.DataDir, cfg.PostgresDSNFile, cfg.PostgresSchema = pg.DataDir, pg.DSNFile, pg.Schema
+	s, err := New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+
+	// Use an independent pool so shutdown cannot release the blocking lock.
+	db, _ := openRetentionDB(t, pg)
+	execRetentionSQL(t, db, `INSERT INTO cellglen_create_idempotency (key, fingerprint, state, status, expires_at, retain_until)
+		VALUES ('expired-1', ''::bytea, 'pending', 0, now(), now()),
+			('expired-2', ''::bytea, 'pending', 0, now(), now())`)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE cellglen_create_idempotency IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	waitRetentionReapLockState(t, ctx, db, nil, true)
+
+	// One second is below the reaper's two-second tick timeout. Close must
+	// cancel the blocked query and join the background work with the lock held.
+	shutdown, stop := context.WithTimeout(ctx, time.Second)
+	defer stop()
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-shutdown.Done():
+		t.Fatal("server shutdown did not cancel and join the blocked reaper")
+	}
+	waitRetentionReapLockState(t, shutdown, db, nil, false)
+	var remaining int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM cellglen_create_idempotency`).
+		Scan(&remaining); err != nil || remaining != 2 {
+		t.Fatalf("server shutdown under lock: remaining=%d want=2 error=%v", remaining, err)
 	}
 }
 

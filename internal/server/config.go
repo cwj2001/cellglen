@@ -25,8 +25,8 @@ type Config struct {
 	PostgresDSNFile              string                              `json:"postgresDsnFile,omitempty"`
 	PostgresSchema               string                              `json:"postgresSchema,omitempty"`
 	PostgresTLSPolicy            string                              `json:"postgresTlsPolicy,omitempty"`
-	PostgresMaxOpenConns         *int                                `json:"postgresMaxOpenConns,omitempty"`
-	PostgresMaxIdleConns         *int                                `json:"postgresMaxIdleConns,omitempty"`
+	PostgresMaxOpenConns         PostgresPoolLimit                   `json:"postgresMaxOpenConns,omitempty"`
+	PostgresMaxIdleConns         PostgresPoolLimit                   `json:"postgresMaxIdleConns,omitempty"`
 	TemplateID                   string                              `json:"templateId"`
 	ManagementBodyTimeoutSeconds int                                 `json:"managementBodyTimeoutSeconds"`
 	DefaultTimeoutSeconds        int                                 `json:"defaultTimeoutSeconds"`

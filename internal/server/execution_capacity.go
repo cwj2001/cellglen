@@ -17,6 +17,7 @@ import (
 
 type placementObservation struct {
 	info             *nodeagent.PlacementInfo
+	gateMaxInstances int // Effective limit from Info; hints only carry available slots.
 	hint             nodeagent.PlacementCapacityHint
 	hintCPUCapacity  int64
 	epoch            string
@@ -94,12 +95,14 @@ func (d *executionRouter) acceptPlacement(n *executionNode, info nodeagent.NodeI
 			combined.ResourceEpoch = n.placement.epoch
 			combined.ResourceSequence = n.placement.sequence
 			n.placement.info = &combined
+			n.placement.gateMaxInstances = info.MaxInstances
 		}
 		return
 	}
 	n.placement.epoch = p.ResourceEpoch
 	n.placement.sequence = p.ResourceSequence
 	n.placement.info = p
+	n.placement.gateMaxInstances = info.MaxInstances
 	n.placement.hint = nodeagent.PlacementCapacityHint{}
 	values := p.Capacity.Values
 	n.observeWaiting(*values.Waiting)
@@ -589,11 +592,12 @@ type p2cTrace struct {
 func (r capacityRank) evidence() p2cEvidence {
 	n := r.node
 	h := n.placement.headroom()
+	maxInst := n.placement.gateMaxInstances
 	return p2cEvidence{
 		node: n.config.ID, slots: r.startup.slots, availableCPU: h.cpu, active: h.active, waiting: h.waiting,
 		syncOutstanding: max(0, n.outstanding-n.asyncOutstanding), asyncOutstanding: n.asyncOutstanding,
 		projectedPressure: r.projectedPressure, startupBps: r.startup.pressure(0), burstPenalty: r.burstPenalty,
-		gateSlotBps: pressureBasisPoints(int64(n.config.MaxInstances-h.slots), int64(n.config.MaxInstances)),
+		gateSlotBps: pressureBasisPoints(int64(max(0, maxInst-h.slots)), int64(maxInst)),
 	}
 }
 

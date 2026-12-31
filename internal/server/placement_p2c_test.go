@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/phasetrace"
 )
 
@@ -67,6 +68,55 @@ func TestP2CPlacementTrace(t *testing.T) {
 		if strings.Count(logs.String(), "winningBranch=") != 2 {
 			t.Fatalf("sampling interval did not reopen: %s", logs.String())
 		}
+	})
+}
+
+func TestP2CTraceGatePressureUsesEffectiveInstanceLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d, nodes := capacityTestRouter(t, 2)
+		n := nodes[0]
+		req := capacityRequest{p2c: true, profile: d.defaultProfile, storage: placementStorage{Mode: "none"}}
+		d.sampleCapacity(&req)
+
+		check := func(stage string, want uint64) {
+			t.Helper()
+			d.mu.Lock()
+			best, sample := d.chooseCapacityP2C(&req, time.Now(), true)
+			d.mu.Unlock()
+			if best.node != nodes[1] || sample == nil || sample.runnerUp.node != n.config.ID {
+				t.Fatalf("%s: expected lower resource pressure to win, got rank %+v, trace %+v", stage, best, sample)
+			}
+			if got := sample.runnerUp.gateSlotBps; got != want {
+				t.Fatalf("%s: gate pressure = %d bps, want %d", stage, got, want)
+			}
+			time.Sleep(time.Second)
+		}
+
+		capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+			info.PolicyMaxInstances, info.MaxInstances = n.config.MaxInstances, 20
+			*info.Placement.CreateGate.AvailableSlots = 15 // More than the durable limit of 10.
+			*info.Placement.Capacity.Values.AvailableCPUMilli = 6000
+		})
+		check("upward override", 2500)
+
+		capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+			info.PolicyMaxInstances, info.MaxInstances = n.config.MaxInstances, 4
+			info.Placement.ResourceSequence = n.placement.sequence
+			*info.Placement.CreateGate.AvailableSlots = 1
+		})
+		check("downward override at the same resource sequence", 7500)
+
+		hint := nodeagent.PlacementCapacityHint{
+			ResourceEpoch: n.placement.epoch, ResourceSequence: n.placement.sequence + 1, PolicyVersion: n.policyVersion,
+			CreateGateOpen: true, AvailableSlots: 2, AvailableCPUMilli: 6000, AvailableMemoryBytes: 1 << 30,
+		}
+		d.acceptPlacementHint(n, &hint, 0)
+		check("hint updates slots, not the effective limit", 5000)
+
+		hint.ResourceSequence++
+		hint.AvailableSlots = 6 // A hint can overtake an Info reporting a changed effective limit.
+		d.acceptPlacementHint(n, &hint, 0)
+		check("hint above the last observed effective limit", 0)
 	})
 }
 

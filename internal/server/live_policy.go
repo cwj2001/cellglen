@@ -58,6 +58,10 @@ func (s *sandboxGateway) traceHandler(name string, next http.HandlerFunc) http.H
 	return func(w http.ResponseWriter, r *http.Request) { s.currentOTLP().TraceHandler(name, next)(w, r) }
 }
 
+func isAdaptiveAIMD(c *WriteGuardConfig) bool {
+	return c != nil && c.Mode == "aimd" && (c.MaxLimit == 0 || c.MinLimit != c.MaxLimit)
+}
+
 func guards(c *WriteGuardConfig, pgMaxOpenConns int) (controllerWriteGuard, controllerWriteGuard, error) {
 	if c == nil {
 		return nil, nil, nil
@@ -71,7 +75,7 @@ func guards(c *WriteGuardConfig, pgMaxOpenConns int) (controllerWriteGuard, cont
 		return nil, nil, err
 	}
 	meta := *c
-	if pgMaxOpenConns > 0 && meta.Mode == "aimd" {
+	if pgMaxOpenConns > 0 && isAdaptiveAIMD(c) {
 		// A persisted policy may target a larger pool on another replica.
 		pgCap := max(1, pgMaxOpenConns*3/4)
 		if meta.MinLimit > pgCap {

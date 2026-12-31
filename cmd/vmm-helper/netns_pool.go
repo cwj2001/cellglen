@@ -480,10 +480,11 @@ func (p *netnsPool) refillOnce() time.Duration {
 	if err != nil {
 		return 0
 	}
-	start := int(p.lastSlot.Load())%total + 1
+	prevSlot := p.lastSlot.Load()
+	start := int(prevSlot)%total + 1
 	busyBudget := min(busyRefillMaxAttempts, deficit)
 	for offset := range total {
-		if p.isStopped() || busyBudget == 0 || int(p.depth.Load()) >= p.watermark {
+		if p.isStopped() || int(p.depth.Load()) >= p.watermark {
 			return 0
 		}
 		n := ((start - 1 + offset) % total) + 1
@@ -496,7 +497,13 @@ func (p *netnsPool) refillOnce() time.Duration {
 		if p.activeUp.Load() > 0 {
 			busyBudget--
 		}
-		if _, stopPass := p.warmOne(n); stopPass {
+		_, stopPass := p.warmOne(n)
+		if busyBudget == 0 {
+			// Resume past misses unless a foreground request moved the cursor.
+			p.lastSlot.CompareAndSwap(prevSlot, int64(n))
+			return 0
+		}
+		if stopPass {
 			return 0
 		}
 	}

@@ -35,7 +35,7 @@ func NewPostgresClusterEventStore(ctx context.Context, db *sql.DB, schema string
 	}
 	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, "cellglen-cluster-events:"+schema, defaultStatementTimeoutInjected)
 	if err != nil {
-		return nil, safePGClusterEventError(err)
+		return nil, safePostgresError(err)
 	}
 	defer cancel()
 	defer tx.Rollback()
@@ -61,11 +61,11 @@ func NewPostgresClusterEventStore(ctx context.Context, db *sql.DB, schema string
 		`INSERT INTO ` + seq + ` (singleton) VALUES (1) ON CONFLICT (singleton) DO NOTHING`,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return nil, safePGClusterEventError(err)
+			return nil, safePostgresError(err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, safePGClusterEventError(err)
+		return nil, safePostgresError(err)
 	}
 	list := `SELECT id, ts, kind, node_id, sandbox_id, reason, message FROM ` + table + ` WHERE id > $1`
 	return &PostgresClusterEventStore{
@@ -241,12 +241,12 @@ func (s *PostgresClusterEventStore) readEvents(ctx context.Context, q pgClusterE
 }
 
 func logPGClusterEventError(operation string, err error) {
-	slog.Error("PostgreSQL cluster events operation failed", "operation", operation, "error", safePGClusterEventError(err))
+	slog.Error("PostgreSQL cluster events operation failed", "operation", operation, "error", safePostgresError(err))
 }
 
-// Driver errors can contain connection details or event data. Report the SQLSTATE
+// Driver errors can contain connection details or stored data. Report the SQLSTATE
 // or context failure without logging those details.
-func safePGClusterEventError(err error) error {
+func safePostgresError(err error) error {
 	var state interface{ SQLState() string }
 	switch {
 	case errors.As(err, &state):

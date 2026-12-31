@@ -154,6 +154,40 @@ func TestControllerLiveKeysAndProbes(t *testing.T) {
 	}
 }
 
+func TestPostgresPoolRejectsExplicitNullAndZero(t *testing.T) {
+	for _, dsn := range []string{"", "/private/pool.dsn"} {
+		cfg, path := reloadConfig(t, nil)
+		cfg.PostgresDSNFile = dsn
+		h, err := NewServerHotReloader(path, &cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeReloadConfig(t, path, cfg)
+		if err := h.Reload(); err != nil {
+			t.Fatalf("omitted limits: %v", err)
+		}
+		cfg.APIKeySHA256 = fmtHash("new")
+		data, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"postgresMaxOpenConns", "postgresMaxIdleConns"} {
+			for _, value := range []string{"null", "0"} {
+				raw := []byte(`{"` + key + `":` + value + `,` + string(data[1:]))
+				if _, err := DecodeConfig(raw); err == nil || !strings.Contains(err.Error(), "postgresMax") {
+					t.Errorf("postgres=%t: decode %s=%s: %v", dsn != "", key, value, err)
+				}
+				if err := os.WriteFile(path, raw, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if h.Reload() == nil || !h.Keys.Authorize("old") || h.Keys.Authorize("new") {
+					t.Fatalf("postgres=%t: invalid reload with %s=%s was not rejected atomically", dsn != "", key, value)
+				}
+			}
+		}
+	}
+}
+
 func TestHotReloadRejectsInvalidConfiguration(t *testing.T) {
 	cfg, path := reloadConfig(t, nil)
 	h, err := NewServerHotReloader(path, &cfg)

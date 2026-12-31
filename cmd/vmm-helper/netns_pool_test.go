@@ -325,6 +325,27 @@ func TestWarmPoolBusyMissCountsAgainstDeficit(t *testing.T) {
 	if f.ns[1] != 99 {
 		t.Fatal("refill disturbed the existing namespace")
 	}
+	p.refillOnce()
+	f.checkEvents(t, "create:2", "baseline")
+}
+
+func TestWarmPoolBusyMissPreservesForegroundCursor(t *testing.T) {
+	h, f := slotNetworkFixture(t)
+	f.ns[1] = 99
+	p := testWarmPool(h, 1)
+	finish := p.BeginUp(0)
+	defer finish()
+	exists := h.netOps.netnsExists
+	h.netOps.netnsExists = func(n int) (bool, error) {
+		if n == 1 {
+			p.BeginUp(2)() // A newer request moves the cursor during the miss.
+		}
+		return exists(n)
+	}
+	p.refillOnce()
+	f.checkEvents(t)
+	p.refillOnce()
+	f.checkEvents(t, "create:3", "baseline")
 }
 
 func TestWarmPoolRefillRechecksPressureBetweenSlots(t *testing.T) {

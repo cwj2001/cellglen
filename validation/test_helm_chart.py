@@ -499,6 +499,14 @@ class HelmChartValidationTests(HelmChartTestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn(f"{key} must be an integer in {bounds}", proc.stderr)
 
+    def test_postgres_pool_rejects_noncanonical_extra_config_keys(self) -> None:
+        for role in ("controller", "gateway", "nodeAgent"):
+            for key, value in (("PostgresMaxOpenConns", 16), ("postgresMAXidleCONNS", 4)):
+                with self.subTest(role=role, key=key):
+                    proc = self.helm_template({role: {"enabled": True, "extraConfig": {key: value}}})
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(f"{role}.extraConfig.{key}", proc.stderr)
+
     def test_postgres_pool_rejects_non_controller_settings(self) -> None:
         for role, source in (("gateway", "config"), ("gateway", "extraConfig"), ("nodeAgent", "extraConfig")):
             for key, default in (("postgresMaxOpenConns", 16), ("postgresMaxIdleConns", 4)):

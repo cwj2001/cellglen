@@ -212,7 +212,7 @@ func (c *idempotencyStore) reapTick(ctx context.Context) {
 		deleted, err := c.ReapExpired(ctx, batchSize)
 		if err != nil {
 			if ctx.Err() == nil {
-				slog.WarnContext(ctx, "failed to reap expired create idempotency records", "error", err)
+				slog.WarnContext(ctx, "failed to reap expired create idempotency records", "error", safePostgresError(err))
 			}
 			return
 		}

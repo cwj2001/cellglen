@@ -99,7 +99,7 @@ Call the service origin without sandbox-routing headers or a sandbox hostname. T
 | `node-agent` `/readyz?verbose` | JSON with `ready` and boolean checks `worker`, `admission`, `kvm`, and `vmm_helper`; returns `503` if any check fails. |
 | `data-gateway` `/readyz?verbose` | JSON with `ready` and `checks.nodes`, which only checks that the installed directory is nonempty. It does not dial the nodes or exercise guest traffic. |
 
-Without `verbose`, the node and gateway readiness endpoints return `ok` or `not ready` as plain text. Controller and gateway also retain the legacy `GET /healthz` liveness endpoint (`204`). A controller can be `ready: true` but `admitting: false`, for example when all fresh nodes are draining and can still serve existing sandboxes. Check admission and a real data-path canary separately; see [day-two operations](day-two.md#routine-observation-sequence).
+Without `verbose`, the node and gateway readiness endpoints return `ok` or `not ready` as plain text. Controller and gateway also retain the legacy `GET /healthz` liveness endpoint (`204`). A controller can be `ready: true` but `admitting: false`, for example when all fresh nodes are draining and can still serve existing sandboxes. Check admission and a real data-path canary separately; see [production operations](deployment.md#verify-before-opening-admission).
 
 ## Trace correlation and startup timings
 

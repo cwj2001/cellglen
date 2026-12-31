@@ -5,11 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -120,19 +120,19 @@ func TestPostgresPoolAndAdaptiveMetadataBounds(t *testing.T) {
 	base, _ := reloadConfig(t, nil)
 	base.WriteGuard = &WriteGuardConfig{Mode: "aimd"}
 	for _, tc := range []struct {
-		open, idle                                       *int
+		open, idle                                       PostgresPoolLimit
 		wantOpen, wantIdle, min, initial, max, threshold int
 	}{
-		{nil, nil, 16, 4, 4, 8, 12, 6},
-		{nil, new(16), 16, 16, 4, 8, 12, 6},
-		{new(4), nil, 4, 4, 3, 3, 3, 3},
-		{new(5), new(1), 5, 1, 3, 3, 3, 3},
-		{new(8), nil, 8, 4, 4, 4, 6, 4},
-		{new(16), new(4), 16, 4, 4, 8, 12, 6},
-		{new(32), new(8), 32, 8, 4, 16, 24, 12},
-		{new(64), nil, 64, 4, 4, 32, 48, 24},
-		{new(256), new(256), 256, 256, 4, 128, 128, 64},
-		{nil, nil, 0, 0, 4, 16, 128, 64}, // SQLite
+		{0, 0, 16, 4, 4, 8, 12, 6},
+		{0, 16, 16, 16, 4, 8, 12, 6},
+		{4, 0, 4, 4, 3, 3, 3, 3},
+		{5, 1, 5, 1, 3, 3, 3, 3},
+		{8, 0, 8, 4, 4, 4, 6, 4},
+		{16, 4, 16, 4, 4, 8, 12, 6},
+		{32, 8, 32, 8, 4, 16, 24, 12},
+		{64, 0, 64, 4, 4, 32, 48, 24},
+		{256, 256, 256, 256, 4, 128, 128, 64},
+		{0, 0, 0, 0, 4, 16, 128, 64}, // SQLite
 	} {
 		cfg := base
 		if tc.wantOpen != 0 {
@@ -159,8 +159,8 @@ func TestPostgresPoolAndAdaptiveMetadataBounds(t *testing.T) {
 	}
 	for _, fields := range []string{
 		`{"postgresMaxOpenConns":16}`, `{"postgresMaxIdleConns":4}`,
-		`{"postgresDsnFile":"/db","postgresMaxOpenConns":0}`, `{"postgresDsnFile":"/db","postgresMaxOpenConns":3}`,
-		`{"postgresDsnFile":"/db","postgresMaxOpenConns":257}`, `{"postgresDsnFile":"/db","postgresMaxIdleConns":0}`,
+		`{"postgresDsnFile":"/db","postgresMaxOpenConns":3}`, `{"postgresDsnFile":"/db","postgresMaxOpenConns":257}`,
+		`{"postgresDsnFile":"/db","postgresMaxIdleConns":-1}`,
 		`{"postgresDsnFile":"/db","postgresMaxIdleConns":17}`, `{"postgresDsnFile":"/db","postgresMaxOpenConns":5,"postgresMaxIdleConns":6}`,
 	} {
 		cfg := base
@@ -176,11 +176,39 @@ func TestPostgresPoolAndAdaptiveMetadataBounds(t *testing.T) {
 	}
 }
 
+func TestPostgresFixedAIMDWindowAtStartupAndReload(t *testing.T) {
+	fixed := &WriteGuardConfig{Mode: "aimd", MinLimit: 16, MaxLimit: 16}
+	s := newControllerHTTPFixtureConfigured(t, nil, 1, 1, func(cfg *Config) {
+		cfg.WriteGuard = fixed
+	}).app
+	check := func(want int) {
+		t.Helper()
+		for _, metadata := range []bool{false, true} {
+			g := s.currentWriteGuard(metadata).(aimdAdmission).AIMDWriteGuard
+			if got := g.Snapshot().Limit; got != want {
+				t.Fatalf("metadata=%t: window=%d, want %d", metadata, got, want)
+			}
+		}
+	}
+	check(16)
+	next := *s.liveConfig()
+	next.WriteGuard = &WriteGuardConfig{Mode: "aimd", InitialLimit: 7}
+	if err := s.reloadLocalPolicy(t.Context(), &next, true); err != nil {
+		t.Fatal(err)
+	}
+	check(7)
+	next.WriteGuard = fixed
+	if err := s.reloadLocalPolicy(t.Context(), &next, true); err != nil {
+		t.Fatal(err)
+	}
+	check(16)
+}
+
 func TestPostgresPoolMetadataPolicyReplay(t *testing.T) {
 	pg := testpg.New(t)
 	cfg := registryControllerConfig(t, newControllerCA(t))
 	cfg.DataDir, cfg.PostgresDSNFile, cfg.PostgresSchema = pg.DataDir, pg.DSNFile, pg.Schema
-	cfg.PostgresMaxOpenConns, cfg.PostgresMaxIdleConns = new(8), new(1)
+	cfg.PostgresMaxOpenConns, cfg.PostgresMaxIdleConns = 8, 1
 	cfg.WriteGuard = &WriteGuardConfig{Mode: "aimd", InitialLimit: 32}
 	start := func() *Server {
 		t.Helper()
@@ -341,15 +369,24 @@ func TestControllerPostgresPoolConsolidation(t *testing.T) {
 		t.Fatalf("volume query escaped controller pool: %v", err)
 	}
 	// A scrape must not wait for a connection, even when every one is held.
+	// Other borrowers can enter or leave the wait queue during the HTTP call.
+	before := db.Stats()
 	raw, _ := diagnosticHTTP(t, f, controllerREDMetrics, f.key, 200)
-	stats := db.Stats()
-	for _, sample := range []string{
-		"open_connections 16", "in_use_connections 16", "idle_connections 0",
-		fmt.Sprintf("wait_count_total %d", stats.WaitCount),
-		fmt.Sprintf("wait_duration_seconds_total %g", stats.WaitDuration.Seconds()),
+	after := db.Stats()
+	body := string(raw)
+	for _, sample := range []struct {
+		name      string
+		low, high float64
+	}{
+		{"open_connections", 16, 16}, {"in_use_connections", 16, 16}, {"idle_connections", 0, 0},
+		{"wait_count_total", float64(before.WaitCount), float64(after.WaitCount)},
+		{"wait_duration_seconds_total", before.WaitDuration.Seconds(), after.WaitDuration.Seconds()},
 	} {
-		if !strings.Contains(string(raw), "\ncellglen_postgres_pool_"+sample+"\n") {
-			t.Errorf("missing PostgreSQL metric: %s", sample)
+		_, rest, found := strings.Cut(body, "\ncellglen_postgres_pool_"+sample.name+" ")
+		text, _, _ := strings.Cut(rest, "\n")
+		got, err := strconv.ParseFloat(text, 64)
+		if !found || err != nil || !(sample.low <= got && got <= sample.high) {
+			t.Errorf("PostgreSQL metric %s=%q, want [%g, %g]", sample.name, text, sample.low, sample.high)
 		}
 	}
 	for _, conn := range held {

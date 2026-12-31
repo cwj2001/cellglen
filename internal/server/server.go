@@ -628,7 +628,7 @@ func (s *sandboxGateway) createAPI() http.HandlerFunc {
 		}
 		// Adaptive AIMD samples only PostgreSQL claim INSERTs, never VM
 		// startup or duplicate polling. Keep static and fixed windows intact.
-		if g := s.liveConfig().WriteGuard; g != nil && g.Mode == "aimd" && (g.MaxLimit == 0 || g.MinLimit != g.MaxLimit) {
+		if isAdaptiveAIMD(s.liveConfig().WriteGuard) {
 			dbFree(w, r)
 			return
 		}

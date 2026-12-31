@@ -1517,7 +1517,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			return
 		}
 	}
-	// A same-base replacement inherits the existing pin without a GC window.
+	// Don't drop a same-base pin, even briefly.
 	if prevBase != "" && prevBase != baseID {
 		if err = f.unpinSnapshotBase(prevBase, "vm:"+i.ID); err != nil {
 			return
@@ -1529,13 +1529,12 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			return
 		}
 	}
-	// A live fork can outlast both its template and its source snapshot.
-	if baseID != "" && baseID != prevBase {
+	if baseID != "" {
+		// A live VM needs its own pin. A failed rewind and rollback can
+		// leave the base recorded without a pin; re-pinning is idempotent.
 		if err = f.pinSnapshotBase(baseID, "vm:"+i.ID); err != nil {
 			return
 		}
-	}
-	if baseID != "" {
 		var path string
 		path, err = f.sharedDrive(ctx, baseID)
 		if err != nil {

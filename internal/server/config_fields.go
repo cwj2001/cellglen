@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"path/filepath"
 	"slices"
+	"strconv"
 
 	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
@@ -66,21 +68,31 @@ func decodeConfig(source io.Reader) (Config, error) {
 	return cfg, validateSchedulingConfig(cfg)
 }
 
-// Keep omitted settings out of serialized configs. Explicit zero is invalid.
+// PostgresPoolLimit reserves zero for omission. A value field, unlike *int,
+// receives explicit JSON null on every decode path, including reload.
+type PostgresPoolLimit int
+
+func (l *PostgresPoolLimit) UnmarshalJSON(data []byte) error {
+	n, err := strconv.Atoi(string(data))
+	if err != nil || n == 0 {
+		return errors.New("postgresMaxOpenConns and postgresMaxIdleConns must be nonzero integers when specified")
+	}
+	*l = PostgresPoolLimit(n)
+	return nil
+}
+
 func (cfg *Config) postgresPool() (open, idle int) {
 	if cfg.PostgresDSNFile == "" {
 		return 0, 0
 	}
-	open = store.DefaultPostgresMaxOpenConns
-	assign(&open, cfg.PostgresMaxOpenConns)
-	idle = min(store.DefaultPostgresMaxIdleConns, open)
-	assign(&idle, cfg.PostgresMaxIdleConns)
+	open = cmp.Or(int(cfg.PostgresMaxOpenConns), store.DefaultPostgresMaxOpenConns)
+	idle = cmp.Or(int(cfg.PostgresMaxIdleConns), min(store.DefaultPostgresMaxIdleConns, open))
 	return open, idle
 }
 
 func (cfg *Config) validatePostgresPool() error {
 	if cfg.PostgresDSNFile == "" {
-		if cfg.PostgresMaxOpenConns != nil || cfg.PostgresMaxIdleConns != nil {
+		if cfg.PostgresMaxOpenConns != 0 || cfg.PostgresMaxIdleConns != 0 {
 			return errors.New("postgresMaxOpenConns and postgresMaxIdleConns require postgresDsnFile")
 		}
 		return nil
