@@ -1,0 +1,20 @@
+operations/node-policy.md
+  h_80542e13e8372a 122
+validation/node-policy/install_profile.py
+  h_80542e13e8372a 30,32,197,199
+validation/node-policy/test_install_profile.py
+  h_80542e13e8372a 54
+validation/node-policy/verifier_dispatch_candidate.py
+  h_80542e13e8372a 28,34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d200c5d1cb14a218857806c6ada27677fd1b4110",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

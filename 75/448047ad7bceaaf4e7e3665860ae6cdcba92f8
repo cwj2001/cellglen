@@ -1,0 +1,29 @@
+internal/worker/resource_capacity.go
+  s_6a9ff50343c502::t_080797adfbb8c0 58,328
+internal/worker/resource_capacity_test.go
+  s_6a9ff50343c502::t_8b05fd24a2a68c 251,279-340
+internal/worker/resources.go
+  s_6a9ff50343c502::t_e8106d628a1669 186,271,1541,1912
+internal/worker/resources_linux.go
+  s_6a9ff50343c502::t_d945aa1643cf95 583-587,593-597,629-630,644,653,694,709,721-722,724-744,746
+internal/worker/resources_linux_test.go
+  s_6a9ff50343c502::t_4f18888418fcfa 96-98,104,121-234
+internal/worker/runtime_cpu_resources_linux_test.go
+  s_6a9ff50343c502::t_eaf3085a269f56 111-116,1798,1977
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "75448047ad7bceaaf4e7e3665860ae6cdcba92f8",
+  "prompts": {},
+  "sessions": {
+    "s_6a9ff50343c502": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "2f0f3750-3fc4-42ef-926e-24d63ddde4ed",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

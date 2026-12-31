@@ -1,0 +1,23 @@
+validation/guest-observation/acceptance.mjs
+  s_1b99dfe94f3a05::t_609e0be335470b 174-179
+validation/guest-observation/acceptance.test.mjs
+  s_1b99dfe94f3a05::t_f94e1a4e2b866d 141
+  s_1b99dfe94f3a05::t_5d25ed3957d15f 109-139,142-143
+  s_1b99dfe94f3a05::t_4f1839a374c13e 140
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4237030e374130d685980c1fc8d3f6715c9c5480",
+  "prompts": {},
+  "sessions": {
+    "s_1b99dfe94f3a05": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a191d8-0dbf-74cc-979b-f670bb170903",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

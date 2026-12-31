@@ -1,0 +1,21 @@
+operations/README.md
+  s_52f217c9b03f86::t_1b148868628c93 720-724
+validation/native-absence-qualification/source-evidence.json
+  s_52f217c9b03f86::t_021098ed30c061 21-22,44
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "dc32dee4bf6c355aab7e3335c3155a2e94b0fab2",
+  "prompts": {},
+  "sessions": {
+    "s_52f217c9b03f86": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17294-7ef3-75c2-bde2-3d24b44401cf",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

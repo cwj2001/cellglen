@@ -1,0 +1,14 @@
+internal/cli/checkpoint_test.go
+  h_ccf8ab871ccace 126-138
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a62925de4f604999982768697de9c358258b5bc2",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

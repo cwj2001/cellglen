@@ -1,0 +1,14 @@
+SANDBOX_PLAN.md
+  h_80542e13e8372a 3840-3852
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d19e306a92619b4567d9001a0b1c92d767a39aef",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

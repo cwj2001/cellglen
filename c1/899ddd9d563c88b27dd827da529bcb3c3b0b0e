@@ -1,0 +1,45 @@
+validation/sdk-interactions/run.test.mjs
+  s_82b21f6cc9ed00::t_0890f0a4bb61e9 1-82
+  s_82b21f6cc9ed00::t_a419239a401c80 83-107
+validation/sdk-command-contract/acceptance.mjs
+  s_3d9aed326c7f3d::t_540176ef81f44d 1-312,314-316,318-383,388-393,395,405-415,419-468
+  s_3d9aed326c7f3d::t_5979cc3b0c4be0 313,317,384-387,394,396-404
+  s_3d9aed326c7f3d::t_ce58158dfbedeb 416-418
+validation/sdk-interactions/run.mjs
+  s_82b21f6cc9ed00::t_70e0dea0b72f4a 1-100,102-122,124-126,128-129,131-135,140-178,180-183,185-186,189-200
+  s_82b21f6cc9ed00::t_94f6da42a194c9 101,123,127,136,179,184,187-188
+  s_82b21f6cc9ed00::t_c6f846b78657b2 137-139
+  s_82b21f6cc9ed00::t_21e66c03f67af6 130
+validation/sdk-pty-contract/acceptance.mjs
+  s_82b21f6cc9ed00::t_da2a71a4676c97 1-373
+validation/sdk-watch-contract/acceptance.mjs
+  s_82b21f6cc9ed00::t_b37b83170d3e98 1-432
+SANDBOX_PLAN.md
+  s_82b21f6cc9ed00::t_725f37e5743c0b 3262-3280
+validation/sdk/package.json
+  s_82b21f6cc9ed00::t_2f1c34855715f0 7-11
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c1899ddd9d563c88b27dd827da529bcb3c3b0b0e",
+  "prompts": {},
+  "sessions": {
+    "s_3d9aed326c7f3d": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15fa1-f805-73c5-89da-e094e25c8bfe",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_82b21f6cc9ed00": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15f94-ee2f-765e-8e7f-e6ea9eac4b02",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
