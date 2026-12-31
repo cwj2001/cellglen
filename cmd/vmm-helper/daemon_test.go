@@ -543,6 +543,10 @@ func TestDaemonSaturatedSpawnIsCleanRejection(t *testing.T) {
 	if lost := firecracker.SpawnACKLost(err); run != (firecracker.RunIdentity{}) || lost {
 		t.Fatalf("busy spawn left native custody indeterminate: identity=%+v lost ACK=%t error=%v", run, lost, err)
 	}
+	err = driver.ClaimStandby(ctx, id, 7, firecracker.RunIdentity{PID: 123, StartTicks: 456}, firecracker.ClaimConfiguration{})
+	if !errors.As(err, &rejection) || rejection.Verb != "claim-resume" || rejection.Message != errDaemonBusy.Error() || firecracker.ClaimRejected(err) {
+		t.Fatalf("busy claim supplied a pre-resume rejection: %v", err)
+	}
 }
 
 func TestDaemonServerRejectsUnauthorizedPeer(t *testing.T) {

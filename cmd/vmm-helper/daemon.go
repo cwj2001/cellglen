@@ -46,7 +46,7 @@ func daemonVerbAllowed(verb string) bool {
 	switch verb {
 	case firecracker.HelperPingVerb, firecracker.HelperStatsVerb, "net-plan", "net-prepared", "net-up", "net-update", "net-inspect", "net-down",
 		"net-dns", "net-audit-open", "net-audit-rules", "audit-counters",
-		"spawn", "boot", "resume", "kill", "clean", "adopt", "vol-attach", "vol-detach",
+		"spawn", "boot", "claim-resume", "resume", "kill", "clean", "adopt", "vol-attach", "vol-detach",
 		"status", "list":
 		return true
 	default:
@@ -476,13 +476,9 @@ func (d *daemonServer) rejectBusyConn(conn *net.UnixConn) {
 	if err != nil {
 		return
 	}
-	var output []byte
-	if req.Verb == "spawn" {
-		output = []byte(firecracker.SpawnRejectionProof)
-	}
 	_ = firecracker.WriteHelperRPCResponse(conn, firecracker.HelperRPCResponse{
 		Error: errDaemonBusy.Error(),
-	}, output, nil)
+	}, []byte(rejectionOutput(req.Verb, errDaemonBusy)), nil)
 	_ = conn.CloseWrite()
 }
 
@@ -579,7 +575,7 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn, cred 
 			<-permit
 			permit = d.waitSem
 		default:
-			writeErr(errDaemonBusy.Error(), spawnRejectionOutput(req.Verb, errDaemonBusy))
+			writeErr(errDaemonBusy.Error(), rejectionOutput(req.Verb, errDaemonBusy))
 			return
 		}
 		select {
@@ -641,7 +637,7 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn, cred 
 		}, &outBuf)
 	}()
 	if err != nil {
-		writeErr(err.Error(), spawnRejectionOutput(req.Verb, err))
+		writeErr(err.Error(), rejectionOutput(req.Verb, err))
 		return
 	}
 	if outBuf.Len() > firecracker.MaxHelperRPCOutputBytes {

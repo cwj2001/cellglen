@@ -37,7 +37,13 @@ type spawnSpec struct {
 	lockedRecord *state
 }
 
-func (s *state) recordSpawn(spec spawnSpec, run firecracker.RunIdentity) {
+func (h *authority) recordSpawn(s *state, spec spawnSpec, run firecracker.RunIdentity) error {
+	stamp, err := h.binaryIdentity()
+	if err != nil {
+		return err
+	}
+	s.BinaryStamp = &stamp
+	s.StandbyState = ""
 	s.SpawnConfiguration = spec.Configuration
 	if spec.Rewind && !spec.AirGapped {
 		// The running filter keeps its installed limit until a full replacement.
@@ -51,6 +57,7 @@ func (s *state) recordSpawn(spec spawnSpec, run firecracker.RunIdentity) {
 	s.DriveFastRefillBytes, s.DriveFastRefillOps = false, false
 	s.VMM = run
 	s.SerialAppend = true
+	return nil
 }
 
 type captureFile struct {
@@ -351,10 +358,23 @@ type unprovenSpawnError struct{ error }
 
 func (e *unprovenSpawnError) Unwrap() error { return e.error }
 
-func spawnRejectionOutput(verb string, err error) string {
-	var unproven *unprovenSpawnError
-	if verb == "spawn" && !errors.As(err, &unproven) {
-		return firecracker.SpawnRejectionProof
+// Unlike spawn, a claim needs positive evidence about a specific prepared
+// birth. Neither a failure to dispatch nor a generic helper error qualifies.
+type provenClaimRejection struct{ error }
+
+func (e *provenClaimRejection) Unwrap() error { return e.error }
+
+func rejectionOutput(verb string, err error) string {
+	switch verb {
+	case "spawn":
+		var unproven *unprovenSpawnError
+		if !errors.As(err, &unproven) {
+			return firecracker.SpawnRejectionProof
+		}
+	case "claim-resume":
+		if _, proven := err.(*provenClaimRejection); proven {
+			return firecracker.ClaimRejectionProof
+		}
 	}
 	return ""
 }
@@ -655,8 +675,10 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 		mayBeLive = killErr != nil
 		return killErr
 	}
-	record.recordSpawn(s, r)
-	if err = h.save(record); err != nil {
+	if err = h.recordSpawn(&record, s, r); err == nil {
+		err = h.save(record)
+	}
+	if err != nil {
 		_ = parent.Close()
 		killErr := killChild()
 		_ = c.Wait()
@@ -955,7 +977,7 @@ func adopt(s state, snapshot string) error {
 func main() {
 	if err := mainErr(); err != nil {
 		if len(os.Args) > 1 {
-			if proof := spawnRejectionOutput(os.Args[1], err); proof != "" {
+			if proof := rejectionOutput(os.Args[1], err); proof != "" {
 				_, _ = io.WriteString(os.Stdout, proof)
 			}
 		}
@@ -1076,7 +1098,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 	rewind := f.Bool("rewind", false, "")
 	var pid int
 	var startTicks uint64
-	if verb == "kill" || verb == "clean" || verb == "net-down" {
+	if verb == "kill" || verb == "clean" || verb == "net-down" || verb == "claim-resume" {
 		f.IntVar(&pid, "pid", 0, "")
 		f.Uint64Var(&startTicks, "start-ticks", 0, "")
 	}
@@ -1240,10 +1262,22 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 			return h.spawn(peerGID, spec, out)
 		})
 	case "boot":
-		if *mode != "cold" && *mode != "load" {
-			return errors.New("boot mode must be cold or load")
+		if *mode != "cold" && *mode != "load" && *mode != "standby" {
+			return errors.New("boot mode must be cold, load or standby")
 		}
 		return h.withID(*id, *slot, func(s state) error { return h.boot(peerGID, s, *mode) })
+	case "claim-resume":
+		if birthFlags != 2 || *slot < 1 || pid <= 1 || startTicks == 0 {
+			return errors.New("incomplete standby birth")
+		}
+		data, err := readInput()
+		if err != nil {
+			return err
+		}
+		run := firecracker.RunIdentity{PID: pid, StartTicks: startTicks}
+		return h.withCustody(*id, *slot, func(s state) error {
+			return h.claimResume(ctx, peerGID, s, run, data)
+		})
 	case "resume":
 		return h.withID(*id, *slot, func(s state) error { return h.resume(ctx, s) })
 	case "kill":
@@ -1333,7 +1367,10 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 			if e != nil {
 				return e
 			}
-			entry := firecracker.ListEntry{ID: s.ID, Slot: n, Run: s.VMM, Alive: alive, UFFD: s.UFFD, Pager: s.Pager}
+			entry := firecracker.ListEntry{
+				ID: s.ID, Slot: n, Run: s.VMM, Alive: alive, UFFD: s.UFFD, Pager: s.Pager,
+				ExecutionStarted: s.ExecutionStarted, StandbyState: s.StandbyState,
+			}
 			if !s.AirGapped {
 				entry.Namespace = namespace(n)
 			}

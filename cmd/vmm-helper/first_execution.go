@@ -22,8 +22,12 @@ import (
 type firstExecutionAPI func(context.Context, string, string, any) error
 
 // Keep boot pacing across live switches without pinning the host's rates.
-func (s *state) recordBoot(c firecracker.JailConfig) {
+func (s *state) recordDrivePacing(c firecracker.JailConfig) {
 	s.DriveFastRefillBytes, s.DriveFastRefillOps = c.DriveRateLimit.FastRefill()
+}
+
+func (s *state) recordBoot(c firecracker.JailConfig) {
+	s.recordDrivePacing(c)
 	s.ExecutionStarted = true
 }
 
@@ -61,9 +65,48 @@ func (s state) verifyRestoredVsock() bool {
 	return s.AirGapped || s.SpawnConfiguration.SharedFSSock != ""
 }
 
+// Even empty slots can retain a captured limiter. Replace every device's
+// budget, both when loading a snapshot and when assigning its first owner.
+func patchSnapshotDrives(ctx context.Context, api firstExecutionAPI, configuration firecracker.SpawnConfiguration, drive *firecracker.TokenBucketLimit) error {
+	if err := patchDrive(ctx, api, drive, "rootfs", ""); err != nil {
+		return err
+	}
+	for i := range configuration.VolumeSlots {
+		var target string
+		if volumeSlotOccupied(configuration.VolumePaths, i) {
+			target = firecracker.JailVolumeImage(i)
+		}
+		if err := patchDrive(ctx, api, drive, firecracker.VolumeDriveID(i), target); err != nil {
+			return err
+		}
+	}
+	for i := range configuration.ReadOnlyDrives {
+		if err := patchDrive(ctx, api, drive, firecracker.ReadOnlyDriveID(i), ""); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func loadPausedSnapshot(ctx context.Context, api firstExecutionAPI, s state, drive *firecracker.TokenBucketLimit) error {
+	backend, sock := firecracker.MemBackendFile, ""
+	if s.UFFD {
+		backend, sock = firecracker.MemBackendUffd, firecracker.JailUFFDSock
+	}
+	load := firecracker.SnapshotLoadPayload(backend, sock)
+	load["resume_vm"] = false
+	if s.AirGapped {
+		delete(load, "network_overrides")
+	}
+	if err := api(ctx, http.MethodPut, "/snapshot/load", load); err != nil {
+		return err
+	}
+	return patchSnapshotDrives(ctx, api, s.SpawnConfiguration, drive)
+}
+
 func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, mode string, inventory []netip.Addr, api firstExecutionAPI) error {
-	if s.ExecutionStarted {
-		return errors.New("guest execution already started")
+	if s.ExecutionStarted || s.StandbyState != "" {
+		return errors.New("guest execution already started or reserved for standby")
 	}
 	if mode != "cold" && mode != "load" || (mode == "load") != (s.SnapshotID != "") || s.UFFD && mode != "load" {
 		return errors.New("boot mode does not match recorded spawn")
@@ -81,36 +124,8 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 		network = qos.ClampNetwork(c.NetworkRateLimit, configuration.NetworkRateLimit)
 	}
 	if mode == "load" {
-		backend, sock := firecracker.MemBackendFile, ""
-		if s.UFFD {
-			backend, sock = firecracker.MemBackendUffd, firecracker.JailUFFDSock
-		}
-		load := firecracker.SnapshotLoadPayload(backend, sock)
-		load["resume_vm"] = false
-		if s.AirGapped {
-			delete(load, "network_overrides")
-		}
-		if err := api(ctx, http.MethodPut, "/snapshot/load", load); err != nil {
+		if err := loadPausedSnapshot(ctx, api, s, drive); err != nil {
 			return err
-		}
-		// Template and workload snapshots can both contain stale limiters.
-		// Align every device, including unoccupied slots, before any resume.
-		if err := patchDrive(ctx, api, drive, "rootfs", ""); err != nil {
-			return err
-		}
-		for i := range configuration.VolumeSlots {
-			var target string
-			if volumeSlotOccupied(configuration.VolumePaths, i) {
-				target = firecracker.JailVolumeImage(i)
-			}
-			if err := patchDrive(ctx, api, drive, firecracker.VolumeDriveID(i), target); err != nil {
-				return err
-			}
-		}
-		for i := range configuration.ReadOnlyDrives {
-			if err := patchDrive(ctx, api, drive, firecracker.ReadOnlyDriveID(i), ""); err != nil {
-				return err
-			}
 		}
 		if !s.AirGapped {
 			if network == nil {
@@ -190,10 +205,12 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 	return api(ctx, http.MethodPut, "/actions", map[string]any{"action_type": "InstanceStart"})
 }
 
+type bootSocketOwner struct{ uid, gid int }
+
 // Firecracker needed to create api.sock, but from now on it needs only
 // search permission on /run to reach the separately mounted UFFD socket.
-func prebootAPISocket(run *os.File) (*os.File, error) {
-	if err := setOwnerMode(run, 0, 0, 0755); err != nil {
+func (o bootSocketOwner) prebootAPISocket(run *os.File) (*os.File, error) {
+	if err := setOwnerMode(run, o.uid, o.gid, 0755); err != nil {
 		return nil, err
 	}
 	socket, err := beneath(run, "api.sock", unix.O_PATH, 0)
@@ -201,7 +218,7 @@ func prebootAPISocket(run *os.File) (*os.File, error) {
 		return nil, err
 	}
 	status, err := statFile(socket)
-	if err != nil || status.Mode&unix.S_IFMT != unix.S_IFSOCK || status.Uid != 0 || status.Mode&0077 != 0 {
+	if err != nil || status.Mode&unix.S_IFMT != unix.S_IFSOCK || int(status.Uid) != o.uid || int(status.Gid) != o.gid || status.Mode&07777 != 0600 {
 		socket.Close()
 		return nil, errors.New("preboot API socket is not root-only")
 	}
@@ -215,7 +232,7 @@ func handoffBootSocket(socket *os.File, uid, gid int) error {
 	return unix.Fchownat(int(socket.Fd()), "", uid, gid, unix.AT_EMPTY_PATH)
 }
 
-func handoffVsock(root *os.File, path string, uid, gid int) error {
+func (o bootSocketOwner) handoffVsock(root *os.File, path string, uid, gid int) error {
 	dir, err := beneath(root, firecracker.JailVsockDir[1:], unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if err != nil {
 		return err
@@ -224,7 +241,7 @@ func handoffVsock(root *os.File, path string, uid, gid int) error {
 	// Stop replacements before pinning the control socket; publish the
 	// directory last. The separately mounted sharedfs listener retains its
 	// node ownership and slot-group connect permission.
-	if err := setOwnerMode(dir, 0, 0, 0700); err != nil {
+	if err := setOwnerMode(dir, o.uid, o.gid, 0700); err != nil {
 		return err
 	}
 	socket, err := beneath(dir, filepath.Base(path), unix.O_PATH, 0)
@@ -242,19 +259,98 @@ func handoffVsock(root *os.File, path string, uid, gid int) error {
 	return dir.Chmod(0755)
 }
 
-func (h *authority) boot(peerGID int, s state, mode string) (result error) {
-	if s.ExecutionStarted {
-		return errors.New("guest execution already started")
+type bootMonitor struct {
+	root, run, socket *os.File
+	client            *http.Client
+}
+
+func (h *authority) openBootMonitor(s state) (*bootMonitor, error) {
+	root, err := beneath(h.vms, s.ID+"/root", unix.O_PATH|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
 	}
-	// Any failure after monitor spawn retains exact custody and kills that monitor;
-	// its API socket is never exposed to the node on a half-completed boot.
+	run, err := beneath(root, "run", unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	socket, err := h.bootOwner.prebootAPISocket(run)
+	if err != nil {
+		run.Close()
+		root.Close()
+		return nil, err
+	}
+	return &bootMonitor{root, run, socket, monitorClient(run, s.VMM)}, nil
+}
+
+func (m *bootMonitor) close() {
+	m.client.CloseIdleConnections()
+	m.socket.Close()
+	m.run.Close()
+	m.root.Close()
+}
+
+// Publish execution before granting the node access to either socket.
+func (h *authority) finishBoot(m *bootMonitor, s state, configuration firecracker.JailConfig, peerGID int) error {
+	s.StandbyState = ""
+	s.recordBoot(configuration)
+	if err := h.save(s); err != nil {
+		return err
+	}
+	if vsock := s.SpawnConfiguration.Vsock; vsock != nil {
+		if err := h.bootOwner.handoffVsock(m.root, vsock.UDSPath, configuration.NodeUID, peerGID); err != nil {
+			return err
+		}
+	}
+	return handoffBootSocket(m.socket, configuration.NodeUID, peerGID)
+}
+
+func (s state) validateStandby(c firecracker.JailConfig) error {
+	cfg := s.SpawnConfiguration
+	if !s.AirGapped || s.UFFD || !firecracker.IsTemplateSnapshotID(s.SnapshotID) ||
+		len(cfg.VolumePaths) != 0 || cfg.SharedFSSock != "" || cfg.Vsock == nil {
+		return errors.New("standby requires a file-backed air-gapped template without attached volumes or sharedfs")
+	}
+	return cfg.Validate(true, c.MaxCaptureMiB)
+}
+
+var errStandbyBinaryChanged = errors.New("standby VMM binary changed since spawn")
+
+func (h *authority) authorizeStandby(c firecracker.JailConfig, s state) error {
+	if err := authorizeAirGappedSlot(c, s); err != nil {
+		return errors.Join(errBootPolicyChanged, err)
+	}
+	stamp, err := h.binaryIdentity()
+	if err != nil {
+		return err
+	}
+	if s.BinaryStamp == nil {
+		return errors.New("missing standby VMM binary identity")
+	}
+	if stamp != *s.BinaryStamp {
+		return errStandbyBinaryChanged
+	}
+	return nil
+}
+
+func (h *authority) boot(peerGID int, s state, mode string) (result error) {
+	if s.ExecutionStarted || s.StandbyState != "" {
+		return errors.New("guest execution already started or reserved for standby")
+	}
+	// Only the first boot owns failure cleanup. A stale request must never
+	// kill an already prepared, consumed or running monitor.
 	defer func() {
 		if result != nil {
 			result = errors.Join(result, firecracker.KillIdentity(s.VMM))
 		}
 	}()
 	if alive, err := live(s.VMM); err != nil || !alive {
-		return errors.New("recorded VMM unavailable before first execution")
+		return errors.Join(errors.New("recorded VMM unavailable before first execution"), err)
+	}
+	if mode == "standby" {
+		if err := s.validateStandby(h.config); err != nil {
+			return err
+		}
 	}
 	var inventory []netip.Addr
 	if !s.AirGapped {
@@ -264,48 +360,103 @@ func (h *authority) boot(peerGID int, s state, mode string) (result error) {
 			return err
 		}
 	}
-	root, err := beneath(h.vms, s.ID+"/root", unix.O_PATH|unix.O_DIRECTORY, 0)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	run, err := beneath(root, "run", unix.O_RDONLY|unix.O_DIRECTORY, 0)
-	if err != nil {
-		return err
-	}
-	defer run.Close()
-	socket, err := prebootAPISocket(run)
-	if err != nil {
-		return err
-	}
-	defer socket.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	client := monitorClient(run, s.VMM)
-	defer client.CloseIdleConnections()
-	api := monitorMutation(client)
 	return h.currentBootPolicy(func(configuration firecracker.JailConfig) error {
+		if mode == "standby" {
+			if err := h.authorizeStandby(configuration, s); err != nil {
+				return err
+			}
+		}
+		m, err := h.openBootMonitor(s)
+		if err != nil {
+			return err
+		}
+		defer m.close()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		api := monitorMutation(m.client)
+		if mode == "standby" {
+			if err := loadPausedSnapshot(ctx, api, s, s.driveLimit(configuration)); err != nil {
+				return err
+			}
+			if err := verifyRestoreVsock(ctx, m.client, true, s.SpawnConfiguration.Vsock); err != nil {
+				return err
+			}
+			s.StandbyState = firecracker.StandbyPrepared
+			return h.save(s)
+		}
 		if err := executeFirstGuest(ctx, configuration, s, mode, inventory, api); err != nil {
 			return err
 		}
 		if mode == "load" && s.verifyRestoredVsock() {
-			if err := verifyRestoreVsock(ctx, client, s.AirGapped, s.SpawnConfiguration.Vsock); err != nil {
+			if err := verifyRestoreVsock(ctx, m.client, s.AirGapped, s.SpawnConfiguration.Vsock); err != nil {
 				return err
 			}
 			if err := resumeMonitor(ctx, api); err != nil {
 				return err
 			}
 		}
-		s.recordBoot(configuration)
+		return h.finishBoot(m, s, configuration, peerGID)
+	})
+}
+
+// withCustody has matched the native ID and slot under the slot lock.
+func (h *authority) claimResume(ctx context.Context, peerGID int, s state, run firecracker.RunIdentity, data []byte) (result error) {
+	if s.ExecutionStarted || s.StandbyState != firecracker.StandbyPrepared || s.VMM != run {
+		return errors.New("standby is not prepared for this birth")
+	}
+	if err := s.validateStandby(h.config); err != nil {
+		return err
+	}
+	if alive, err := live(s.VMM); err != nil || !alive {
+		return errors.Join(errors.New("prepared VMM unavailable"), err)
+	}
+	claim, err := firecracker.DecodeClaimConfiguration(data)
+	if err != nil {
+		return err
+	}
+
+	// Only this matched, live, still-paused birth is ours to kill. A save
+	// failure, lost resume ACK or failed handoff is never a rejection proof.
+	patchFailed := false
+	defer func() {
+		if result == nil {
+			return
+		}
+		if killErr := firecracker.KillIdentity(s.VMM); killErr != nil {
+			result = errors.Join(result, killErr)
+		} else if s.StandbyState == firecracker.StandbyPrepared &&
+			(patchFailed || errors.Is(result, errBootPolicyChanged) || errors.Is(result, errStandbyBinaryChanged)) {
+			result = &provenClaimRejection{result}
+		}
+	}()
+	return h.currentBootPolicy(func(configuration firecracker.JailConfig) error {
+		if err := h.authorizeStandby(configuration, s); err != nil {
+			return err
+		}
+		m, err := h.openBootMonitor(s)
+		if err != nil {
+			return err
+		}
+		defer m.close()
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		api := monitorMutation(m.client)
+		s.SpawnConfiguration.DriveRateLimit = claim.DriveRateLimit
+		if err := patchSnapshotDrives(ctx, api, s.SpawnConfiguration, s.driveLimit(configuration)); err != nil {
+			patchFailed = true
+			return err
+		}
+		// Consumption is durable before the monitor can see a resume. Never
+		// roll it back, even if the PATCH fails or its reply is lost.
+		s.StandbyState = firecracker.StandbyClaiming
+		s.recordDrivePacing(configuration)
 		if err := h.save(s); err != nil {
 			return err
 		}
-		if vsock := s.SpawnConfiguration.Vsock; vsock != nil {
-			if err := handoffVsock(root, vsock.UDSPath, configuration.NodeUID, peerGID); err != nil {
-				return err
-			}
+		if err := resumeMonitor(ctx, api); err != nil {
+			return err
 		}
-		return handoffBootSocket(socket, configuration.NodeUID, peerGID)
+		return h.finishBoot(m, s, configuration, peerGID)
 	})
 }
 
@@ -391,7 +542,7 @@ func resumeMonitor(ctx context.Context, api firstExecutionAPI) error {
 }
 
 func (h *authority) resume(ctx context.Context, s state) error {
-	if !s.ExecutionStarted {
+	if !s.ExecutionStarted || s.StandbyState != "" {
 		return errors.New("guest has not started")
 	}
 	if alive, err := live(s.VMM); err != nil || !alive {

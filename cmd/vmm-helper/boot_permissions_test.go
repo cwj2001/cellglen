@@ -128,7 +128,7 @@ func TestVsockHandoff(t *testing.T) {
 				listenUFFD(t, path+"-target")
 				uffdMust(t, os.Symlink("custom.sock-target", path))
 			}
-			err = handoffVsock(root, "/vsock/custom.sock", 1004, 1005)
+			err = (bootSocketOwner{}).handoffVsock(root, "/vsock/custom.sock", 1004, 1005)
 			if kind != "socket" {
 				if err == nil {
 					t.Fatalf("accepted %s", kind)

@@ -38,8 +38,41 @@ func (c BalloonConfig) Validate(memoryMiB int) error {
 	return nil
 }
 
-// SpawnConfiguration is recorded by root before monitor creation. First execution
-// selects only cold/load; no caller path or mutable snapshot is accepted there.
+// ClaimConfiguration can replace only the workload drive budget, never
+// device geometry, network configuration or paths from the prepared birth.
+type ClaimConfiguration struct {
+	DriveRateLimit *DriveRateLimit `json:"driveRateLimit,omitempty"`
+}
+
+func (c ClaimConfiguration) validate() error {
+	if c.DriveRateLimit != nil {
+		return c.DriveRateLimit.ValidateResolved()
+	}
+	return nil
+}
+
+func DecodeClaimConfiguration(data []byte) (ClaimConfiguration, error) {
+	var c ClaimConfiguration
+	if len(data) == 0 {
+		return c, nil
+	}
+	if len(data) > 4<<10 {
+		return c, errors.New("claim configuration too large")
+	}
+	fields, err := objectFields(data, "driveRateLimit")
+	if err != nil {
+		return c, err
+	}
+	if raw, ok := fields["driveRateLimit"]; ok {
+		if err := json.Unmarshal(raw, &c.DriveRateLimit); err != nil {
+			return c, err
+		}
+	}
+	return c, c.validate()
+}
+
+// SpawnConfiguration is recorded by root before monitor creation. First
+// execution accepts no new paths or mutable snapshot selection.
 type SpawnConfiguration struct {
 	VCPUs            int                     `json:"vcpus,omitempty"`
 	MemoryMiB        int                     `json:"memoryMiB,omitempty"`

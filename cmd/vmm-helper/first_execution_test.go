@@ -431,7 +431,7 @@ func TestRootRestoreReplacesVolumeImagesBeforeResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	slot := state{ID: "owned", Index: 1, Policy: &input.Policy, Restore: true}
-	slot.recordSpawn(spawnSpec{Snapshot: "captured", Configuration: firecracker.SpawnConfiguration{
+	recordTestSpawn(t, &slot, spawnSpec{Snapshot: "captured", Configuration: firecracker.SpawnConfiguration{
 		VolumeSlots: 3, VolumePaths: []string{"/host/one", firecracker.JailVolumePlaceholder(1), "/host/three"},
 	}}, firecracker.RunIdentity{PID: 123})
 	rejected := errors.New("drive rejected")
@@ -768,7 +768,7 @@ func TestBootPersistsDriveRefillAcrossLiveVolumePolicyReload(t *testing.T) {
 				} else {
 					spec.Rewind, spec.Snapshot = true, "snap"
 				}
-				s.recordSpawn(spec, firecracker.RunIdentity{PID: 123, StartTicks: 456})
+				recordTestSpawn(t, &s, spec, firecracker.RunIdentity{PID: 123, StartTicks: 456})
 				if s.ExecutionStarted || s.DriveFastRefillBytes || s.DriveFastRefillOps {
 					t.Fatal("spawn retained the previous execution's drive pacing")
 				}
@@ -962,7 +962,7 @@ func TestRootFirstExecutionRefusesCeilingNarrowedAfterSpawn(t *testing.T) {
 			}
 			wantPaths := []string{"/machine-config", "/boot-source", "/drives/rootfs", "/network-interfaces/eth0", "/entropy", "/actions"}
 			if mode == "load" {
-				slot.recordSpawn(spawnSpec{Snapshot: "root-recorded-capture", UFFD: tc.backend == "Uffd"}, firecracker.RunIdentity{PID: 123})
+				recordTestSpawn(t, &slot, spawnSpec{Snapshot: "root-recorded-capture", UFFD: tc.backend == "Uffd"}, firecracker.RunIdentity{PID: 123})
 				wantPaths = []string{"/snapshot/load", "/drives/rootfs", "/network-interfaces/eth0", "/vm"}
 			}
 			target := source
