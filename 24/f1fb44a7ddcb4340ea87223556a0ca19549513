@@ -1,0 +1,137 @@
+internal/fleet/decode.go
+  s_bc1ed8181e1203::t_699f9cb6b6dfc1 1-118
+internal/fleet/plan.go
+  s_bc1ed8181e1203::t_05b6bcff692806 1-123
+internal/fleet/response.go
+  s_bc1ed8181e1203::t_81abec78d8ebe2 1-72
+internal/fleet/wire.go
+  s_bc1ed8181e1203::t_db2faea9a02c17 1-142
+internal/server/fleet_protocol_test.go
+  s_bc1ed8181e1203::t_2b3902025363f3 1-93
+internal/server/testdata/fleet-operator/v1/action-response.schema.json
+  s_f7580fcbe53c68::t_3be5f12040f0f2 1-16
+internal/server/testdata/fleet-operator/v1/actions-list.schema.json
+  s_f7580fcbe53c68::t_7c7f1a8b85b1bf 1-63
+internal/server/testdata/fleet-operator/v1/common.schema.json
+  s_f7580fcbe53c68::t_a815e9ccac7a5b 1-247
+internal/server/testdata/fleet-operator/v1/error.schema.json
+  s_f7580fcbe53c68::t_096a69f6ff1cfd 1-188
+internal/server/testdata/fleet-operator/v1/events.schema.json
+  s_f7580fcbe53c68::t_87aef21d22e3df 1-94
+internal/server/testdata/fleet-operator/v1/execute-request.schema.json
+  s_f7580fcbe53c68::t_880d0f71a57513 1-24
+internal/server/testdata/fleet-operator/v1/invalid/duplicate-field.json
+  s_f7580fcbe53c68::t_f2e98cce05db06 1-5
+internal/server/testdata/fleet-operator/v1/invalid/forbidden-action-option.json
+  s_f7580fcbe53c68::t_7e1e59ccd6567d 1-5
+internal/server/testdata/fleet-operator/v1/invalid/forbidden-summary-field.json
+  s_f7580fcbe53c68::t_b3bd4dbb9feb78 1-41
+internal/server/testdata/fleet-operator/v1/invalid/invalid-decimal.json
+  s_f7580fcbe53c68::t_d3e67da769c52f 1-69
+internal/server/testdata/fleet-operator/v1/invalid/invalid-operator-principal.json
+  s_f7580fcbe53c68::t_e99d0f02fadde3 1-59
+internal/server/testdata/fleet-operator/v1/invalid/pair-mixed-credentials.json
+  s_f7580fcbe53c68::t_2e8d805e07d430 1-17
+internal/server/testdata/fleet-operator/v1/observation.schema.json
+  s_f7580fcbe53c68::t_d105523544bc5d 1-455
+internal/server/testdata/fleet-operator/v1/pair.schema.json
+  s_f7580fcbe53c68::t_a4fe9e0090375b 1-108
+internal/server/testdata/fleet-operator/v1/plan-request.schema.json
+  s_f7580fcbe53c68::t_725d99d876bac9 1-110
+internal/server/testdata/fleet-operator/v1/plan-response.schema.json
+  s_f7580fcbe53c68::t_8b2ff4bdda2735 1-585
+internal/server/testdata/fleet-operator/v1/receipt.schema.json
+  s_f7580fcbe53c68::t_f4c036e34a3f58 1-370
+internal/server/testdata/fleet-operator/v1/sandboxes.schema.json
+  s_f7580fcbe53c68::t_7bb7035492d582 1-113
+internal/server/testdata/fleet-operator/v1/templates.schema.json
+  s_f7580fcbe53c68::t_80f4040908ae2b 1-147
+internal/server/testdata/fleet-operator/v1/valid/action-completed.json
+  s_261dd8967ad929::t_048d68b169c859 1-31
+internal/server/testdata/fleet-operator/v1/valid/action-failed.json
+  s_261dd8967ad929::t_a79c593fe4b1d7 1-39
+internal/server/testdata/fleet-operator/v1/valid/action-interrupted.json
+  s_261dd8967ad929::t_2e2a46549106a2 1-39
+internal/server/testdata/fleet-operator/v1/valid/action-partial.json
+  s_261dd8967ad929::t_cca000305142b7 1-39
+internal/server/testdata/fleet-operator/v1/valid/action-pending.json
+  s_261dd8967ad929::t_41cefbdc340b72 1-31
+internal/server/testdata/fleet-operator/v1/valid/action-refused.json
+  s_261dd8967ad929::t_01bfa7f783a1cf 1-31
+internal/server/testdata/fleet-operator/v1/valid/action-running.json
+  s_261dd8967ad929::t_9f3afa01f90d0b 1-39
+internal/server/testdata/fleet-operator/v1/valid/actions-list.json
+  s_261dd8967ad929::t_af80d5ac8c8b50 1-49
+internal/server/testdata/fleet-operator/v1/valid/events-durable.json
+  s_f7580fcbe53c68::t_e52dd41f34f832 1-29
+internal/server/testdata/fleet-operator/v1/valid/events-truncated.json
+  s_f7580fcbe53c68::t_89668ff4b780e6 1-19
+internal/server/testdata/fleet-operator/v1/valid/execute-cordon.json
+  s_f7580fcbe53c68::t_85b5b55aafa559 1-25
+internal/server/testdata/fleet-operator/v1/valid/large-revisions.json
+  s_f7580fcbe53c68::t_d98c2f21d95337 1-69
+internal/server/testdata/fleet-operator/v1/valid/observation-operator.json
+  s_f7580fcbe53c68::t_f322b17eeff295 1-59
+internal/server/testdata/fleet-operator/v1/valid/pair-file-reference.json
+  s_f7580fcbe53c68::t_0e49772820dea1 1-16
+internal/server/testdata/fleet-operator/v1/valid/pair-inline.json
+  s_f7580fcbe53c68::t_2db1c4fead0a16 1-16
+internal/server/testdata/fleet-operator/v1/valid/plan-cordon.json
+  s_f7580fcbe53c68::t_9a9031f1dd2d4a 1-51
+internal/server/testdata/fleet-operator/v1/valid/plan-drain.json
+  s_f7580fcbe53c68::t_1255f94ea5de5e 1-56
+internal/server/testdata/fleet-operator/v1/valid/plan-last-node-blocked.json
+  s_f7580fcbe53c68::t_c3ac969c249598 1-55
+internal/server/testdata/fleet-operator/v1/valid/plan-last-node-opt-in.json
+  s_f7580fcbe53c68::t_9ea93201817199 1-53
+internal/server/testdata/fleet-operator/v1/valid/plan-ready.json
+  s_f7580fcbe53c68::t_6bac7b676762a0 1-50
+internal/server/testdata/fleet-operator/v1/valid/plan-registry-initial-revision.json
+  s_f7580fcbe53c68::t_82b526063d809d 1-51
+internal/server/testdata/fleet-operator/v1/valid/plan-single-node-drain-blocked.json
+  s_f7580fcbe53c68::t_ae77275ea2ad39 1-55
+internal/server/testdata/fleet-operator/v1/valid/sandboxes-complete.json
+  s_f7580fcbe53c68::t_cc49bda95e6e58 1-38
+internal/server/testdata/fleet-operator/v1/valid/sandboxes-partial.json
+  s_f7580fcbe53c68::t_bacb3cb2932e10 1-28
+internal/server/testdata/fleet-operator/v1/valid/sandboxes-truncated.json
+  s_f7580fcbe53c68::t_659bd929c15c30 1-26
+internal/server/testdata/fleet-operator/v1/valid/templates-degraded.json
+  s_f7580fcbe53c68::t_173a5d76225989 1-38
+internal/server/testdata/fleet-operator/v1/vectors/plan-hmac-v1.json
+  s_f7580fcbe53c68::t_eb7e7e9dcbbafd 1-29
+validation/test_fleet_operator.py
+  s_261dd8967ad929::t_ff887b92d72f24 1-377
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "24f1fb44a7ddcb4340ea87223556a0ca19549513",
+  "prompts": {},
+  "sessions": {
+    "s_261dd8967ad929": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "0338415a-ac51-44e8-9d27-04477dac9c4f",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_bc1ed8181e1203": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "71a564f8-d2b6-43cb-a455-69a793894aa5",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_f7580fcbe53c68": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2cc58-a1c0-7300-94cc-686853bda865",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
