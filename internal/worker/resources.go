@@ -911,6 +911,9 @@ var poolUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][
 // It remains unchanged by policy changes, restarts, and normal authority Close.
 func (n *NodeResources) Identity() string { return n.identity }
 
+// BatchStats returns the cumulative write batch statistics for the resource ledger.
+func (n *NodeResources) BatchStats() SQLiteBatchStats { return n.batcher.Stats() }
+
 func persistentIdentity(db policyDB) (string, error) {
 	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS " + resourceMetadataDefinition); err != nil {
 		return "", errors.New("cannot open node resource identity metadata")

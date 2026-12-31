@@ -23,16 +23,17 @@ import (
 )
 
 const (
-	daemonMaxConcurrentRPCs    = 256
-	daemonMaxConcurrentDNS     = 64
-	daemonMaxConcurrentStats   = 16
-	daemonMaxConcurrentPings   = 16
-	daemonMaxConcurrentRejects = 16
-	daemonRejectTimeout        = 50 * time.Millisecond
-	daemonPingTimeout          = 2 * time.Second
-	daemonReadTimeout          = 15 * time.Second
-	daemonWriteTimeout         = 15 * time.Second
-	daemonShutdownTimeout      = 15 * time.Second
+	daemonMaxConcurrentRPCs     = 256
+	daemonMaxConcurrentDNS      = 64
+	daemonMaxConcurrentStats    = 16
+	daemonMaxConcurrentPrepared = 16
+	daemonMaxConcurrentPings    = 16
+	daemonMaxConcurrentRejects  = 16
+	daemonRejectTimeout         = 50 * time.Millisecond
+	daemonPingTimeout           = 2 * time.Second
+	daemonReadTimeout           = 15 * time.Second
+	daemonWriteTimeout          = 15 * time.Second
+	daemonShutdownTimeout       = 15 * time.Second
 )
 
 var errDaemonBusy = errors.New("helper daemon busy")
@@ -129,14 +130,15 @@ type daemonServer struct {
 	sockDev uint64
 	sockIno uint64
 
-	readSem   chan struct{} // bounds non-root workers reading requests
-	rejectSem chan struct{} // bounds overflow workers draining requests
-	waitSem   chan struct{} // bounds lifecycle workers waiting for sem
-	sem       chan struct{}
-	dnsSem    chan struct{}
-	statsSem  chan struct{}
-	pingSem   chan struct{} // independent budget for root probes
-	wg        sync.WaitGroup
+	readSem     chan struct{} // bounds non-root workers reading requests
+	rejectSem   chan struct{} // bounds overflow workers draining requests
+	waitSem     chan struct{} // bounds lifecycle workers waiting for sem
+	sem         chan struct{}
+	dnsSem      chan struct{}
+	statsSem    chan struct{}
+	preparedSem chan struct{}
+	pingSem     chan struct{} // independent budget for root probes
+	wg          sync.WaitGroup
 }
 
 func defaultDaemonVerifyPeer(cred unix.Ucred, cfg firecracker.JailConfig) error {
@@ -158,12 +160,13 @@ func newDaemonServer(socketPath, policyPath string, reaper *pidfdReaper) *daemon
 		peerCred:        firecracker.PeerCredentials,
 		verifyPeer:      defaultDaemonVerifyPeer,
 		chownSocket:     os.Chown,
-		readSem:         make(chan struct{}, daemonMaxConcurrentRPCs+daemonMaxConcurrentDNS+daemonMaxConcurrentStats),
+		readSem:         make(chan struct{}, daemonMaxConcurrentRPCs+daemonMaxConcurrentDNS+daemonMaxConcurrentStats+daemonMaxConcurrentPrepared),
 		rejectSem:       make(chan struct{}, daemonMaxConcurrentRejects),
 		waitSem:         make(chan struct{}, daemonMaxConcurrentRPCs),
 		sem:             make(chan struct{}, daemonMaxConcurrentRPCs),
 		dnsSem:          make(chan struct{}, daemonMaxConcurrentDNS),
 		statsSem:        make(chan struct{}, daemonMaxConcurrentStats),
+		preparedSem:     make(chan struct{}, daemonMaxConcurrentPrepared),
 		pingSem:         make(chan struct{}, daemonMaxConcurrentPings),
 	}
 }
@@ -541,7 +544,7 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn, cred 
 	}
 
 	// Transfer the read permit before waiting on lifecycle capacity or locks.
-	// DNS and stats never queue behind or consume lifecycle permits.
+	// DNS, stats, and prepared-slot lookups use independent permits.
 	switch req.Verb {
 	case "net-dns":
 		select {
@@ -559,6 +562,15 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn, cred 
 			permit = d.statsSem
 		default:
 			writeErr(errStatsUnavailable.Error(), "")
+			return
+		}
+	case "net-prepared":
+		select {
+		case d.preparedSem <- struct{}{}:
+			<-permit
+			permit = d.preparedSem
+		default:
+			writeErr(errDaemonBusy.Error(), "")
 			return
 		}
 	default:

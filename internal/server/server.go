@@ -161,7 +161,8 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 		return nil, err
 	}
 	s.idempotency.boundTTL = boundIdempotencyRetention(cfg.Worker.OperationTimeoutSeconds)
-	if s.writeGuard, s.metadataGuard, err = guards(cfg.WriteGuard); err != nil {
+	pgMaxOpenConns, _ := cfg.postgresPool()
+	if s.writeGuard, s.metadataGuard, err = guards(cfg.WriteGuard, pgMaxOpenConns); err != nil {
 		return nil, fmt.Errorf("writeGuard: %w", err)
 	}
 	s.idempotency.guardFn = func() controllerWriteGuard { return s.currentWriteGuard(true) }
@@ -298,6 +299,9 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	}
 	s.cancel = cancel
 	s.wakeBaseCtx = loopCtx
+	if sharedPG != nil {
+		s.background.Go(func() { s.idempotency.runReaper(loopCtx) })
+	}
 	s.background.Go(func() { s.runPolicyStream(loopCtx) })
 	if s.identityStream.current.Load() != nil {
 		s.background.Go(func() { s.watchIdentity(loopCtx) })
@@ -624,7 +628,7 @@ func (s *sandboxGateway) createAPI() http.HandlerFunc {
 		}
 		// Adaptive AIMD samples only PostgreSQL claim INSERTs, never VM
 		// startup or duplicate polling. Keep static and fixed windows intact.
-		if g := s.liveConfig().WriteGuard; g != nil && g.Mode == "aimd" && (g.MaxLimit == 0 || g.MinLimit != g.MaxLimit) {
+		if isAdaptiveAIMD(s.liveConfig().WriteGuard) {
 			dbFree(w, r)
 			return
 		}

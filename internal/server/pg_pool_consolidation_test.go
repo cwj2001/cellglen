@@ -3,15 +3,19 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/nodeagent/checkpointtest"
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
@@ -112,6 +116,164 @@ func TestPostgresRegistryMigrationStatementTimeoutProvenance(t *testing.T) {
 	}
 }
 
+func TestPostgresPoolAndAdaptiveMetadataBounds(t *testing.T) {
+	base, _ := reloadConfig(t, nil)
+	base.WriteGuard = &WriteGuardConfig{Mode: "aimd"}
+	for _, tc := range []struct {
+		open, idle                                       PostgresPoolLimit
+		wantOpen, wantIdle, min, initial, max, threshold int
+	}{
+		{0, 0, 16, 4, 4, 8, 12, 6},
+		{0, 16, 16, 16, 4, 8, 12, 6},
+		{4, 0, 4, 4, 3, 3, 3, 3},
+		{5, 1, 5, 1, 3, 3, 3, 3},
+		{8, 0, 8, 4, 4, 4, 6, 4},
+		{16, 4, 16, 4, 4, 8, 12, 6},
+		{32, 8, 32, 8, 4, 16, 24, 12},
+		{64, 0, 64, 4, 4, 32, 48, 24},
+		{256, 256, 256, 256, 4, 128, 128, 64},
+		{0, 0, 0, 0, 4, 16, 128, 64}, // SQLite
+	} {
+		cfg := base
+		if tc.wantOpen != 0 {
+			cfg.PostgresDSNFile = "/private/pool.dsn"
+		}
+		cfg.PostgresMaxOpenConns, cfg.PostgresMaxIdleConns = tc.open, tc.idle
+		cfg, err := NormalizeConfigFields(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		open, idle := cfg.postgresPool()
+		if open != tc.wantOpen || idle != tc.wantIdle {
+			t.Fatalf("pool limits %d/%d, want %d/%d", open, idle, tc.wantOpen, tc.wantIdle)
+		}
+		write, meta, err := guards(cfg.WriteGuard, open)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, m := write.(aimdAdmission).cfg, meta.(aimdAdmission).cfg
+		if w.MinLimit != 4 || w.InitialLimit != 16 || w.MaxLimit != 128 || w.TargetRTT != 1500*time.Millisecond ||
+			m.MinLimit != tc.min || m.InitialLimit != tc.initial || m.MaxLimit != tc.max || m.SlowStartThreshold != tc.threshold {
+			t.Fatalf("pool %d: writes=%+v metadata=%+v", open, w, m)
+		}
+	}
+	for _, fields := range []string{
+		`{"postgresMaxOpenConns":16}`, `{"postgresMaxIdleConns":4}`,
+		`{"postgresDsnFile":"/db","postgresMaxOpenConns":3}`, `{"postgresDsnFile":"/db","postgresMaxOpenConns":257}`,
+		`{"postgresDsnFile":"/db","postgresMaxIdleConns":-1}`,
+		`{"postgresDsnFile":"/db","postgresMaxIdleConns":17}`, `{"postgresDsnFile":"/db","postgresMaxOpenConns":5,"postgresMaxIdleConns":6}`,
+	} {
+		cfg := base
+		if err := json.Unmarshal([]byte(fields), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NormalizeConfigFields(cfg); err == nil || !strings.Contains(err.Error(), "postgresMax") {
+			t.Errorf("pool validation for %s: %v", fields, err)
+		}
+		if _, err := DecodeConfig([]byte(fields)); err == nil || !strings.Contains(err.Error(), "postgresMax") {
+			t.Errorf("decoded invalid pool %s: %v", fields, err)
+		}
+	}
+}
+
+func TestPostgresFixedAIMDWindowAtStartupAndReload(t *testing.T) {
+	fixed := &WriteGuardConfig{Mode: "aimd", MinLimit: 16, MaxLimit: 16}
+	s := newControllerHTTPFixtureConfigured(t, nil, 1, 1, func(cfg *Config) {
+		cfg.WriteGuard = fixed
+	}).app
+	check := func(want int) {
+		t.Helper()
+		for _, metadata := range []bool{false, true} {
+			g := s.currentWriteGuard(metadata).(aimdAdmission).AIMDWriteGuard
+			if got := g.Snapshot().Limit; got != want {
+				t.Fatalf("metadata=%t: window=%d, want %d", metadata, got, want)
+			}
+		}
+	}
+	check(16)
+	next := *s.liveConfig()
+	next.WriteGuard = &WriteGuardConfig{Mode: "aimd", InitialLimit: 7}
+	if err := s.reloadLocalPolicy(t.Context(), &next, true); err != nil {
+		t.Fatal(err)
+	}
+	check(7)
+	next.WriteGuard = fixed
+	if err := s.reloadLocalPolicy(t.Context(), &next, true); err != nil {
+		t.Fatal(err)
+	}
+	check(16)
+}
+
+func TestPostgresPoolMetadataPolicyReplay(t *testing.T) {
+	pg := testpg.New(t)
+	cfg := registryControllerConfig(t, newControllerCA(t))
+	cfg.DataDir, cfg.PostgresDSNFile, cfg.PostgresSchema = pg.DataDir, pg.DSNFile, pg.Schema
+	cfg.PostgresMaxOpenConns, cfg.PostgresMaxIdleConns = 8, 1
+	cfg.WriteGuard = &WriteGuardConfig{Mode: "aimd", InitialLimit: 32}
+	start := func() *Server {
+		t.Helper()
+		s, err := New(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	}
+	s := start()
+	db := s.policy.db.PostgresDB()
+	if db.Stats().MaxOpenConnections != 8 || s.currentWriteGuard(true).(aimdAdmission).cfg.InitialLimit != 6 ||
+		s.currentWriteGuard(false).(aimdAdmission).cfg.InitialLimit != 32 {
+		t.Fatal("startup did not isolate metadata admission on the configured pool")
+	}
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Force a second physical connection, then release both.
+	if err := errors.Join(db.PingContext(t.Context()), conn.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if stats := db.Stats(); stats.Idle > 1 || stats.MaxIdleClosed == 0 {
+		t.Fatalf("configured idle bound not applied: %+v", stats)
+	}
+
+	// A policy persisted by a larger replica must load at runtime and on restart.
+	entry := controlstreams.PolicyLogEntry{PolicyBundle: controlstreams.PolicyBundle{
+		SchemaVersion: 1, ClusterID: cfg.ClusterID, Revision: 1, IssuedAt: time.Now().UTC(),
+		Scope:      controlstreams.PolicyScope{Kind: controlstreams.ScopeCluster},
+		Governance: &controlstreams.GovernancePolicy{WriteGuard: json.RawMessage(`{"mode":"aimd","minLimit":16,"maxLimit":32}`)},
+	}}
+	var logs strings.Builder
+	defer slog.SetDefault(slog.Default())
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	if err := s.policy.db.AppendPolicy(t.Context(), entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.syncPolicyStream(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check := func(s *Server) {
+		t.Helper()
+		w, m := s.currentWriteGuard(false).(aimdAdmission).cfg, s.currentWriteGuard(true).(aimdAdmission).cfg
+		if w.MinLimit != 16 || w.MaxLimit != 32 || s.liveConfig().WriteGuard.MinLimit != 16 ||
+			m.MinLimit != 6 || m.InitialLimit != 6 || m.MaxLimit != 6 || m.SlowStartThreshold != 6 {
+			t.Fatalf("incorrect policy clamp: writes=%+v metadata=%+v", w, m)
+		}
+	}
+	check(s)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = start()
+	check(s)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(logs.String(), "minLimit=16 pgCap=6 postgresMaxOpenConns=8") != 2 {
+		t.Fatalf("missing structured clamp warnings: %s", logs.String())
+	}
+}
+
 func TestControllerPostgresPoolConsolidation(t *testing.T) {
 	f := newControllerHTTPFixtureConfigured(t, nil, 1, 2, func(cfg *Config) {
 		// Label only this controller's sessions. Other packages may be
@@ -206,10 +368,37 @@ func TestControllerPostgresPoolConsolidation(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) || db.Stats().WaitCount <= waits {
 		t.Fatalf("volume query escaped controller pool: %v", err)
 	}
+	// A scrape must not wait for a connection, even when every one is held.
+	// Other borrowers can enter or leave the wait queue during the HTTP call.
+	before := db.Stats()
+	raw, _ := diagnosticHTTP(t, f, controllerREDMetrics, f.key, 200)
+	after := db.Stats()
+	body := string(raw)
+	for _, sample := range []struct {
+		name      string
+		low, high float64
+	}{
+		{"open_connections", 16, 16}, {"in_use_connections", 16, 16}, {"idle_connections", 0, 0},
+		{"wait_count_total", float64(before.WaitCount), float64(after.WaitCount)},
+		{"wait_duration_seconds_total", before.WaitDuration.Seconds(), after.WaitDuration.Seconds()},
+	} {
+		_, rest, found := strings.Cut(body, "\ncellglen_postgres_pool_"+sample.name+" ")
+		text, _, _ := strings.Cut(rest, "\n")
+		got, err := strconv.ParseFloat(text, 64)
+		if !found || err != nil || !(sample.low <= got && got <= sample.high) {
+			t.Errorf("PostgreSQL metric %s=%q, want [%g, %g]", sample.name, text, sample.low, sample.high)
+		}
+	}
 	for _, conn := range held {
 		_ = conn.Close()
 	}
 	held = nil
+	for _, path := range []string{"/v1/diagnostics/nodes/metrics", "/v1/diagnostics/nodes/node-a/metrics"} {
+		raw, _ := diagnosticHTTP(t, f, path, f.key, 200)
+		if strings.Contains(string(raw), "cellglen_postgres_pool_") {
+			t.Errorf("controller pool leaked into %s", path)
+		}
+	}
 	if err := errors.Join(leases.Close(), registry.Close(), s.volumes.store.Close()); err != nil {
 		t.Fatal(err)
 	}

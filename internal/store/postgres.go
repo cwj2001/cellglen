@@ -1,11 +1,14 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -34,13 +37,40 @@ func ConfigurePostgresPool(db *sql.DB, maxOpen, maxIdle int) {
 	db.SetConnMaxIdleTime(DefaultPostgresConnMaxIdleTime)
 }
 
+// WritePostgresPoolMetrics samples the controller's shared pool once per scrape.
+func WritePostgresPoolMetrics(w io.Writer, db *sql.DB) error {
+	if db == nil {
+		return nil
+	}
+	s := db.Stats()
+	_, err := fmt.Fprintf(w, `# HELP cellglen_postgres_pool_open_connections Open PostgreSQL connections.
+# TYPE cellglen_postgres_pool_open_connections gauge
+cellglen_postgres_pool_open_connections %d
+# HELP cellglen_postgres_pool_in_use_connections PostgreSQL connections in use.
+# TYPE cellglen_postgres_pool_in_use_connections gauge
+cellglen_postgres_pool_in_use_connections %d
+# HELP cellglen_postgres_pool_idle_connections Idle PostgreSQL connections.
+# TYPE cellglen_postgres_pool_idle_connections gauge
+cellglen_postgres_pool_idle_connections %d
+# HELP cellglen_postgres_pool_wait_count_total Waits for a PostgreSQL connection.
+# TYPE cellglen_postgres_pool_wait_count_total counter
+cellglen_postgres_pool_wait_count_total %d
+# HELP cellglen_postgres_pool_wait_duration_seconds_total Seconds spent waiting for PostgreSQL connections.
+# TYPE cellglen_postgres_pool_wait_duration_seconds_total counter
+cellglen_postgres_pool_wait_duration_seconds_total %g
+`, s.OpenConnections, s.InUse, s.Idle, s.WaitCount, s.WaitDuration.Seconds())
+	return err
+}
+
 // Config keeps credentials out of command lines and controller JSON. Schema is
 // an operator-owned namespace, not a tenant or storage-binding identity.
 type Config struct {
-	DataDir   string
-	DSNFile   string
-	Schema    string
-	TLSPolicy string
+	DataDir      string
+	DSNFile      string
+	Schema       string
+	TLSPolicy    string
+	MaxOpenConns int
+	MaxIdleConns int
 }
 
 var schemaIdentifier = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
@@ -101,7 +131,7 @@ func connectPostgres(ctx context.Context, cfg Config) (*sql.DB, string, bool, er
 	}
 	conn.RuntimeParams["search_path"] = `"` + schema + `"`
 	db := OpenRotatingDB(conn, cfg.DSNFile, policy)
-	ConfigurePostgresPool(db, DefaultPostgresMaxOpenConns, DefaultPostgresMaxIdleConns)
+	ConfigurePostgresPool(db, cmp.Or(cfg.MaxOpenConns, DefaultPostgresMaxOpenConns), cmp.Or(cfg.MaxIdleConns, DefaultPostgresMaxIdleConns))
 	pingCtx, cancel := context.WithTimeout(ctx, startupPingTimeout(conn.ConnectTimeout))
 	defer cancel()
 	if err = db.PingContext(pingCtx); err != nil {

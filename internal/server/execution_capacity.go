@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"math"
 	"math/bits"
 	"slices"
@@ -10,11 +11,13 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 type placementObservation struct {
 	info             *nodeagent.PlacementInfo
+	gateMaxInstances int // Effective limit from Info; hints only carry available slots.
 	hint             nodeagent.PlacementCapacityHint
 	hintCPUCapacity  int64
 	epoch            string
@@ -92,12 +95,14 @@ func (d *executionRouter) acceptPlacement(n *executionNode, info nodeagent.NodeI
 			combined.ResourceEpoch = n.placement.epoch
 			combined.ResourceSequence = n.placement.sequence
 			n.placement.info = &combined
+			n.placement.gateMaxInstances = info.MaxInstances
 		}
 		return
 	}
 	n.placement.epoch = p.ResourceEpoch
 	n.placement.sequence = p.ResourceSequence
 	n.placement.info = p
+	n.placement.gateMaxInstances = info.MaxInstances
 	n.placement.hint = nodeagent.PlacementCapacityHint{}
 	values := p.Capacity.Values
 	n.observeWaiting(*values.Waiting)
@@ -529,32 +534,32 @@ func betterCapacity(a, b capacityRank) bool {
 	return better || tied && a.node.config.ID < b.node.config.ID
 }
 
-func compareCapacityFit(a, b capacityRank) (better, tied bool) {
+func compareCapacityFit(a, b capacityRank) (better bool, branch string) {
 	if a.cooled != b.cooled {
-		return !a.cooled, false
+		return !a.cooled, "cooldown"
 	}
 	if a.labelPreference != b.labelPreference {
-		return a.labelPreference > b.labelPreference, false
+		return a.labelPreference > b.labelPreference, "labelPreference"
 	}
 	// Local projections order eligible owners; only the node can refuse a create.
 	if a.projectedSlotFit != b.projectedSlotFit {
-		return a.projectedSlotFit, false
+		return a.projectedSlotFit, "projectedSlotFit"
 	}
 	if a.projectedCapacityFit != b.projectedCapacityFit {
-		return a.projectedCapacityFit, false
+		return a.projectedCapacityFit, "projectedCapacityFit"
 	}
 	// Prefer a whole remaining startup slot over lower fractional pressure.
 	if a.projectedImmediateCPU != b.projectedImmediateCPU {
-		return a.projectedImmediateCPU, false
+		return a.projectedImmediateCPU, "projectedImmediateCPU"
 	}
 	if a.preferred != b.preferred {
-		return a.preferred, false
+		return a.preferred, "preferred"
 	}
-	return false, true
+	return false, ""
 }
 
 func compareCapacity(a, b capacityRank) (better, tied bool) {
-	if better, tied := compareCapacityFit(a, b); !tied {
+	if better, branch := compareCapacityFit(a, b); branch != "" {
 		return better, false
 	}
 	if ap, bp := a.rankPressure(), b.rankPressure(); ap != bp {
@@ -569,12 +574,58 @@ func compareCapacity(a, b capacityRank) (better, tied bool) {
 	return a.softTaints < b.softTaints, a.softTaints == b.softTaints
 }
 
-func (d *executionRouter) chooseCapacity(r *capacityRequest) (*executionNode, func(), error) {
+// Snapshot the comparison before tracking the winner. Never retain a node
+// pointer or run a log handler while holding the placement lock.
+type p2cEvidence struct {
+	node                                                     string
+	slots                                                    uint64
+	availableCPU, active, waiting                            int64
+	syncOutstanding, asyncOutstanding                        int
+	projectedPressure, startupBps, burstPenalty, gateSlotBps uint64
+	hasGateSlotBps                                           bool
+}
+
+type p2cTrace struct {
+	winner, runnerUp p2cEvidence
+	branch           string
+}
+
+func (r capacityRank) evidence() p2cEvidence {
+	n := r.node
+	h := n.placement.headroom()
+	e := p2cEvidence{
+		node: n.config.ID, slots: r.startup.slots, availableCPU: h.cpu, active: h.active, waiting: h.waiting,
+		syncOutstanding: max(0, n.outstanding-n.asyncOutstanding), asyncOutstanding: n.asyncOutstanding,
+		projectedPressure: r.projectedPressure, startupBps: r.startup.pressure(0), burstPenalty: r.burstPenalty,
+	}
+	// A newer hint can outpace the effective limit in the last full observation.
+	if maxInst := n.placement.gateMaxInstances; h.slots <= maxInst {
+		e.gateSlotBps = pressureBasisPoints(int64(maxInst-h.slots), int64(maxInst))
+		e.hasGateSlotBps = true
+	}
+	return e
+}
+
+func (e p2cEvidence) group(name string) slog.Attr {
+	var gate slog.Attr
+	if e.hasGateSlotBps {
+		gate = slog.Uint64("gateSlotBps", e.gateSlotBps)
+	}
+	return slog.Group(name, "node", e.node, "slots", e.slots, "availableCPU", e.availableCPU,
+		"active", e.active, "waiting", e.waiting, "syncOutstanding", e.syncOutstanding, "asyncOutstanding", e.asyncOutstanding,
+		"projectedPressure", e.projectedPressure, "startupBps", e.startupBps, "burstPenalty", e.burstPenalty, gate)
+}
+
+func (d *executionRouter) chooseCapacity(ctx context.Context, r *capacityRequest) (*executionNode, func(), error) {
+	trace := r.p2c && phasetrace.FromContext(ctx).RetainsBreakdown() && slog.Default().Enabled(ctx, slog.LevelInfo)
+	d.mu.Lock()
+	d.sampleCapacity(r)
 	now := time.Now()
 	d.expireSelections(now)
 	var best capacityRank
+	var sample *p2cTrace
 	if r.p2c {
-		best = d.chooseCapacityP2C(r, now)
+		best, sample = d.chooseCapacityP2C(r, now, trace)
 	} else {
 		for _, n := range r.nodes[:r.count] {
 			rank, ok := d.rankCapacity(n, r, now)
@@ -584,16 +635,22 @@ func (d *executionRouter) chooseCapacity(r *capacityRequest) (*executionNode, fu
 		}
 	}
 	if best.node == nil {
+		d.mu.Unlock()
 		return nil, nil, errors.New("no fresh compatible capacity-v1 execution node")
 	}
 	complete, err := d.trackSelectionDemand(best.node, best.demand, r)
+	d.mu.Unlock()
 	if err != nil {
 		return nil, nil, err
 	}
 	r.tried[r.triedCount] = best.node
 	r.triedCount++
+	if sample != nil {
+		slog.InfoContext(ctx, "P2C placement", "winningBranch", sample.branch, sample.winner.group("winner"), sample.runnerUp.group("runnerUp"))
+	}
 	return best.node, complete, nil
 }
+
 func (d *executionRouter) refreshNode(ctx context.Context, n *executionNode, cluster string, admission bool) (nodeagent.NodeInfo, bool, error) {
 	if ctx.Err() != nil {
 		return nodeagent.NodeInfo{}, false, ctx.Err()
@@ -682,10 +739,7 @@ func (d *executionRouter) refreshNode(ctx context.Context, n *executionNode, clu
 }
 
 func (d *executionRouter) capacityCandidate(ctx context.Context, r *capacityRequest) (*executionNode, func(), error) {
-	d.mu.Lock()
-	d.sampleCapacity(r)
-	node, complete, err := d.chooseCapacity(r)
-	d.mu.Unlock()
+	node, complete, err := d.chooseCapacity(ctx, r)
 	if err == nil {
 		return node, complete, nil
 	}
@@ -717,12 +771,8 @@ func (d *executionRouter) capacityCandidate(ctx context.Context, r *capacityRequ
 			if ctx.Err() != nil {
 				return nil, nil, ctx.Err()
 			}
-			d.mu.Lock()
-			defer d.mu.Unlock()
-			return d.chooseCapacity(r)
+			return d.chooseCapacity(ctx, r)
 		}
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.chooseCapacity(r)
+	return d.chooseCapacity(ctx, r)
 }

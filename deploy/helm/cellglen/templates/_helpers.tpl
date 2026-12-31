@@ -397,6 +397,61 @@ spec:
 {{- $_ := set .out "postgresTlsPolicy" $pg.tlsPolicy -}}
 {{- end -}}
 
+{{- define "cellglen.controller.postgresPool" -}}
+{{- $open := 16 -}}
+{{- range $field := list "maxOpenConns" "maxIdleConns" -}}
+  {{- $key := printf "postgres%s" (title $field) -}}
+  {{- if and (hasKey $.role.postgres $field) (hasKey $.role.config $key) -}}
+    {{- fail (printf "set only one of controller.postgres.%s or controller.config.%s" $field $key) -}}
+  {{- end -}}
+  {{/* Honor extraConfig precedence by key presence, even for zero or null. */}}
+  {{- $settings := concat (pluck $key $.role.extraConfig $.role.config) (pluck $field $.role.postgres) -}}
+  {{- if $settings -}}
+    {{- $dsn := first (pluck "postgresDsnFile" $.role.extraConfig $.out) -}}
+    {{- if not (and (typeIs "string" $dsn) $dsn) -}}
+      {{- fail (printf "controller %s requires postgresDsnFile" $key) -}}
+    {{- end -}}
+    {{/* Parsing the JSON token as an integer avoids coercing strings, booleans or fractions. */}}
+    {{- $size := atoi (mustToJson (first $settings)) -}}
+    {{- $lower := 4 -}}
+    {{- $upper := 256 -}}
+    {{- $fallback := 16 -}}
+    {{- if eq $key "postgresMaxIdleConns" -}}
+      {{- $lower = 1 -}}
+      {{- $upper = $open -}}
+      {{- $fallback = min 4 $open -}}
+    {{- end -}}
+    {{- if or (lt $size $lower) (gt $size $upper) -}}
+      {{- fail (printf "controller %s must be an integer in %d..%d" $key $lower $upper) -}}
+    {{- end -}}
+    {{- if eq $key "postgresMaxOpenConns" -}}
+      {{- $open = $size -}}
+    {{- end -}}
+    {{- if eq $size $fallback -}}
+      {{/* Older controllers reject unknown JSON keys; leave their defaults implicit. */}}
+      {{- $_ := unset $.out $key -}}
+    {{- else -}}
+      {{- $_ := set $.out $key $size -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Go matches JSON fields case-insensitively; Helm merges by exact key. */}}
+{{- define "cellglen.validatePostgresPoolKeys" -}}
+{{- range $key, $_ := .extraConfig -}}
+  {{- if and (ne $key "postgresDsnFile") (regexMatch "(?i)^postgresDsnFile$" $key) -}}
+    {{- fail (printf "%s.extraConfig.%s must use the exact spelling postgresDsnFile" $.name $key) -}}
+  {{- else if regexMatch "(?i)^postgresMax(Open|Idle)Conns$" $key -}}
+    {{- if ne $.name "controller" -}}
+      {{- fail (printf "%s.extraConfig.%s is controller-only" $.name $key) -}}
+    {{- else if not (or (eq $key "postgresMaxOpenConns") (eq $key "postgresMaxIdleConns")) -}}
+      {{- fail (printf "controller.extraConfig.%s must use the exact spelling postgresMaxOpenConns or postgresMaxIdleConns" $key) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "cellglen.roleTLS" -}}
 {{- $base := printf "/run/cellglen-runtime/private/%s" . -}}
 {{- dict "certFile" (printf "%s/tls.crt" $base) "keyFile" (printf "%s/tls.key" $base) "caFile" (printf "%s/ca.crt" $base) | toJson -}}
@@ -564,7 +619,9 @@ lifecycle:
   {{- end -}}
   {{- $_ := set $out "templateBuild" $tb -}}
 {{- end -}}
+{{- include "cellglen.validatePostgresPoolKeys" (dict "name" "controller" "extraConfig" $c.extraConfig) -}}
 {{- $out = mustMergeOverwrite $out (deepCopy $c.extraConfig) -}}
+{{- include "cellglen.controller.postgresPool" (dict "role" $c "out" $out) -}}
 {{- $sm := .Values.monitoring.serviceMonitor -}}
 {{- if and $sm.enabled $sm.controllerTokenSecret -}}
   {{- if or $out.metricsApiKeySha256 $out.metricsTokenFile -}}
@@ -619,6 +676,7 @@ lifecycle:
   {{- end -}}
   {{- $_ := set $out "metricsTokenFile" "/run/cellglen-runtime/private/metrics-token" -}}
 {{- end -}}
+{{- include "cellglen.validatePostgresPoolKeys" (dict "name" "gateway" "extraConfig" $g.extraConfig) -}}
 {{- $out = mustMergeOverwrite $out (deepCopy $g.extraConfig) -}}
 {{- if eq $mode "controller" -}}
   {{- if or $out.nodes (hasKey $out "nodeRegistry") (hasKey $out "postgresDsnFile") (hasKey $out "postgresSchema") (hasKey $out "postgresTlsPolicy") -}}
@@ -710,6 +768,7 @@ lifecycle:
   {{- $_ := set $out "egressBroker" $broker -}}
 {{- end -}}
 {{- if $n.dynamicRulesKey.existingSecret }}{{- $_ := set $out "dynamicRulesKeyFile" "/run/cellglen-runtime/private/rules.key" -}}{{- end -}}
+{{- include "cellglen.validatePostgresPoolKeys" (dict "name" "nodeAgent" "extraConfig" $n.extraConfig) -}}
 {{- $out = mustMergeOverwrite $out (deepCopy $n.extraConfig) -}}
 {{- include "cellglen.retiredWorker" (dict "object" $out.worker "path" "nodeAgent.extraConfig.worker" "strip" true) -}}
 {{- include "cellglen.retiredBalloonReclaim" (dict "object" $out.balloonReclaim "path" "nodeAgent.extraConfig.balloonReclaim" "strip" true) -}}

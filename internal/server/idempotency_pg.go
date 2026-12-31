@@ -160,14 +160,6 @@ func (c *idempotencyStore) bindPostgres(ctx context.Context, e *createEntry) err
 
 const createFinalizeTimeout = 5 * time.Second
 
-// Reap a bounded batch on every finalization, including failures. Keeping the
-// current key out of this CTE makes the two writes disjoint.
-const reapCreateIdempotency = `WITH expired AS (
-	DELETE FROM cellglen_create_idempotency WHERE key IN (
-		SELECT key FROM cellglen_create_idempotency WHERE retain_until <= now() AND key <> $1
-		ORDER BY retain_until LIMIT 32 FOR UPDATE SKIP LOCKED)
-)`
-
 func (c *idempotencyStore) finishPostgres(ctx context.Context, e *createEntry, token string) error {
 	// A disconnect must not strand a failed request or lose an issued descriptor.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), createFinalizeTimeout)
@@ -175,20 +167,72 @@ func (c *idempotencyStore) finishPostgres(ctx context.Context, e *createEntry, t
 	if !e.completed() {
 		if e.ownerNodeID != "" {
 			// Release the worker lease immediately for a same-owner retry.
-			_, err := c.pg.ExecContext(ctx, reapCreateIdempotency+` UPDATE cellglen_create_idempotency SET expires_at = now()
+			_, err := c.pg.ExecContext(ctx, `UPDATE cellglen_create_idempotency SET expires_at = now()
 				WHERE key = $1 AND state = 'pending' AND trace = $2`, e.key, token)
 			return err
 		}
-		_, err := c.pg.ExecContext(ctx, reapCreateIdempotency+` DELETE FROM cellglen_create_idempotency
+		_, err := c.pg.ExecContext(ctx, `DELETE FROM cellglen_create_idempotency
 			WHERE key = $1 AND state = 'pending' AND trace = $2`, e.key, token)
 		return err
 	}
 	var saved bool
-	return c.pg.QueryRowContext(ctx, reapCreateIdempotency+` UPDATE cellglen_create_idempotency
+	return c.pg.QueryRowContext(ctx, `UPDATE cellglen_create_idempotency
 		SET state = 'completed', status = $3, body = $4, trace = $5, location = $6,
 			expires_at = now() + interval '10 minutes', retain_until = now() + interval '10 minutes'
 		WHERE key = $1 AND state = 'pending' AND trace = $2 RETURNING true`,
 		e.key, token, e.status, e.body, e.trace, e.location).Scan(&saved)
+}
+
+const reapExpiredIdempotencySQL = `WITH expired AS (
+	SELECT key FROM cellglen_create_idempotency
+	WHERE retain_until <= now()
+	ORDER BY retain_until
+	LIMIT $1
+	FOR UPDATE SKIP LOCKED
+)
+DELETE FROM cellglen_create_idempotency
+WHERE key IN (SELECT key FROM expired)`
+
+func (c *idempotencyStore) ReapExpired(ctx context.Context, limit int) (int64, error) {
+	result, err := c.pg.ExecContext(ctx, reapExpiredIdempotencySQL, limit)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+func (c *idempotencyStore) reapTick(ctx context.Context) {
+	const batchSize, maxBatches = 256, 8
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	for range maxBatches {
+		if ctx.Err() != nil {
+			return
+		}
+		deleted, err := c.ReapExpired(ctx, batchSize)
+		if err != nil {
+			if ctx.Err() == nil {
+				slog.WarnContext(ctx, "failed to reap expired create idempotency records", "error", safePostgresError(err))
+			}
+			return
+		}
+		if deleted < batchSize {
+			return
+		}
+	}
+}
+
+func (c *idempotencyStore) runReaper(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			c.reapTick(ctx)
+		}
+	}
 }
 
 func (s *sandboxGateway) postgresKeyedCreate(w http.ResponseWriter, r *http.Request, e *createEntry, raw []byte, next http.HandlerFunc) {

@@ -77,7 +77,7 @@ func (s *Server) scopedAdmissions(snap *policySnapshot, cluster controlstreams.P
 			if err := json.Unmarshal(g.WriteGuard, &cfg); err != nil {
 				return nil, err
 			}
-			guard, _, err := guards(cfg)
+			guard, _, err := guards(cfg, 0)
 			if err != nil {
 				return nil, err
 			}

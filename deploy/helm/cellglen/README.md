@@ -609,6 +609,8 @@ applies after startup.
 | `controller.replicas` | Controller Deployment replica count | `2` |
 | `controller.postgres.existingSecret` | Pre-created Secret holding PostgreSQL DSN | `"cellglen-postgres-dsn"` |
 | `controller.postgres.tlsPolicy` | PostgreSQL TLS policy (`strict`, `verify-ca`, `insecure`) | `"strict"` |
+| `controller.postgres.maxOpenConns` | Controller pool size (`4`–`256`); requires PostgreSQL. Does not change the gateway pool. | `16` |
+| `controller.postgres.maxIdleConns` | Idle connections per controller (`1`–`maxOpenConns`). Leave pool limits unset until all controllers support them. | `4` |
 | `controller.tls.existingSecret` | Pre-created Secret holding controller role TLS cert, key, and CA | `"cellglen-controller-tls"` |
 | `controller.secretsKey.existingSecret` | Pre-created Secret holding shared AES-256-GCM vault key | `"cellglen-vault-key"` |
 | `controller.spawnCapabilityKey.existingSecret` | Optional controller-only Secret for spawn signing and verification | `""` |

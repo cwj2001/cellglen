@@ -40,6 +40,9 @@ func TestStrictConfigurationInputs(t *testing.T) {
 		{"nested unknown field", func(t *testing.T, raw string) []byte {
 			return []byte(replaceOnce(t, raw, `"cpuCount":1`, `"cpuCount":1,"private-canary-nested":2`))
 		}},
+		{"null pool size", func(_ *testing.T, raw string) []byte {
+			return []byte(raw[:len(raw)-1] + `,"postgresMaxOpenConns":null}`)
+		}},
 		{"null required scalar", func(t *testing.T, raw string) []byte {
 			return []byte(replaceOnce(t, raw, `"maxInstances":1`, `"maxInstances":null`))
 		}},

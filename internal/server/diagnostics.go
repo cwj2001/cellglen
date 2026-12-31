@@ -18,6 +18,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/observability"
+	"github.com/cwj2001/cellglen/internal/store"
 )
 
 const diagnosticTimeout = 5 * time.Second
@@ -121,6 +122,11 @@ func (s *Server) registerDiagnosticRoutes(mux *http.ServeMux) {
 		}
 		if err := s.red.WritePrometheus(redWriter{Writer: w}); err != nil {
 			return err
+		}
+		if s.policy != nil {
+			if err := store.WritePostgresPoolMetrics(w, s.policy.db.PostgresDB()); err != nil {
+				return err
+			}
 		}
 		if otlp := s.currentOTLP(); otlp != nil {
 			if err := otlp.WritePrometheus(w); err != nil {

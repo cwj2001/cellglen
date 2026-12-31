@@ -498,7 +498,7 @@ func TestSecretsRewrapEndpointRequiresAPIKeyAndWriteAdmission(t *testing.T) {
 	if err := replaceVaultTestKeyFile(path, []byte(`{"activeKeyId":"next","keys":{"old":"`+strings.Repeat("01", 32)+`","next":"`+strings.Repeat("02", 32)+`"}}`)); err != nil {
 		t.Fatal(err)
 	}
-	write, metadata, err := guards(&WriteGuardConfig{MaxConcurrentWrites: 1})
+	write, metadata, err := guards(&WriteGuardConfig{MaxConcurrentWrites: 1}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

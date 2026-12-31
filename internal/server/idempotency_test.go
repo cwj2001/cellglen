@@ -409,14 +409,6 @@ func TestKeyedPostgresTerminalFailureRetention(t *testing.T) {
 		FROM cellglen_create_idempotency WHERE key='first'`).Scan(&retained); err != nil || !retained || calls.Load() != 1 {
 		t.Fatalf("terminal owner replay: retained=%t calls=%d err=%v", retained, calls.Load(), err)
 	}
-	if _, err := db.Exec(`UPDATE cellglen_create_idempotency SET expires_at=now(), retain_until=now() WHERE key='first'`); err != nil {
-		t.Fatal(err)
-	}
-	post("second", body, 502)
-	var count int
-	if err := db.QueryRow(`SELECT count(*) FROM cellglen_create_idempotency WHERE key='first'`).Scan(&count); err != nil || count != 0 {
-		t.Fatalf("failed creates did not reap expired rows: %d %v", count, err)
-	}
 }
 
 func TestPostgresBoundCreateLeaseTakeover(t *testing.T) {
@@ -446,9 +438,19 @@ func TestPostgresBoundCreateLeaseTakeover(t *testing.T) {
 	if err := c.bindPostgres(ctx, e); err == nil {
 		t.Fatal("stale controller rebound the dispatch")
 	}
-	retry.status = 201
-	if err := c.finishPostgres(ctx, retry, "second"); err != nil {
-		t.Fatal(err)
+	e.status = http.StatusCreated
+	if err := c.finishPostgres(ctx, e, "first"); err == nil {
+		t.Fatal("stale controller finalized the dispatch")
+	}
+	retry.status = http.StatusCreated
+	disconnected, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := c.finishPostgres(disconnected, retry, "second"); err != nil {
+		t.Fatalf("caller cancellation prevented finalization: %v", err)
+	}
+	result := &createEntry{key: retry.key, fingerprint: retry.fingerprint}
+	if claimed, err := c.claimPostgres(ctx, result, "replay", time.Minute); claimed || err != nil || result.status != http.StatusCreated {
+		t.Fatalf("replay after finalization: claimed=%v status=%d err=%v", claimed, result.status, err)
 	}
 	if _, err := c.pg.Exec(`UPDATE cellglen_create_idempotency SET expires_at=now(), retain_until=now() WHERE key='bound'`); err != nil {
 		t.Fatal(err)

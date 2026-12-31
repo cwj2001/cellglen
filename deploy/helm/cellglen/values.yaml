@@ -170,6 +170,9 @@ controller:
     schema: "cellglen"
     # External PostgreSQL TLS policy: "strict" (recommended), "verify-ca", or "insecure".
     tlsPolicy: "strict"
+    # Optional per-controller limits. Leave unset for mixed-version upgrades.
+    # maxOpenConns: 16  # 4..256
+    # maxIdleConns: 4   # 1..maxOpenConns
 
   # Pre-created Secret containing controller role TLS cert, private key, and role CA.
   tls:
@@ -228,6 +231,7 @@ controller:
     maxTimeoutSeconds: 3600
     maxInstances: 100
     maxSnapshots: 32
+    # Set postgresMaxOpenConns and postgresMaxIdleConns here only if not using postgres.max*Conns.
     maxAsyncQueued: 0
     maxConcurrentCreates: 0
     maxConcurrentTCPTunnels: 0

@@ -109,6 +109,9 @@ func TestREDUsesEmbeddedNodeObservations(t *testing.T) {
 			t.Helper()
 			raw, _ := diagnosticHTTP(t, f, controllerREDMetrics, f.key, 200)
 			text := string(raw)
+			if strings.Contains(text, "cellglen_postgres_pool_") {
+				t.Fatal("reported a PostgreSQL pool on an embedded SQLite controller")
+			}
 			for _, sample := range samples {
 				if !strings.Contains(text, "\n"+sample+"\n") {
 					t.Errorf("missing RED sample: %s", sample)
