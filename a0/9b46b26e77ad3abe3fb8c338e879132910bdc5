@@ -1,0 +1,16 @@
+internal/nodeagent/catalog.go
+  h_ccf8ab871ccace 218-234,277
+internal/nodeagent/suspension_test.go
+  h_ccf8ab871ccace 335-341
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a09b46b26e77ad3abe3fb8c338e879132910bdc5",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
