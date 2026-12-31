@@ -1,0 +1,18 @@
+internal/worker/native_takeover.go
+  h_ccf8ab871ccace 128-130,149-153,176-180,227,295-296
+internal/worker/native_takeover_linux_test.go
+  h_ccf8ab871ccace 14,165,202-221,227,232,238,252-279,436-437,456-489,491
+internal/worker/resources.go
+  h_ccf8ab871ccace 1478-1487,1894
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2831c64289dc4f86e8e11324777c705aec51c827",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
