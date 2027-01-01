@@ -174,6 +174,192 @@ func TestFCTemplateHotSetStampSettlement(t *testing.T) {
 	}
 }
 
+func TestFCVerifiedBasePinMemHotSetReuse(t *testing.T) {
+	const chunk = fcDiffChunkSize
+	c := fcTemplateHotCache{maxBytes: chunk}
+	path := filepath.Join(t.TempDir(), "snapshot.mem")
+	fcMust(t, os.WriteFile(path, bytes.Repeat([]byte{0x71}, 2*chunk), 0600))
+	fcLearnTemplate(t, &c, path, 0)
+	template := fcOpenHotTemplate(t, &c, path)
+	defer template.Close()
+
+	mem, err := openFCImage(path, os.O_RDONLY, 2*chunk)
+	fcMust(t, err)
+	defer mem.Close()
+	base := fcVerifiedBase{mem: mem}
+	backing, err := base.pinMemAt(&c, fcTemplateSettledAt(t, path))
+	fcMust(t, err)
+	defer backing.Close()
+	hot, ok := backing.(*firecracker.HotSetUFFDBacking)
+	if !ok || hot.Hot != template.Hot {
+		t.Fatalf("pinned base did not reuse the template hot set: %T", backing)
+	}
+	a, b := hot.Boundaries(), template.Boundaries()
+	if len(a) == 0 || len(b) == 0 || &a[0] != &b[0] {
+		t.Fatal("pinned base did not borrow the template sparse index")
+	}
+	var buf [1]byte
+	if ok, err := hot.TryReadAt(buf[:], 0); !ok || err != nil || buf[0] != 0x71 {
+		t.Fatalf("pinned base hot read: %t, %v, %x", ok, err, buf)
+	}
+	if ok, err := hot.TryReadAt(buf[:], chunk); ok || err != nil {
+		t.Fatalf("pinned base cold read ran inline: %t, %v", ok, err)
+	}
+}
+
+func TestFCVerifiedBasePinMemNilSparseIndex(t *testing.T) {
+	const chunk = fcDiffChunkSize
+	c := fcTemplateHotCache{maxBytes: chunk}
+	path := filepath.Join(t.TempDir(), "snapshot.mem")
+	fcSparseDisk(t, path, chunk)
+	mem, err := openFCImage(path, os.O_RDONLY, chunk)
+	fcMust(t, err)
+	defer mem.Close()
+	if _, err := unix.Seek(int(mem.Fd()), 0, unix.SEEK_DATA); !errors.Is(err, unix.ENXIO) {
+		if err == nil || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOTSUP) {
+			t.Skip("filesystem does not report the sparse hole")
+		}
+		fcMust(t, err)
+	}
+
+	now := fcTemplateSettledAt(t, path)
+	template, err := c.openAt(path, now)
+	fcMust(t, err)
+	defer template.Close()
+	base := fcVerifiedBase{mem: mem}
+	backing, err := base.pinMemAt(&c, now)
+	fcMust(t, err)
+	defer backing.Close()
+	learner, ok := backing.(*fcTemplateLearner)
+	if !ok || learner.Boundaries() != nil {
+		t.Fatalf("pinned sparse base lost the empty index: %T", backing)
+	}
+	n, zero, err := backing.PlanBatch(0, chunk, fcSparsePageSize)
+	if err != nil || !zero || n != chunk {
+		t.Fatalf("entirely sparse base planned %d bytes, zero=%t, err=%v", n, zero, err)
+	}
+}
+
+func TestFCVerifiedBasePinMemAsyncFallback(t *testing.T) {
+	const chunk = fcDiffChunkSize
+	c := fcTemplateHotCache{maxBytes: chunk}
+	path := filepath.Join(t.TempDir(), "snapshot.mem")
+	fcMust(t, os.WriteFile(path, bytes.Repeat([]byte{0x35}, chunk), 0600))
+	fcLearnTemplate(t, &c, path, 0)
+	mem, err := openFCImage(path, os.O_RDONLY, chunk)
+	fcMust(t, err)
+	defer mem.Close()
+	base := fcVerifiedBase{mem: mem}
+	settled := fcTemplateSettledAt(t, path)
+	for _, tc := range []struct {
+		name  string
+		cache *fcTemplateHotCache
+		now   time.Time
+	}{
+		{"disabled", nil, settled},
+		{"undersized", &fcTemplateHotCache{maxBytes: chunk - 1}, settled},
+		{"unsettled", &c, settled.Add(-time.Nanosecond)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backing, err := base.pinMemAt(tc.cache, tc.now)
+			fcMust(t, err)
+			defer backing.Close()
+			if _, ok := backing.(firecracker.UFFDFastBacking); ok {
+				t.Fatalf("cold pinned base exposed polling-thread reads: %T", backing)
+			}
+			var buf [1]byte
+			fcMust(t, backing.ReadAt(buf[:], 0))
+			if buf[0] != 0x35 {
+				t.Fatalf("cold pinned base read %x, want 35", buf)
+			}
+		})
+	}
+}
+
+func TestFCVerifiedBasePinMemDescriptorOwnership(t *testing.T) {
+	const chunk = fcDiffChunkSize
+	path := filepath.Join(t.TempDir(), "snapshot.mem")
+	fcMust(t, os.WriteFile(path, bytes.Repeat([]byte{0x29}, chunk), 0600))
+	mem, err := openFCImage(path, os.O_RDONLY, chunk)
+	fcMust(t, err)
+	defer mem.Close()
+	base := fcVerifiedBase{mem: mem}
+	first, err := base.pinMem(false)
+	fcMust(t, err)
+	fcMust(t, first.Close())
+
+	// Closing a pager pin must not affect admission's descriptor. Replace
+	// the name before taking a new pin so a pathname reopen reads other bytes.
+	fcMust(t, os.Rename(path, path+".admitted"))
+	fcMust(t, os.WriteFile(path, bytes.Repeat([]byte{0x73}, chunk), 0600))
+	second, err := base.pinMem(false)
+	fcMust(t, err)
+	defer second.Close()
+	fcMust(t, mem.Close())
+	var buf [1]byte
+	fcMust(t, second.ReadAt(buf[:], 0))
+	if buf[0] != 0x29 {
+		t.Fatalf("pager pin read replacement inode: %x", buf)
+	}
+	fcMust(t, second.Close())
+	if err := second.ReadAt(buf[:], 0); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("closing the pager pin did not close its descriptor: %v", err)
+	}
+}
+
+func TestFCChunkPagerSealStartupWarmsPinnedBase(t *testing.T) {
+	const off = 2*fcDiffChunkSize + 2*fcSparsePageSize // A data page in a diff gap.
+	basePath, diffPath, payload, want := fcTestChunkWire(t)
+	mem, err := openFCImage(basePath, os.O_RDONLY, fcChunkTestSize)
+	fcMust(t, err)
+	defer mem.Close()
+	base := fcVerifiedBase{mem: mem}
+	c := fcTemplateHotCache{maxBytes: fcDiffChunkSize}
+	t.Cleanup(c.wg.Wait)
+	now := fcTemplateSettledAt(t, basePath)
+	openPager := func() *ChunkIndexedUFFDBacking {
+		t.Helper()
+		diff, err := os.Open(diffPath)
+		fcMust(t, err)
+		pinned, err := base.pinMemAt(&c, now)
+		if err != nil {
+			diff.Close()
+			t.Fatal(err)
+		}
+		pager, err := NewChunkIndexedUFFDBacking(pinned, diff, payload, fcChunkTestSize, withChunkPrefetchBudget(0))
+		fcMust(t, err)
+		t.Cleanup(func() { fcMust(t, pager.Close()) })
+		return pager
+	}
+
+	learner := openPager()
+	pinnedLearner, ok := learner.base.(*fcTemplateLearner)
+	if !ok {
+		t.Fatalf("settled pinned base did not learn: %T", learner.base)
+	}
+	fd := pinnedLearner.image.Fd()
+	flags, err := unix.FcntlInt(fd, unix.F_GETFD, 0)
+	fcMust(t, err)
+	if fd == mem.Fd() || flags&unix.FD_CLOEXEC == 0 {
+		t.Fatalf("learner did not get an independently owned close-on-exec descriptor: fd=%d flags=%#x", fd, flags)
+	}
+	var buf [1]byte
+	if ok, err := learner.TryReadAt(buf[:], off); ok || err != nil {
+		t.Fatalf("learning pager read the base inline: %t, %v", ok, err)
+	}
+	fcMust(t, learner.ReadAt(buf[:], off))
+	if buf[0] != want[off] {
+		t.Fatalf("learning pager read %x, want %x", buf, want[off])
+	}
+	learner.sealStartup()
+	c.wg.Wait() // The learner remains open, so only startup sealing can publish.
+
+	clear(buf[:])
+	if ok, err := openPager().TryReadAt(buf[:], off); !ok || err != nil || buf[0] != want[off] {
+		t.Fatalf("next pager did not read learned base bytes inline: %t, %v, %x", ok, err, buf)
+	}
+}
+
 func TestFCTemplateHotSetIdentity(t *testing.T) {
 	t.Setenv("CELLGLEN_UFFD_HOTSET", "")
 	const chunk = fcDiffChunkSize

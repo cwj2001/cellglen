@@ -417,6 +417,58 @@ func TestFCBaseDigestCacheHitsAndRejectsTampering(t *testing.T) {
 	}
 }
 
+func TestFCFiemapSyncPolicy(t *testing.T) {
+	const page, size = fcSparsePageSize, 2 * fcSparsePageSize
+	cur, base := new(os.File), new(os.File)
+	for _, tc := range []struct {
+		name            string
+		flag, retryFlag uint32
+		retryFails      bool
+		wantReads       int
+		want            []fcLogicalRange
+	}{
+		{"stable", 0, 0, false, 2, nil},
+		{"unknown", fiemapExtentUnknown, 0, false, 3, nil},
+		{"delalloc", fiemapExtentDelalloc, 0, false, 3, nil},
+		{"still unsafe", fiemapExtentUnknown | fiemapExtentDelalloc, fiemapExtentUnknown, false, 3, []fcLogicalRange{{page, size}}},
+		{"unwritten", 0x800, 0, false, 2, []fcLogicalRange{{page, size}}},
+		{"retry failed", fiemapExtentDelalloc, 0, true, 3, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			got, ok := fcFiemapDiffRangesWith(t.Context(), cur, base, size, func(_ context.Context, file *os.File, n int64, flags uint32) ([]fiemapExtent, bool) {
+				reads++
+				wantFile, wantFlags := base, fiemapFlagSync
+				if reads == 1 {
+					wantFile = cur
+				} else if reads == 2 {
+					wantFlags = 0
+				}
+				if n != size || file != wantFile || flags != wantFlags || reads > tc.wantReads {
+					t.Fatalf("read %d: file=%p size=%d flags=%#x", reads, file, n, flags)
+				}
+				es := []fiemapExtent{{Physical: page, Length: page}, {Logical: page, Physical: 3 * page, Length: page}}
+				switch reads {
+				case 2:
+					es[1].Flags = tc.flag
+					if tc.wantReads == 3 {
+						es[0].Physical = 7 * page // Must also discard the earlier observation.
+					}
+				case 3:
+					if tc.retryFails {
+						return nil, false
+					}
+					es[1].Flags = tc.retryFlag
+				}
+				return es, true
+			})
+			if reads != tc.wantReads || ok == tc.retryFails || !slices.Equal(got, tc.want) {
+				t.Fatalf("reads=%d mapped=%t ranges=%v, want %d/%t/%v", reads, ok, got, tc.wantReads, !tc.retryFails, tc.want)
+			}
+		})
+	}
+}
+
 func TestFCFiemapDiffRangesAndParity(t *testing.T) {
 	const page = fcSparsePageSize
 	extent := func(logical, physical, length uint64) fiemapExtent {
@@ -655,8 +707,20 @@ func TestFCDiffBalloonRemovedHoles(t *testing.T) {
 	fcSparseDisk(t, parentMem, size)
 	fcPut(t, parentMem, 0, parent)
 	first := fcTestEncode(t, parentDir, fcHibernationSource{base: base, rootfs: root, dirtyRAM: true})
-	for _, withParent := range []bool{false, true} {
-		t.Run(fmt.Sprintf("parent=%t", withParent), func(t *testing.T) {
+	legacyDir := t.TempDir()
+	legacyMem := filepath.Join(legacyDir, "snapshot.mem")
+	fcSparseDisk(t, legacyMem, size)
+	fcPut(t, legacyMem, 0, parent)
+	legacy := fcUFFDEncodeDiff(t, mem, legacyMem, size)
+	for _, tc := range []struct {
+		name, dir string
+		payload   *fcHibernationPayload
+	}{
+		{"none", "", nil},
+		{"FCSDC1", parentDir, &first.MemPayload},
+		{"FCSDF1", legacyDir, &legacy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			dirty := filepath.Join(dir, "snapshot.mem")
 			fcSparseDisk(t, dirty, size)
@@ -666,9 +730,9 @@ func TestFCDiffBalloonRemovedHoles(t *testing.T) {
 				removed: []firecracker.OverlayRange{{Offset: page, Length: 3 * page}, {Offset: 5 * page, Length: page}}}
 			want := bytes.Clone(original)
 			changed := int64(3 * page)
-			if withParent {
-				src.parentMemDiffPath = filepath.Join(parentDir, first.MemPayload.File)
-				src.parent = &first.MemPayload
+			if tc.payload != nil {
+				src.parentMemDiffPath = filepath.Join(tc.dir, tc.payload.File)
+				src.parent = tc.payload
 				copy(want, parent)
 				changed += 2 * page // only pages 0 and 4 survive from the parent
 			}
@@ -1199,6 +1263,7 @@ type fcCycleDriver struct {
 	airGapped            bool
 	input                fcSnapshot
 	state, lastType      string
+	ephemeral            bool
 	ram                  []byte
 	dirty                map[int]bool
 	aliveErr, restoreErr error
@@ -1265,17 +1330,20 @@ func (d *fcCycleDriver) setPage(n int, value byte) {
 	copy(d.ram[n*fcSparsePageSize:], bytes.Repeat([]byte{value}, fcSparsePageSize))
 	d.dirty[n] = true
 }
-func (d *fcCycleDriver) CreateDiffSnapshot(_ context.Context, _, dir string) error {
-	return d.snapshot(dir, "Diff")
+func (d *fcCycleDriver) CreateEphemeralDiffSnapshot(_ context.Context, _, dir string) error {
+	return d.snapshot(dir, "Diff", true)
+}
+func (d *fcCycleDriver) CreateEphemeralSnapshot(_ context.Context, _, dir string) error {
+	return d.snapshot(dir, "Full", true)
 }
 func (d *fcCycleDriver) CreateSnapshot(_ context.Context, _, dir string) error {
-	return d.snapshot(dir, "Full")
+	return d.snapshot(dir, "Full", false)
 }
-func (d *fcCycleDriver) snapshot(dir, kind string) error {
+func (d *fcCycleDriver) snapshot(dir, kind string, ephemeral bool) error {
 	if d.state != "Paused" {
 		return errors.New("capture of running VM")
 	}
-	d.lastType = kind
+	d.lastType, d.ephemeral = kind, ephemeral
 	file, err := os.Create(filepath.Join(dir, "snapshot.mem"))
 	if err != nil {
 		return err
@@ -1424,8 +1492,8 @@ func TestFCCompactHibernationLifecycle(t *testing.T) {
 	dir := filepath.Join(f.Config().Home, "snapshots", s.ID)
 	m, err := readFCHibernation(dir)
 	fcMust(t, err)
-	if d.lastType != "Diff" || m.Mode != "diff" || m.RootfsInodes == 0 {
-		t.Fatalf("unexpected capture: %s %+v", d.lastType, m)
+	if d.lastType != "Diff" || !d.ephemeral || m.Mode != "diff" || m.RootfsInodes == 0 {
+		t.Fatalf("unexpected capture: %s ephemeral=%t %+v", d.lastType, d.ephemeral, m)
 	}
 	for _, name := range fcCheckpointFiles {
 		if _, err = os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
@@ -1637,6 +1705,9 @@ func TestFCFullCaptureAfterLiveBitmapResetAndBaseEviction(t *testing.T) {
 			} else {
 				_, err := f.Capture(t.Context(), i, "live")
 				fcMust(t, err)
+				if d.ephemeral {
+					t.Fatal("live capture used ephemeral adoption")
+				}
 				o, err := f.readVMOrigin(i.ID)
 				fcMust(t, err)
 				if !o.DirtyBitmapReset {
@@ -1648,8 +1719,8 @@ func TestFCFullCaptureAfterLiveBitmapResetAndBaseEviction(t *testing.T) {
 			s, resume := fcHibernate(t, f, i, "saved")
 			m, err := readFCHibernation(filepath.Join(f.Config().Home, "snapshots", s.ID))
 			fcMust(t, err)
-			if d.lastType != "Full" || (m.Mode == "full") != evicted {
-				t.Fatalf("wrong fallback: API=%s mode=%s", d.lastType, m.Mode)
+			if d.lastType != "Full" || !d.ephemeral || (m.Mode == "full") != evicted {
+				t.Fatalf("wrong fallback: API=%s ephemeral=%t mode=%s", d.lastType, d.ephemeral, m.Mode)
 			}
 			if evicted {
 				fcMust(t, os.Rename(f.template+".offline", f.template))

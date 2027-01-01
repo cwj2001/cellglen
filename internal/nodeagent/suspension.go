@@ -683,11 +683,13 @@ func (a *Agent) proveInstanceAbsent(ctx context.Context, id string) bool {
 	return ok && proof.ProveInstanceAbsent(ctx, id) == nil
 }
 
+type instanceAbsenceSettler interface {
+	ConfirmInstanceAbsent(context.Context, string, string) error
+}
+
 func (a *Agent) confirmInstanceAbsent(ctx context.Context, id string) error {
 	home := a.entityHome(id)
-	if settler, ok := a.engine.(interface {
-		ConfirmInstanceAbsent(context.Context, string, string) error
-	}); ok {
+	if settler, ok := a.engine.(instanceAbsenceSettler); ok {
 		return settler.ConfirmInstanceAbsent(ctx, id, home)
 	}
 	return a.resources.ConfirmAbsent(id, home)
@@ -923,8 +925,14 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 			}
 		}
 		if r.Stage == "remove-intent" {
-			if !a.proveInstanceAbsent(ctx, i.ID) {
-				if !mutate || a.engine.Remove(ctx, i) != nil || !a.proveInstanceAbsent(ctx, i.ID) {
+			_, settlesAbsence := a.engine.(instanceAbsenceSettler)
+			// An uninterrupted capture proceeds directly to removal. Recovery
+			// must still observe first to avoid replaying an already completed Remove.
+			if captureProven && mutate || !a.proveInstanceAbsent(ctx, i.ID) {
+				if !mutate || a.engine.Remove(ctx, i) != nil {
+					return unknown()
+				}
+				if !settlesAbsence && !a.proveInstanceAbsent(ctx, i.ID) {
 					return unknown()
 				}
 			}

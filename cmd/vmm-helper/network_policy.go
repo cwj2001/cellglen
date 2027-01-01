@@ -1315,7 +1315,7 @@ func helperFlagAllowed(verb, name string) bool {
 	case "resume":
 		return name == "id" || name == "slot"
 	case "adopt":
-		return name == "id" || name == "slot" || name == "snapshot"
+		return name == "id" || name == "slot" || name == "snapshot" || name == "ephemeral"
 	default:
 		return false
 	}

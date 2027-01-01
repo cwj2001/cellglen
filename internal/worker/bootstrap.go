@@ -75,8 +75,8 @@ var (
 	}
 	// Retry a lost TCP SYN quickly. A queued vsock CONNECT needs the longer health deadline.
 	firstInitTCPDialTimeout = []time.Duration{
-		50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond,
-		350 * time.Millisecond, 500 * time.Millisecond, time.Second,
+		120 * time.Millisecond, 200 * time.Millisecond, 350 * time.Millisecond,
+		500 * time.Millisecond, time.Second,
 	}
 )
 

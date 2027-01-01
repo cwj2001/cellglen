@@ -850,6 +850,68 @@ type fcDiffScan struct {
 	hotChunks                          []uint64
 	ranges                             []fcLogicalRange
 	mapped                             bool
+	parent                             *fcChunkLayer
+	carry                              func(index int, hot bool) error
+}
+
+// Each hot or cold window has its own forward cursor. Even when a parent
+// contains many chunks in a single hole, seek that hole only once.
+type fcDirtyCursor struct {
+	mem        *fcImage
+	removed    []firecracker.OverlayRange
+	data, hole int64
+}
+
+func (d *fcDirtyCursor) next(pos int64) (int64, int64, error) {
+	var err error
+	if pos >= d.hole {
+		d.data, d.hole, err = fcNextDirtyData(d.mem.File, pos, d.mem.before.Size, d.removed)
+	}
+	return max(pos, d.data), d.hole, err
+}
+
+func (e fcChunkEntry) readPacked(file *os.File) (*[]byte, error) {
+	buf := fcBorrowChunk(int(e.compLen))
+	if _, err := file.ReadAt(*buf, e.fileOffset); err != nil {
+		fcReleaseChunk(buf)
+		return nil, err
+	}
+	return buf, nil
+}
+
+// Reconstruct only the intersecting portion of this entry. A staging read
+// spans both writes and discards: a written page wins even inside a discard,
+// while a discarded hole reads as zero rather than inheriting parent data.
+func (d *fcDirtyCursor) merge(file *os.File, e fcChunkEntry, pos int64, dst []byte) error {
+	if e.kind == fcChunkKindZero {
+		clear(dst)
+	} else {
+		packed, err := e.readPacked(file)
+		if err != nil {
+			return err
+		}
+		job := fcChunkJob{entry: e, data: packed}
+		err = job.unpack()
+		if err == nil {
+			copy(dst, (*job.data)[pos-e.guestOffset:])
+		}
+		fcReleaseChunk(job.data)
+		if err != nil {
+			return err
+		}
+	}
+	end := pos + int64(len(dst))
+	for off := pos; off < end; {
+		data, hole, err := d.next(off)
+		if err != nil || data >= end {
+			return err
+		}
+		if _, err = d.mem.ReadAt(dst[data-pos:min(hole, end)-pos], data); err != nil {
+			return err
+		}
+		off = hole
+	}
+	return nil
 }
 
 // walk compares pages once for both formats. With splitBlocks the entire
@@ -868,7 +930,7 @@ func (s fcDiffScan) walk(ctx context.Context, current, base *fcImage, emit func(
 	hot := fcHotChunks(s.hotChunks, size)
 	for _, idx := range hot {
 		off := int64(idx) * fcDiffChunkSize
-		if err := s.walkRange(ctx, current, base, off, min(size, off+fcDiffChunkSize), emit); err != nil {
+		if err := s.walkRange(ctx, current, base, off, min(size, off+fcDiffChunkSize), true, emit); err != nil {
 			return err
 		}
 	}
@@ -877,21 +939,21 @@ func (s fcDiffScan) walk(ctx context.Context, current, base *fcImage, emit func(
 	for _, idx := range hot {
 		off := int64(idx) * fcDiffChunkSize
 		if pos < off {
-			if err := s.walkRange(ctx, current, base, pos, off, emit); err != nil {
+			if err := s.walkRange(ctx, current, base, pos, off, false, emit); err != nil {
 				return err
 			}
 		}
 		pos = off + fcDiffChunkSize
 	}
 	if pos < size {
-		if err := s.walkRange(ctx, current, base, pos, size, emit); err != nil {
+		if err := s.walkRange(ctx, current, base, pos, size, false, emit); err != nil {
 			return err
 		}
 	}
 	return current.unchanged()
 }
 
-func (s fcDiffScan) walkRange(ctx context.Context, current, base *fcImage, pos, limit int64, emit func(int64, int64, []byte) error) error {
+func (s fcDiffScan) walkRange(ctx context.Context, current, base *fcImage, pos, limit int64, hot bool, emit func(int64, int64, []byte) error) error {
 	size := current.before.Size
 	ranges := s.ranges
 	if !s.dirtyRAM {
@@ -899,6 +961,13 @@ func (s fcDiffScan) walkRange(ctx context.Context, current, base *fcImage, pos, 
 	}
 	if s.mapped && pos != 0 {
 		ranges = ranges[sort.Search(len(ranges), func(i int) bool { return ranges[i].end > pos }):]
+	}
+	dirty := fcDirtyCursor{mem: current, removed: s.removed}
+	var parent []fcChunkEntry
+	var index int
+	if s.parent != nil {
+		parent = s.parent.entries
+		index = sort.Search(len(parent), func(i int) bool { return parent[i].end() > pos })
 	}
 	// Reuse the next base interval across scattered dirty pages. A coarse
 	// SEEK_DATA can cause extra reads, but only a known hole can skip one.
@@ -923,6 +992,7 @@ func (s fcDiffScan) walkRange(ctx context.Context, current, base *fcImage, pos, 
 	}
 	for pos < limit {
 		var data, hole int64
+		var inherited *fcChunkEntry
 		var err error
 		if s.mapped {
 			if len(ranges) == 0 {
@@ -931,9 +1001,37 @@ func (s fcDiffScan) walkRange(ctx context.Context, current, base *fcImage, pos, 
 			data, hole = max(pos, ranges[0].start), ranges[0].end
 			ranges = ranges[1:]
 		} else {
-			data, hole, err = fcNextDirtyData(current.File, pos, size, s.removed)
+			data, hole, err = dirty.next(pos)
 			if err != nil {
 				return err
+			}
+			if index < len(parent) && parent[index].guestOffset < limit {
+				e := &parent[index]
+				if data < e.guestOffset {
+					// Consume only the dirty prefix before the next parent entry.
+					hole = min(hole, e.guestOffset)
+				} else {
+					lo, hi := max(pos, e.guestOffset), min(limit, e.end())
+					index++
+					if data >= hi && e.kind != fcChunkKindZero && hi-lo == fcDiffChunkSize &&
+						e.rawLen == fcDiffChunkSize && lo%fcDiffChunkSize == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						if err := flush(); err != nil {
+							return err
+						}
+						if err := s.carry(index-1, hot); err != nil {
+							return err
+						}
+						pos = hi
+						continue
+					}
+					if data > lo || hole < hi {
+						inherited = e
+					}
+					data, hole = lo, hi
+				}
 			}
 			if base != nil && !s.dirtyRAM {
 				if err = nextBase(pos); err != nil {
@@ -964,7 +1062,12 @@ func (s fcDiffScan) walkRange(ctx context.Context, current, base *fcImage, pos, 
 			}
 			chunk = pos
 			n := min(int64(len(buf)), hole-pos)
-			if _, err = current.ReadAt(buf[:n], pos); err != nil {
+			if inherited != nil {
+				err = dirty.merge(s.parent.file, *inherited, pos, buf[:n])
+			} else {
+				_, err = current.ReadAt(buf[:n], pos)
+			}
+			if err != nil {
 				return err
 			}
 			compare := fcZeroChunk[:n]
@@ -1184,6 +1287,9 @@ type fcChunkJob struct {
 	entry fcChunkEntry
 	data  *[]byte // nil for zero runs
 	done  chan error
+	// For direct carry, decode this borrowed frame into data without
+	// consuming the packed bytes the writer still needs.
+	borrowedFrame *[]byte
 }
 
 type fcSubmitChunk func(fcChunkEntry, *[]byte) error
@@ -1253,6 +1359,9 @@ func fcProcessChunks(ctx context.Context, produce func(fcSubmitChunk) error, wor
 }
 
 func fcCompressChunk(job *fcChunkJob) error {
+	if job.entry.compLen != 0 {
+		return nil // An intact, output-aligned parent chunk is already packed.
+	}
 	enc, _ := fcChunkEncoderPool.Get().(*zstd.Encoder)
 	if enc == nil {
 		var err error
@@ -1291,11 +1400,14 @@ func (job *fcChunkJob) unpack() error {
 				return err
 			}
 		}
-		dst := fcBorrowChunk(int(e.rawLen))
-		raw, err := dec.DecodeAll(*job.data, (*dst)[:0:e.rawLen])
+		frame := job.borrowedFrame
+		if frame == nil {
+			frame = job.data
+			defer fcReleaseChunk(frame)
+			job.data = fcBorrowChunk(int(e.rawLen))
+		}
+		raw, err := dec.DecodeAll(*frame, (*job.data)[:0:e.rawLen])
 		fcChunkDecoderPool.Put(dec)
-		fcReleaseChunk(job.data)
-		job.data = dst
 		if err != nil {
 			return err
 		}
@@ -1309,12 +1421,102 @@ func (job *fcChunkJob) unpack() error {
 	return nil
 }
 
-func encodeChunkedDiffPayload(ctx context.Context, dir string, current, base *fcImage, dirtyRAM bool) (fcHibernationPayload, error) {
-	return fcEncodeMemChunked(ctx, dir, current, base, dirtyRAM, nil)
+// The producer visits hot windows first. Keep only detached raw bytes until
+// the final index and the digest of the synced wire stream are both known.
+type fcChunkWarmup struct {
+	cache     *SharedChunkCache
+	remaining int64
+	chunks    []fcWarmChunk
+	entries   []fcChunkEntry
 }
 
-func fcEncodeMemChunked(ctx context.Context, dir string, current, base *fcImage, dirtyRAM bool, hotChunks []uint64, removed ...firecracker.OverlayRange) (fcHibernationPayload, error) {
+type fcWarmChunk struct {
+	off int64
+	raw []byte
+}
+
+func (w *fcChunkWarmup) keep(off int64, raw []byte) {
+	w.chunks = append(w.chunks, fcWarmChunk{off, raw})
+	w.remaining -= int64(len(raw))
+}
+
+func (w *fcChunkWarmup) retain(off int64, raw []byte) {
+	if int64(len(raw)) <= w.remaining {
+		w.keep(off, bytes.Clone(raw))
+	}
+}
+
+func (w *fcChunkWarmup) publish(sum string) error {
+	if len(w.chunks) == 0 {
+		return nil
+	}
+	var digest [32]byte
+	if _, err := hex.Decode(digest[:], []byte(sum)); err != nil {
+		return err
+	}
+	for _, c := range w.chunks {
+		i := sort.Search(len(w.entries), func(i int) bool { return w.entries[i].guestOffset >= c.off })
+		w.cache.Prepopulate(digest, uint32(i), c.raw)
+	}
+	return nil
+}
+
+// A valid stream digest authenticates the bytes, not their decodability.
+// Verify each carried entry even when no warmup budget remains.
+func (w *fcChunkWarmup) carry(parent *fcChunkLayer, index int, hot bool, submit fcSubmitChunk) error {
+	e := parent.entries[index]
+	packed, err := e.readPacked(parent.file)
+	if err != nil {
+		return err
+	}
+	keep := (hot || e.kind == fcChunkKindRaw) && int64(e.rawLen) <= w.remaining
+	if w.cache != nil && int64(e.rawLen) <= w.cache.maxBytes {
+		key := SharedChunkKey{CompressedSHA256: parent.digest, ChunkIdx: uint32(index)}
+		if raw, ok := w.cache.s3.Get(key); ok {
+			if keep {
+				w.keep(e.guestOffset, raw)
+			}
+			return submit(e, packed)
+		}
+	}
+	job := fcChunkJob{entry: e, data: packed}
+	if e.kind == fcChunkKindZstd {
+		job.borrowedFrame = packed
+		job.data = fcBorrowChunk(int(e.rawLen))
+	}
+	if err := job.unpack(); err != nil {
+		if job.data != packed {
+			fcReleaseChunk(job.data)
+		}
+		fcReleaseChunk(packed)
+		return fmt.Errorf("Firecracker parent chunk at %d: %w", e.guestOffset, err)
+	}
+	if e.kind == fcChunkKindRaw {
+		w.retain(e.guestOffset, *packed)
+	} else if keep {
+		w.keep(e.guestOffset, *job.data)
+	} else {
+		fcReleaseChunk(job.data)
+	}
+	return submit(e, packed)
+}
+
+func encodeChunkedDiffPayload(ctx context.Context, dir string, current, base *fcImage, dirtyRAM bool) (fcHibernationPayload, error) {
+	return fcEncodeMemChunked(ctx, dir, current, base, fcHibernationSource{dirtyRAM: dirtyRAM}, nil)
+}
+
+func fcEncodeMemChunked(ctx context.Context, dir string, current, base *fcImage, s fcHibernationSource, parentImg *fcImage) (fcHibernationPayload, error) {
 	p := fcHibernationPayload{File: "mem.diff.zst"}
+	scan := fcDiffScan{dirtyRAM: s.dirtyRAM, allowFiemap: true, splitBlocks: true, hotChunks: s.hotChunks, removed: s.removed}
+	if parentImg != nil {
+		if err := parentImg.verifySHA256(ctx, s.parent.CompressedBytes, s.parent.CompressedSHA256); err != nil {
+			return p, err
+		}
+		scan.parent = &fcChunkLayer{file: parentImg.File}
+		if err := scan.parent.readIndex(ctx, parentImg, *s.parent, current.before.Size); err != nil {
+			return p, err
+		}
+	}
 	out, err := os.OpenFile(filepath.Join(dir, p.File), os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0600)
 	if err != nil {
 		return p, err
@@ -1327,19 +1529,27 @@ func fcEncodeMemChunked(ctx context.Context, dir string, current, base *fcImage,
 	compressed := newFCAsyncHasher()
 	defer compressed.Close()
 	bw := fcDiffWriter(drop)
-	scan := fcDiffScan{dirtyRAM: dirtyRAM, allowFiemap: true, splitBlocks: true, hotChunks: hotChunks, removed: removed}
-	err = writeFCChunkStream(ctx, io.MultiWriter(bw, compressed), &p, current, base, scan)
+	warm := fcChunkWarmup{cache: s.cache}
+	if s.cache != nil {
+		warm.remaining = min(s.cache.maxBytes, fcUFFDMaxPrefetchBudget)
+	}
+	err = writeFCChunkStream(ctx, io.MultiWriter(bw, compressed), &p, current, base, scan, &warm)
 	if err = errors.Join(err, fcFlushDiffWriter(bw), drop.Finish()); err != nil {
 		return p, err
+	}
+	if parentImg != nil {
+		if err = parentImg.unchanged(); err != nil {
+			return p, err
+		}
 	}
 	if err = out.Sync(); err != nil {
 		return p, err
 	}
 	p.CompressedSHA256 = compressed.SumHex()
-	return p, nil
+	return p, warm.publish(p.CompressedSHA256)
 }
 
-func writeFCChunkStream(ctx context.Context, w io.Writer, p *fcHibernationPayload, current, base *fcImage, scan fcDiffScan) error {
+func writeFCChunkStream(ctx context.Context, w io.Writer, p *fcHibernationPayload, current, base *fcImage, scan fcDiffScan, warm *fcChunkWarmup) error {
 	le := binary.LittleEndian
 	var header [fcChunkHeaderSize]byte
 	copy(header[:], fcChunkStreamMagic)
@@ -1349,6 +1559,9 @@ func writeFCChunkStream(ctx context.Context, w io.Writer, p *fcHibernationPayloa
 		return err
 	}
 	produce := func(submit fcSubmitChunk) error {
+		scan.carry = func(i int, hot bool) error {
+			return warm.carry(scan.parent, i, hot, submit)
+		}
 		return scan.walk(ctx, current, base, func(off, _ int64, data []byte) error {
 			for len(data) != 0 {
 				n := min(fcSparsePageSize, len(data))
@@ -1363,6 +1576,7 @@ func writeFCChunkStream(ctx context.Context, w io.Writer, p *fcHibernationPayloa
 				}
 				var buf *[]byte
 				if !zero {
+					warm.retain(off, data[:n])
 					buf = fcBorrowChunk(n)
 					copy(*buf, data[:n])
 				}
@@ -1402,6 +1616,7 @@ func writeFCChunkStream(ctx context.Context, w io.Writer, p *fcHibernationPayloa
 	if len(scan.hotChunks) != 0 {
 		slices.SortFunc(entries, func(a, b fcChunkEntry) int { return cmp.Compare(a.guestOffset, b.guestOffset) })
 	}
+	warm.entries = entries
 	h := sha256.New()
 	h.Write(header[:])
 	if len(entries) != 0 {
@@ -1619,7 +1834,8 @@ type fcHibernationSource struct {
 	base               *fcVerifiedBase
 	dirtyRAM           bool
 	removed            []firecracker.OverlayRange
-	hotChunks          []uint64 // sealed wake order; affects physical FCSDC1 layout only
+	hotChunks          []uint64 // sealed wake order for physical layout and cache admission
+	cache              *SharedChunkCache
 	parentMemDiffPath  string
 	parent             *fcHibernationPayload
 }
@@ -1628,8 +1844,25 @@ type fcHibernationSource struct {
 // VM's disk is read directly; no raw rootfs copy is needed in the bundle.
 func (s fcHibernationSource) encode(ctx context.Context, dir string) (*fcHibernationMetadata, error) {
 	access := os.O_RDONLY
+	var parentImg *fcImage
 	if s.parentMemDiffPath != "" {
-		access = os.O_RDWR
+		if !s.dirtyRAM || s.base == nil || s.parent == nil || !s.parent.valid("mem.diff.zst", s.base.BaseMemBytes) {
+			return nil, errors.New("invalid Firecracker parent memory source")
+		}
+		image, err := openFCImage(s.parentMemDiffPath, os.O_RDONLY, s.parent.CompressedBytes)
+		if err != nil {
+			return nil, err
+		}
+		chunked, err := fcIsChunkStream(image.File)
+		if err != nil || !chunked {
+			if err = errors.Join(err, image.Close()); err != nil {
+				return nil, err
+			}
+			access = os.O_RDWR // Only FCSDF1 folds into the staging inode.
+		} else {
+			parentImg = image
+			defer parentImg.Close()
+		}
 	}
 	mem, err := openFCImage(filepath.Join(dir, "snapshot.mem"), access, fcDiffMaxLogicalBytes)
 	if err != nil {
@@ -1655,24 +1888,19 @@ func (s fcHibernationSource) encode(ctx context.Context, dir string) (*fcHiberna
 	} else if s.dirtyRAM {
 		return nil, errors.New("Firecracker dirty memory requires a base")
 	}
-	if s.parentMemDiffPath != "" {
-		if !s.dirtyRAM || s.parent == nil || m.MemLogicalBytes != m.BaseMemBytes {
-			return nil, errors.New("invalid Firecracker parent memory source")
-		}
-		if !s.parent.valid("mem.diff.zst", m.MemLogicalBytes) {
-			return nil, errors.New("invalid Firecracker parent memory metadata")
-		}
+	if s.parentMemDiffPath != "" && m.MemLogicalBytes != m.BaseMemBytes {
+		return nil, errors.New("invalid Firecracker parent memory size")
 	}
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
-		if s.parentMemDiffPath != "" {
+		if s.parentMemDiffPath != "" && parentImg == nil {
 			if err := mergeFCParent(ctx, s.parentMemDiffPath, *s.parent, mem, s.removed); err != nil {
 				return err
 			}
 		}
 		var err error
 		if m.Mode == fcHibernationModeDiff {
-			m.MemPayload, err = fcEncodeMemChunked(ctx, dir, mem, baseMem, s.dirtyRAM, s.hotChunks, s.removed...)
+			m.MemPayload, err = fcEncodeMemChunked(ctx, dir, mem, baseMem, s, parentImg)
 		} else {
 			m.MemPayload, err = encodeFCPayload(dir, "mem.full.zst", func(w io.Writer, p *fcHibernationPayload) error {
 				return encodeDiffFile(ctx, w, p, mem, nil, false)

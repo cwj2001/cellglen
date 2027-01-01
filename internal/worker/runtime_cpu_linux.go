@@ -27,6 +27,7 @@ const (
 	runtimeCPUReadLimit     = 64 << 10
 	runtimeCPURetireTimeout = 2 * time.Second
 	runtimeCPURetirePoll    = 5 * time.Millisecond
+	maxCPUBurstUS           = 60_000_000
 )
 
 // RuntimeCPURoot retains an operator-created, exclusively delegated cgroup-v2
@@ -295,6 +296,9 @@ func (r *RuntimeCPURun) configure() error {
 	if err = runtimeCPUWriteAt(r.child, "cpu.max", max); err != nil {
 		return err
 	}
+	if err = runtimeCPUConfigureBurst(r.child, spec.Limit.QuotaUS, runtimeCPUWriteAt); err != nil {
+		return err
+	}
 	r.startupBoosted = spec.StartupWeight > spec.Weight
 	if err = runtimeCPUWriteAt(r.child, "cpu.weight", strconv.FormatUint(r.effectiveWeight(), 10)); err != nil {
 		return err
@@ -304,6 +308,17 @@ func (r *RuntimeCPURun) configure() error {
 	}
 	r.receipt.Configured = true
 	return nil
+}
+
+func runtimeCPUConfigureBurst(dir *os.File, quotaUS uint64, write func(*os.File, string, string) error) error {
+	if quotaUS == 0 {
+		return nil
+	}
+	err := write(dir, "cpu.max.burst", strconv.FormatUint(min(quotaUS, maxCPUBurstUS), 10))
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EOPNOTSUPP) {
+		return nil // Older kernels need not expose or implement this control.
+	}
+	return err
 }
 
 // effectiveWeight is called under mu or before publishing a new run.
@@ -449,6 +464,79 @@ func runtimeCPUCommandAttr(original *syscall.SysProcAttr, fd int) (syscall.SysPr
 	attr.UseCgroupFD = true
 	attr.CgroupFD = fd
 	return attr, nil
+}
+
+const errRuntimeCPUThreadOutside = nativeProofMismatch("native accepted run thread is outside its exact original runtimeCPU child")
+
+// VerifyThreadMembership proves exact membership in the configured original
+// child. The caller must separately bracket the proof with PID birth checks.
+func (r *RuntimeCPURun) VerifyThreadMembership(pid uint32) error {
+	return r.verifyThreadMembership(pid, processCgroup)
+}
+
+func (r *RuntimeCPURun) verifyThreadMembership(pid uint32, readCgroup func(string) (string, error)) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.receipt.Configured || !r.hasDirectoryCustody() {
+		return nativeProofMismatch("native run has no Configured original runtimeCPU child")
+	}
+	if err := r.verifyConfiguration(); err != nil {
+		return err
+	}
+	pidText := strconv.FormatUint(uint64(pid), 10)
+	path, err := readCgroup(pidText)
+	if err != nil {
+		return err
+	}
+	if err := r.verifyMembershipDirectory(path); err != nil {
+		return err
+	}
+
+	// Read from the pinned child so a replacement pathname can never supply
+	// positive thread evidence even if it appears only during the read.
+	threads, err := runtimeCPUOpenControl(r.child, "cgroup.threads", unix.O_RDONLY)
+	if err != nil {
+		return fmt.Errorf("cannot read assigned cgroup thread membership: %w", err)
+	}
+	defer threads.Close()
+	members, err := runtimeCPUReadBoundedBytes(threads, runtimeCPUReadLimit)
+	if err != nil {
+		return fmt.Errorf("cannot read assigned cgroup thread membership: %w", err)
+	}
+	member, err := cgroupThreadsContain(members, pid)
+	if err != nil {
+		return err
+	}
+	if !member {
+		return errRuntimeCPUThreadOutside
+	}
+	after, err := readCgroup(pidText)
+	if err != nil {
+		return err
+	}
+	if after != path {
+		return nativeProofMismatch("native accepted run cgroup changed during original membership proof")
+	}
+	if err := r.verifyMembershipDirectory(after); err != nil {
+		return err
+	}
+	return r.verifyConfiguration()
+}
+
+func (r *RuntimeCPURun) verifyMembershipDirectory(path string) error {
+	dir, err := runtimeCPUOpenDirectory(path)
+	if err != nil {
+		return err
+	}
+	identity, err := runtimeCPUIdentity(dir)
+	closeErr := dir.Close()
+	if err != nil || closeErr != nil {
+		return errors.Join(err, closeErr)
+	}
+	if identity != r.receipt.Child {
+		return nativeProofMismatch("native accepted run is outside its exact original runtimeCPU child")
+	}
+	return nil
 }
 
 // Status returns no partial-success observation on identity/configuration/read
@@ -953,48 +1041,54 @@ func runtimeCPUHasField(value, field string) bool {
 	return false
 }
 
+func runtimeCPUOpenControl(dir *os.File, name string, access int) (*os.File, error) {
+	fd, err := unix.Openat(int(dir.Fd()), name, access|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err = unix.Fstat(fd, &st); err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		unix.Close(fd)
+		return nil, errors.New("runtime CPU control is not a regular file")
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
 func runtimeCPUReadAt(dir *os.File, name string) (string, error) {
-	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	file, err := runtimeCPUOpenControl(dir, name, unix.O_RDONLY)
 	if err != nil {
 		return "", err
 	}
-	file := os.NewFile(uintptr(fd), name)
 	defer file.Close()
-	var st unix.Stat_t
-	if err = unix.Fstat(fd, &st); err != nil {
-		return "", err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return "", errors.New("runtime CPU control is not a regular file")
-	}
 	return runtimeCPUReadBounded(file, runtimeCPUReadLimit)
 }
 
 func runtimeCPUReadBounded(reader io.Reader, limit int64) (string, error) {
+	data, err := runtimeCPUReadBoundedBytes(reader, limit)
+	return string(data), err
+}
+
+func runtimeCPUReadBoundedBytes(reader io.Reader, limit int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if int64(len(data)) > limit {
-		return "", errors.New("runtime CPU observation exceeds read bound")
+		return nil, errors.New("runtime CPU observation exceeds read bound")
 	}
-	return string(data), nil
+	return data, nil
 }
 
 func runtimeCPUWriteAt(dir *os.File, name, value string) error {
-	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	file, err := runtimeCPUOpenControl(dir, name, unix.O_WRONLY)
 	if err != nil {
 		return err
 	}
-	file := os.NewFile(uintptr(fd), name)
 	defer file.Close()
-	var st unix.Stat_t
-	if err = unix.Fstat(fd, &st); err != nil {
-		return err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return errors.New("runtime CPU control is not a regular file")
-	}
 	n, err := io.WriteString(file, value)
 	if err == nil && n != len(value) {
 		err = io.ErrShortWrite

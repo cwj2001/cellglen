@@ -178,12 +178,15 @@ printf '%s\n' "$@" >> "$TEST_ADOPT_LOG"
 	for _, tc := range []struct {
 		snapshotType string
 		syncFiles    bool
+		ephemeral    bool
 		create       func(*Driver, context.Context, string, string) error
 	}{
-		{"Full", true, (*Driver).CreateSnapshot},
-		{"Diff", false, (*Driver).CreateDiffSnapshot},
+		{"Full", true, false, (*Driver).CreateSnapshot},
+		{"Diff", false, false, (*Driver).CreateDiffSnapshot},
+		{"Full", true, true, (*Driver).CreateEphemeralSnapshot},
+		{"Diff", false, true, (*Driver).CreateEphemeralDiffSnapshot},
 	} {
-		t.Run(tc.snapshotType, func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/ephemeral=%t", tc.snapshotType, tc.ephemeral), func(t *testing.T) {
 			dir := t.TempDir()
 			created := filepath.Join(dir, "snapshot-created")
 			adoptLog := filepath.Join(dir, "adopt.log")
@@ -234,6 +237,9 @@ printf '%s\n' "$@" >> "$TEST_ADOPT_LOG"
 				t.Fatal(err)
 			}
 			want := "adopt\n--id\n" + id + "\n--snapshot\n" + snapshot + "\n"
+			if tc.ephemeral {
+				want += "--ephemeral\n"
+			}
 			if string(got) != want {
 				t.Fatalf("helper args = %q, want %q", got, want)
 			}

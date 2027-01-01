@@ -11,11 +11,13 @@ import (
 
 // Linux uapi/linux/fiemap.h. Only plain extents have comparable addresses.
 const (
-	fsIocFiemap        = uintptr(0xc020660b)
-	fiemapFlagSync     = uint32(0x00000001)
-	fiemapExtentLast   = uint32(0x00000001)
-	fiemapExtentShared = uint32(0x00002000)
-	fiemapAllowedFlags = fiemapExtentLast | fiemapExtentShared
+	fsIocFiemap          = uintptr(0xc020660b)
+	fiemapFlagSync       = uint32(0x00000001)
+	fiemapExtentLast     = uint32(0x00000001)
+	fiemapExtentUnknown  = uint32(0x00000002)
+	fiemapExtentDelalloc = uint32(0x00000004)
+	fiemapExtentShared   = uint32(0x00002000)
+	fiemapAllowedFlags   = fiemapExtentLast | fiemapExtentShared
 )
 
 type fiemapExtent struct {
@@ -37,7 +39,7 @@ type fiemapRequest struct {
 
 type fcLogicalRange struct{ start, end int64 }
 
-func fcReadFiemap(ctx context.Context, file *os.File, size int64) ([]fiemapExtent, bool) {
+func fcReadFiemap(ctx context.Context, file *os.File, size int64, flags uint32) ([]fiemapExtent, bool) {
 	var req fiemapRequest
 	var extents []fiemapExtent
 	limit := uint64(size)
@@ -47,7 +49,7 @@ func fcReadFiemap(ctx context.Context, file *os.File, size int64) ([]fiemapExten
 		}
 		req.fiemapHeader = fiemapHeader{Start: start, Length: limit - start, ExtentCount: uint32(len(req.Extents))}
 		if start == 0 {
-			req.Flags = fiemapFlagSync
+			req.Flags = flags
 		}
 		_, _, errno := unix.Syscall(unix.SYS_IOCTL, file.Fd(), fsIocFiemap, uintptr(unsafe.Pointer(&req)))
 		runtime.KeepAlive(file)
@@ -140,13 +142,28 @@ func fcDiffRangesFromExtents(cur, base []fiemapExtent, size int64) []fcLogicalRa
 }
 
 func fcFiemapDiffRanges(ctx context.Context, current, base *os.File, size int64) ([]fcLogicalRange, bool) {
-	cur, ok := fcReadFiemap(ctx, current, size)
+	return fcFiemapDiffRangesWith(ctx, current, base, size, fcReadFiemap)
+}
+
+func fcFiemapDiffRangesWith(ctx context.Context, current, base *os.File, size int64, read func(context.Context, *os.File, int64, uint32) ([]fiemapExtent, bool)) ([]fcLogicalRange, bool) {
+	cur, ok := read(ctx, current, size, fiemapFlagSync)
 	if !ok {
 		return nil, false
 	}
-	other, ok := fcReadFiemap(ctx, base, size)
+	// The read-only base normally has stable allocation. Discard the entire
+	// observation if any batch still has pending or unknown physical mappings.
+	other, ok := read(ctx, base, size, 0)
 	if !ok {
 		return nil, false
+	}
+	for _, e := range other {
+		if e.Flags&(fiemapExtentDelalloc|fiemapExtentUnknown) != 0 {
+			other, ok = read(ctx, base, size, fiemapFlagSync)
+			if !ok {
+				return nil, false
+			}
+			break
+		}
 	}
 	return fcDiffRangesFromExtents(cur, other, size), true
 }

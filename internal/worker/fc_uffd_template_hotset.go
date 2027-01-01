@@ -61,26 +61,39 @@ func (c *fcTemplateHotCache) openAt(path string, now time.Time) (firecracker.UFF
 	if err != nil {
 		return nil, err
 	}
-	stamp, ok := fcStampFromStat(&image.before)
-	var e *fcTemplateHotEntry
-	var learn bool
-	var base *firecracker.SparseFileUFFDBacking
-	if ok && fcStampSettled(stamp, now) {
-		e, learn = c.acquire(stamp)
-		// Concurrent first restores share the scan without blocking other stamps.
-		e.indexOnce.Do(func() {
-			base, e.indexErr = firecracker.NewSparseFileUFFDBacking(image.File, stamp.size, true)
-			if e.indexErr == nil {
-				e.boundaries = base.Boundaries()
-			}
-		})
-		err = e.indexErr
-		if base == nil && err == nil {
-			base = firecracker.NewSparseFileUFFDBackingWithBoundaries(image.File, stamp.size, true, e.boundaries)
+	backing, err := c.openHotSet(image, now)
+	if backing == nil && err == nil {
+		backing, err = firecracker.NewSparseFileUFFDBacking(image.File, image.before.Size, true)
+		if err == nil {
+			err = image.unchanged()
 		}
-	} else {
-		base, err = firecracker.NewSparseFileUFFDBacking(image.File, image.before.Size, true)
 	}
+	if err != nil {
+		return nil, errors.Join(err, image.Close())
+	}
+	return backing, nil
+}
+
+// openHotSet consumes image only when it returns a backing. An ineligible
+// image falls back to the caller's preferred cold backing.
+func (c *fcTemplateHotCache) openHotSet(image *fcImage, now time.Time) (firecracker.UFFDBacking, error) {
+	if c.maxBytes < fcDiffChunkSize {
+		return nil, nil
+	}
+	stamp, ok := fcStampFromStat(&image.before)
+	if !ok || !fcStampSettled(stamp, now) {
+		return nil, nil
+	}
+	e, learn := c.acquire(stamp)
+	var base *firecracker.SparseFileUFFDBacking
+	// Concurrent first restores share the scan without blocking other stamps.
+	e.indexOnce.Do(func() {
+		base, e.indexErr = firecracker.NewSparseFileUFFDBacking(image.File, stamp.size, true)
+		if e.indexErr == nil {
+			e.boundaries = base.Boundaries()
+		}
+	})
+	err := e.indexErr
 	if err == nil {
 		err = image.unchanged()
 	}
@@ -90,10 +103,10 @@ func (c *fcTemplateHotCache) openAt(path string, now time.Time) (firecracker.UFF
 			c.releaseLearner(e)
 			c.mu.Unlock()
 		}
-		return nil, errors.Join(err, image.Close())
+		return nil, err
 	}
-	if e == nil {
-		return base, nil
+	if base == nil {
+		base = firecracker.NewSparseFileUFFDBackingWithBoundaries(image.File, stamp.size, true, e.boundaries)
 	}
 	if learn {
 		return &fcTemplateLearner{SparseFileUFFDBacking: base, image: image, cache: c, entry: e}, nil

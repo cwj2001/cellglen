@@ -22,6 +22,13 @@ const (
 
 var fcNodeSharedChunks = NewSharedChunkCache(fcDefaultSharedChunkCacheBytes)
 
+func (f *Firecracker) sharedChunkCache() *SharedChunkCache {
+	if f.SharedChunkCache != nil {
+		return f.SharedChunkCache
+	}
+	return fcNodeSharedChunks
+}
+
 // SharedChunkKey identifies a verified stream and an entry in its guest-sorted
 // index. Multiple dirty runs can occupy the same 64 KiB window.
 type SharedChunkKey struct {
@@ -66,6 +73,19 @@ func (c *SharedChunkCache) Evictions() uint64 { return c.s3.Evictions() }
 
 func (c *SharedChunkCache) shard(key SharedChunkKey) *fcSharedShard {
 	return &c.shards[(uint32(key.CompressedSHA256[0])^key.ChunkIdx)&(fcSharedChunkShards-1)]
+}
+
+// Prepopulate transfers immutable, verified raw bytes from a completed encode.
+// These are demand-ready, not speculative prefetches.
+func (c *SharedChunkCache) Prepopulate(digest [32]byte, chunkIdx uint32, raw []byte) {
+	if len(raw) == 0 || int64(len(raw)) > c.maxBytes {
+		return
+	}
+	key := SharedChunkKey{CompressedSHA256: digest, ChunkIdx: chunkIdx}
+	s := c.shard(key)
+	s.mu.Lock()
+	c.s3.addWithPrefetch(key, raw, &atomic.Bool{})
+	s.mu.Unlock()
 }
 
 // tryGet borrows immutable resident bytes without joining or starting a flight.

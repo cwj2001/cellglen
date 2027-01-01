@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -335,10 +336,29 @@ func TestHelperFlagsCannotBecomeAlternateGrantPaths(t *testing.T) {
 		{"net-plan", "id", true}, {"net-plan", "slot", true}, {"net-audit", "group", false},
 		{"spawn", "group", true}, {"adopt", "snapshot", true}, {"list", "id", false},
 		{"spawn", "uffd", true}, {"spawn", "uffd-sock", false}, {"boot", "uffd", false}, {"adopt", "uffd", false},
+		{"adopt", "ephemeral", true}, {"adopt", "--ephemeral", false},
+		{"spawn", "ephemeral", false}, {"net-up", "ephemeral", false}, {"list", "ephemeral", false},
 		{"unknown", "id", false},
 	} {
 		if helperFlagAllowed(tc.verb, tc.name) != tc.allowed {
 			t.Fatalf("unexpected flag permission: %+v", tc)
+		}
+	}
+}
+
+func TestEphemeralFlagIsScopedToAdopt(t *testing.T) {
+	h := new(authority)
+	for _, tc := range []struct {
+		verb, flag, want string
+	}{
+		{"adopt", "--ephemeral", "invalid id"},
+		{"adopt", "--ephemeral=false", "invalid id"},
+		{"spawn", "--ephemeral", "flag not supported by helper verb"},
+		{"net-up", "--ephemeral=false", "flag not supported by helper verb"},
+	} {
+		err := h.dispatchVerb(context.Background(), 0, tc.verb, []string{tc.flag}, nil, io.Discard)
+		if err == nil || err.Error() != tc.want {
+			t.Errorf("%s %s: got %v, want %q", tc.verb, tc.flag, err, tc.want)
 		}
 	}
 }

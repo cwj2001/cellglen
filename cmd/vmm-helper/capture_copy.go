@@ -42,13 +42,25 @@ func captureBudget(stamps [2]captureStamp, limit int64) error {
 
 type captureCopySpec struct {
 	UID, GID int
-	Checked  captureStamp
+	// Each stamp describes one consecutive source/target FD pair, starting at FD 4.
+	Checked []captureStamp
 }
+
+type captureCopyPair struct {
+	source, target *os.File
+	checked        captureStamp
+}
+
+type captureCopyFunc func(peerGID int, pairs []captureCopyPair) error
 
 // The parent transfers the empty inode to nodeUID before any write. The child
 // also drops all UIDs/groups and capabilities: root CAP_SYS_RESOURCE must not
 // bypass the node's quota when reflinking or allocating data blocks.
-func (h *authority) copyCaptureContents(peerGID int, source, target *os.File, checked captureStamp) error {
+func (h *authority) copyCaptureContents(peerGID int, pairs []captureCopyPair) error {
+	var checked [2]captureStamp
+	if len(pairs) < 1 || len(pairs) > len(checked) {
+		return errors.New("invalid internal capture copy request")
+	}
 	parent, child, err := requestSocket()
 	if err != nil {
 		return err
@@ -60,12 +72,17 @@ func (h *authority) copyCaptureContents(peerGID int, source, target *os.File, ch
 		return err
 	}
 	cmd := exec.Command(executable, "capture-copy")
-	cmd.ExtraFiles = []*os.File{child, source, target}
+	cmd.ExtraFiles = make([]*os.File, 1, 1+2*len(pairs))
+	cmd.ExtraFiles[0] = child
+	for i, pair := range pairs {
+		cmd.ExtraFiles = append(cmd.ExtraFiles, pair.source, pair.target)
+		checked[i] = pair.checked
+	}
 	cmd.Stderr = &captureCopyErrors{}
 	if err = cmd.Start(); err != nil {
 		return err
 	}
-	spec := captureCopySpec{UID: h.config.NodeUID, GID: peerGID, Checked: checked}
+	spec := captureCopySpec{UID: h.config.NodeUID, GID: peerGID, Checked: checked[:len(pairs)]}
 	if err = json.NewEncoder(parent).Encode(spec); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
@@ -76,10 +93,6 @@ func (h *authority) copyCaptureContents(peerGID int, source, target *os.File, ch
 		return fmt.Errorf("capture copy: %w: %s", err, cmd.Stderr.(*captureCopyErrors).message)
 	}
 	return nil
-}
-
-func copyCaptureContents(source, target *os.File, checked captureStamp) error {
-	return current.copyCaptureContents(current.gid, source, target, checked)
 }
 
 // Only fixed diagnostic text is returned; do not accumulate arbitrary output
@@ -99,10 +112,15 @@ func (b *captureCopyErrors) Write(p []byte) (int, error) {
 }
 
 func runCaptureCopy(s captureCopySpec) error {
-	runtime.LockOSThread()
-	if s.UID <= 0 || s.GID <= 0 || s.Checked.Size < 0 {
+	if s.UID <= 0 || s.GID <= 0 || len(s.Checked) < 1 || len(s.Checked) > 2 {
 		return errors.New("invalid internal capture copy request")
 	}
+	for _, checked := range s.Checked {
+		if checked.Size < 0 {
+			return errors.New("invalid internal capture copy request")
+		}
+	}
+	runtime.LockOSThread()
 	if err := syscall.Setgroups([]int{}); err != nil {
 		return err
 	}
@@ -115,31 +133,48 @@ func runCaptureCopy(s captureCopySpec) error {
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return err
 	}
-	source := os.NewFile(4, "capture-source")
-	defer source.Close()
-	target := os.NewFile(5, "capture-target")
-	defer target.Close()
-	if err := captureUnchanged(source, s.Checked); err != nil {
+	var pairs [2]captureCopyPair
+	for i, checked := range s.Checked {
+		source := os.NewFile(uintptr(4+2*i), "capture-source")
+		defer source.Close()
+		target := os.NewFile(uintptr(5+2*i), "capture-target")
+		defer target.Close()
+		pairs[i] = captureCopyPair{source: source, target: target, checked: checked}
+	}
+	return copyCaptureFiles(pairs[:len(s.Checked)])
+}
+
+func copyCaptureFiles(pairs []captureCopyPair) error {
+	for _, pair := range pairs {
+		if err := copyCaptureFile(pair.source, pair.target, pair.checked); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copyCaptureFile(source, target *os.File, checked captureStamp) error {
+	if err := captureUnchanged(source, checked); err != nil {
 		return err
 	}
-	if s.Checked.Size > 0 {
+	if checked.Size > 0 {
 		// A zero FICLONERANGE length means "to EOF", so never issue one for an
 		// empty file. Every nonempty clone has an explicit, checked upper bound.
-		err := unix.IoctlFileCloneRange(int(target.Fd()), &unix.FileCloneRange{Src_fd: int64(source.Fd()), Src_length: uint64(s.Checked.Size)})
+		err := unix.IoctlFileCloneRange(int(target.Fd()), &unix.FileCloneRange{Src_fd: int64(source.Fd()), Src_length: uint64(checked.Size)})
 		if err != nil {
 			switch err {
 			case unix.EXDEV, unix.EOPNOTSUPP, unix.ENOTTY, unix.EINVAL:
-				err = copyCaptureExtents(source, target, s.Checked.Size)
+				err = copyCaptureExtents(source, target, checked.Size)
 			}
 			if err != nil {
 				return err
 			}
 		}
 	}
-	if err := target.Truncate(s.Checked.Size); err != nil {
+	if err := target.Truncate(checked.Size); err != nil {
 		return err
 	}
-	return captureUnchanged(source, s.Checked)
+	return captureUnchanged(source, checked)
 }
 
 func copyCaptureExtents(source, target *os.File, size int64) error {

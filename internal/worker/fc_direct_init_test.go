@@ -124,17 +124,21 @@ func TestPristineDirectInitOneShot(t *testing.T) {
 }
 
 func TestFirstInitDialBoundedByStartup(t *testing.T) {
-	const startup = 370 * time.Millisecond
 	for _, tc := range []struct {
 		name, addr string
+		startup    time.Duration
 		wantStarts []time.Duration
 	}{
-		{"TCP", "guest:49983", []time.Duration{0, 52 * time.Millisecond, 156 * time.Millisecond, 364 * time.Millisecond}},
-		{"Vsock", "sbx.vsock:49983", []time.Duration{0, 352 * time.Millisecond}},
+		{"TCP", "guest:49983", 370 * time.Millisecond, []time.Duration{0, 122 * time.Millisecond, 326 * time.Millisecond}},
+		{"TCP full backoff", "guest:49983", 3300 * time.Millisecond, []time.Duration{
+			0, 122 * time.Millisecond, 326 * time.Millisecond, 684 * time.Millisecond,
+			1199 * time.Millisecond, 2224 * time.Millisecond, 3249 * time.Millisecond,
+		}},
+		{"Vsock", "sbx.vsock:49983", 370 * time.Millisecond, []time.Duration{0, 352 * time.Millisecond}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(t.Context(), startup)
+				ctx, cancel := context.WithTimeout(t.Context(), tc.startup)
 				defer cancel()
 				start := time.Now()
 				var starts []time.Duration
@@ -144,10 +148,39 @@ func TestFirstInitDialBoundedByStartup(t *testing.T) {
 					return nil, ctx.Err()
 				})
 				_, err := dial(t.Context(), "tcp", tc.addr)
-				if !errors.Is(err, context.DeadlineExceeded) || !slices.Equal(starts, tc.wantStarts) || time.Since(start) != startup {
+				if !errors.Is(err, context.DeadlineExceeded) || !slices.Equal(starts, tc.wantStarts) || time.Since(start) != tc.startup {
 					t.Fatalf("dial starts=%v want=%v elapsed=%s err=%v", starts, tc.wantStarts, time.Since(start), err)
 				}
 			})
 		})
 	}
+}
+
+func TestFirstInitDialTCPAllowsSlowSYNWithoutRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, peer := net.Pipe()
+		defer client.Close()
+		defer peer.Close()
+		startup, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		calls := 0
+		dial := firstInitDial(startup, func(ctx context.Context, _, _ string) (net.Conn, error) {
+			calls++
+			if calls != 1 {
+				return nil, syscall.ECONNREFUSED
+			}
+			select {
+			case <-time.After(110 * time.Millisecond):
+				return client, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+		if conn, err := dial(t.Context(), "tcp", "guest:49983"); err != nil || conn != client || calls != 1 {
+			t.Fatalf("first connection lost its SYN: calls=%d conn=%v err=%v", calls, conn, err)
+		}
+		if _, err := dial(t.Context(), "tcp", "guest:49983"); !errors.Is(err, syscall.ECONNREFUSED) || calls != 2 {
+			t.Fatalf("subsequent connection retried: calls=%d err=%v", calls, err)
+		}
+	})
 }

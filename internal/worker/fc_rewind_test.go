@@ -41,6 +41,9 @@ func TestFCStepRewindPreservesIdentityAndEarlierDirtyPages(t *testing.T) {
 	d.setPage(1, 0x21)
 	_, _, err := f.CaptureStepInPlace(ctx, i, "first-step")
 	fcMust(t, err)
+	if !d.ephemeral || d.lastType != "Full" {
+		t.Fatalf("step staging: API=%s ephemeral=%t", d.lastType, d.ephemeral)
+	}
 	d.setPage(3, 0x42)
 	fcPut(t, disk, 3<<20, []byte("second step"))
 	wantDisk, wantRAM := fcBytes(t, disk), bytes.Clone(d.ram)
@@ -529,8 +532,8 @@ type fcStepCaptureFailure struct {
 	cancel context.CancelFunc
 }
 
-func (d fcStepCaptureFailure) CreateSnapshot(ctx context.Context, id, dir string) error {
-	if err := d.fcCycleDriver.CreateSnapshot(ctx, id, dir); err != nil {
+func (d fcStepCaptureFailure) CreateEphemeralSnapshot(ctx context.Context, id, dir string) error {
+	if err := d.fcCycleDriver.CreateEphemeralSnapshot(ctx, id, dir); err != nil {
 		return err
 	}
 	d.cancel()

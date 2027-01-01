@@ -184,6 +184,10 @@ func cgroupHasThread(group string, tid uint32) (bool, error) {
 	if err != nil {
 		return false, errors.New("cannot read assigned cgroup thread membership")
 	}
+	return cgroupThreadsContain(members, tid)
+}
+
+func cgroupThreadsContain(members []byte, tid uint32) (bool, error) {
 	var buffer [10]byte
 	expected := strconv.AppendUint(buffer[:0], uint64(tid), 10)
 	found := false
@@ -559,11 +563,6 @@ func (r *linuxResourceReader) validateRun(id RunIdentity, executable string, own
 	}
 	if afterStart != beforeStart {
 		return proof, nativeProofMismatch("native accepted run changed during identity validation")
-	}
-	if owned != nil && !membershipCached {
-		if err := runtimeCPUValidateMembership(owned, id); err != nil {
-			return proof, err
-		}
 	}
 	return executableIdentity{device: actual.Dev, inode: actual.Ino}, nil
 }

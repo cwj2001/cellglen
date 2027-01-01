@@ -33,8 +33,11 @@ func (d *fcAbsentDriver) Resume(context.Context, string) error {
 func (d *fcAbsentDriver) CreateSnapshot(context.Context, string, string) error {
 	return errors.New("unexpected CreateSnapshot")
 }
-func (d *fcAbsentDriver) CreateDiffSnapshot(context.Context, string, string) error {
-	return errors.New("unexpected CreateDiffSnapshot")
+func (d *fcAbsentDriver) CreateEphemeralSnapshot(context.Context, string, string) error {
+	return errors.New("unexpected CreateEphemeralSnapshot")
+}
+func (d *fcAbsentDriver) CreateEphemeralDiffSnapshot(context.Context, string, string) error {
+	return errors.New("unexpected CreateEphemeralDiffSnapshot")
 }
 func (d *fcAbsentDriver) State(context.Context, string) (string, error) {
 	return "", errors.New("unexpected State")

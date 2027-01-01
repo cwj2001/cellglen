@@ -543,6 +543,180 @@ func TestRuntimeCPUModuleConfigureExactReadbackAndEffectErrorCustody(t *testing.
 	}
 }
 
+func TestRuntimeCPUConfigureBurst(t *testing.T) {
+	for _, tc := range []struct {
+		name, quota, parent, want string
+		quotaUS, parentUS         uint64
+	}{
+		{"quota", "50000 100000\n", "200000 100000\n", "50000", 50000, 200000},
+		{"cap", "100000000 100000\n", "120000000 100000\n", "60000000", 100000000, 120000000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run, root, child := runtimeCPUTestObservation(t)
+			run.receipt.Spec.Limit.QuotaUS = tc.quotaUS
+			run.receipt.ParentLimit.QuotaUS = tc.parentUS
+			runtimeCPUTestWrite(t, root, "cpu.max", tc.parent)
+			runtimeCPUTestWrite(t, child, "cpu.max", tc.quota)
+			runtimeCPUTestWrite(t, child, "cpu.max.burst", "0\n")
+			fcMust(t, run.configure())
+			if got, err := runtimeCPUReadAt(run.child, "cpu.max.burst"); err != nil || got != tc.want {
+				t.Fatalf("cpu.max.burst = %q, want %q, err=%v", got, tc.want, err)
+			}
+		})
+	}
+	t.Run("absent control is not created", func(t *testing.T) {
+		run, _, child := runtimeCPUTestObservation(t)
+		fcMust(t, run.configure())
+		if _, err := os.Lstat(filepath.Join(child, "cpu.max.burst")); !errors.Is(err, os.ErrNotExist) || !run.Receipt().Configured {
+			t.Fatalf("absent optional control changed or blocked configuration: %v", err)
+		}
+	})
+	t.Run("unsupported write", func(t *testing.T) {
+		run, _, _ := runtimeCPUTestObservation(t)
+		err := runtimeCPUConfigureBurst(run.child, 50000, func(dir *os.File, name, value string) error {
+			if dir != run.child || name != "cpu.max.burst" || value != "50000" {
+				t.Fatalf("unexpected burst write: dir=%v control=%q value=%q", dir, name, value)
+			}
+			return &os.PathError{Op: "write", Path: name, Err: unix.EOPNOTSUPP}
+		})
+		fcMust(t, err)
+		if err := runtimeCPUConfigureBurst(run.child, 0, func(*os.File, string, string) error {
+			t.Fatal("zero quota attempted a burst write")
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestRuntimeCPUConfigureBurstFailsClosed(t *testing.T) {
+	for _, kind := range []string{"symlink", "fifo", "directory"} {
+		t.Run(kind, func(t *testing.T) {
+			run, _, child := runtimeCPUTestObservation(t)
+			control := filepath.Join(child, "cpu.max.burst")
+			foreignDir := t.TempDir()
+			foreign := filepath.Join(foreignDir, "sentinel")
+			runtimeCPUTestWrite(t, foreignDir, "sentinel", "unchanged")
+			switch kind {
+			case "symlink":
+				fcMust(t, os.Symlink(foreign, control))
+			case "fifo":
+				fcMust(t, unix.Mkfifo(control, 0600))
+				// With a reader open, the nonblocking writer reaches the
+				// regular-file check rather than failing open with ENXIO.
+				fd, err := unix.Open(control, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+				fcMust(t, err)
+				defer unix.Close(fd)
+			case "directory":
+				fcMust(t, os.Mkdir(control, 0700))
+			}
+			runtimeCPUTestWrite(t, child, "cpu.max", "40000 100000\n")
+			runtimeCPUTestWrite(t, child, "cpu.weight", "777\n")
+			err := run.configure()
+			if err == nil || run.Receipt().Configured {
+				t.Fatalf("unsafe burst control accepted: err=%v receipt=%+v", err, run.Receipt())
+			}
+			if kind == "symlink" && !errors.Is(err, unix.ELOOP) ||
+				kind == "fifo" && !strings.Contains(err.Error(), "not a regular file") ||
+				kind == "directory" && !errors.Is(err, unix.EISDIR) {
+				t.Fatalf("wrong error for %s: %v", kind, err)
+			}
+			max, err := runtimeCPUReadAt(run.child, "cpu.max")
+			fcMust(t, err)
+			weight, err := runtimeCPUReadAt(run.child, "cpu.weight")
+			fcMust(t, err)
+			data, err := os.ReadFile(foreign)
+			fcMust(t, err)
+			if max != "50000 100000\n" || weight != "777\n" || string(data) != "unchanged" {
+				t.Fatalf("burst failure violated write ordering or custody: max=%q weight=%q foreign=%q", max, weight, data)
+			}
+		})
+	}
+}
+
+func TestRuntimeCPUVerifyThreadMembership(t *testing.T) {
+	const pid = 4242
+	tail := strings.Repeat("1\n", (runtimeCPUReadLimit-8)/2)
+	for _, tc := range []struct {
+		name, threads string
+		change        func(t *testing.T, root, child string, call int) (string, error)
+		want          string
+	}{
+		{name: "without status files", threads: "41\n4242\n"},
+		{name: "exact read limit", threads: "4242\n41\n" + tail},
+		{name: "one byte over limit despite early match", threads: "4242\n411\n" + tail, want: "exceeds read bound"},
+		{name: "missing thread", threads: "42420\n", want: errRuntimeCPUThreadOutside.Error()},
+		{name: "truncated thread list", threads: "4242\n3", want: "incomplete assigned cgroup thread membership"},
+		{name: "descendant", threads: "4242\n", want: "outside its exact original runtimeCPU child",
+			change: func(t *testing.T, _, child string, _ int) (string, error) {
+				sub := filepath.Join(child, "descendant")
+				fcMust(t, os.Mkdir(sub, 0700))
+				runtimeCPUTestWrite(t, sub, "cgroup.threads", "4242\n")
+				return sub, nil
+			}},
+		{name: "migration during proof", threads: "4242\n", want: "cgroup changed during original membership proof",
+			change: func(_ *testing.T, root, child string, call int) (string, error) {
+				if call == 2 {
+					return root, nil
+				}
+				return child, nil
+			}},
+		{name: "same path replaced during proof", threads: "4242\n", want: "outside its exact original runtimeCPU child",
+			change: func(t *testing.T, _, child string, call int) (string, error) {
+				if call == 2 {
+					fcMust(t, os.Rename(child, child+"-old"))
+					fcMust(t, os.Mkdir(child, 0700))
+					runtimeCPUTestWrite(t, child, "cgroup.threads", "4242\n")
+				}
+				return child, nil
+			}},
+		{name: "configuration drift during proof", threads: "4242\n", want: errRuntimeCPUWeightMismatch.Error(),
+			change: func(t *testing.T, _, child string, call int) (string, error) {
+				if call == 2 {
+					runtimeCPUTestWrite(t, child, "cpu.weight", "777\n")
+				}
+				return child, nil
+			}},
+		{name: "exit during proof", threads: "4242\n", want: errNativeProcessExited.Error(),
+			change: func(_ *testing.T, _, child string, call int) (string, error) {
+				if call == 2 {
+					return "", errNativeProcessExited
+				}
+				return child, nil
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run, root, child := runtimeCPUTestObservation(t)
+			for _, name := range []string{"cpu.stat", "cgroup.procs", "cgroup.events"} {
+				fcMust(t, os.Remove(filepath.Join(child, name)))
+			}
+			runtimeCPUTestWrite(t, child, "cgroup.threads", tc.threads)
+			calls := 0
+			err := run.verifyThreadMembership(pid, func(pidText string) (string, error) {
+				if pidText != "4242" {
+					t.Fatalf("proc read for wrong PID %s", pidText)
+				}
+				if run.mu.TryLock() {
+					run.mu.Unlock()
+					t.Fatal("read process membership without the custody lock")
+				}
+				calls++
+				if tc.change != nil {
+					return tc.change(t, root, child, calls)
+				}
+				return child, nil
+			})
+			if tc.want == "" {
+				if err != nil || calls != 2 {
+					t.Fatalf("original thread not proven without statistics: cgroup reads=%d err=%v", calls, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("thread proof err=%v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestRuntimeCPUModuleRunRetainsIndependentRootDescriptor(t *testing.T) {
 	root, path, id := runtimeCPUTestRoot(t)
 	run, err := runtimeCPUCreate(root, path, id, RuntimeCPULimit{QuotaUS: 200000, PeriodUS: 100000}, runtimeCPUTestSpec())

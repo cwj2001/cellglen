@@ -331,7 +331,7 @@ Set `worker.memBackend` in the execution configuration. A nonblank `CELLGLEN_FC_
 | `file` (default) | Prefer for idle density on Rocky Linux 9 / Linux `< 6.4`. It shares clean template pages; the [500-VM baseline](../operations/benchmarks.md#memory-backend-selection) measured **10.02 MiB/VM** idle Firecracker PSS. |
 | `uffd` | Prefer for create bursts, lazy diff-hibernation restore, or S3 range restore. The same baseline measured **30.59 MiB/VM** idle Firecracker PSS. Requires kernel-mode `userfaultfd` for the jailed VMM and a live pager. |
 | `auto` | Selects UFFD when available; falls back to `file` before dispatch if `userfaultfd` is unavailable or denied. Choose an explicit backend when planning around the idle-memory trade-off. |
-| `hybrid` | Probes UFFD like `auto`, but uses it only for remote range restores and eligible diff overlays. Local templates and raw snapshots use `file`. |
+| `hybrid` | Uses UFFD for raw snapshot restores and forks, remote range restores, and eligible diff overlays when supported. Template creates and local compact full restores use `file`. Falls back to `file` if UFFD is unavailable or denied. |
 
 Linux `>= 6.4` exposes KSM `PR_SET_MEMORY_MERGE`. Set `CELLGLEN_VMM_JAILER_MEMORY_MERGE=1` on `vmm-helper` (the helper service in daemon mode) to opt in when the host has KSM; Linux `>= 6.7` preserves the jailer's setting across `execve`. This does not guarantee lower PSS.
 

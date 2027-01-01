@@ -57,6 +57,10 @@ func newEmptyNetNS() (*os.File, error) {
 	return ns, err
 }
 
+func jailLauncherCount(procs int) int {
+	return min(16, max(min(4, procs), procs/2))
+}
+
 func (ns *jailNamespaces) init() error {
 	if canShareEmptyNet() {
 		var err error
@@ -69,7 +73,7 @@ func (ns *jailNamespaces) init() error {
 	// existing mount namespace would require granting CAP_SYS_CHROOT.
 	ns.launch = make(chan func())
 	ready := make(chan error)
-	for range min(4, runtime.GOMAXPROCS(0)) {
+	for range jailLauncherCount(runtime.GOMAXPROCS(0)) {
 		go func() {
 			runtime.LockOSThread()
 			err := prepareJailMounts()

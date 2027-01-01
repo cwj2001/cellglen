@@ -357,11 +357,11 @@ func (b *fcChunkPager) evictOldest() {
 }
 
 func (b *fcChunkPager) loadChunk(file *os.File, e fcChunkEntry) (*[]byte, error) {
-	job := fcChunkJob{entry: e, data: fcBorrowChunk(int(e.compLen))}
-	if _, err := file.ReadAt(*job.data, e.fileOffset); err != nil {
-		fcReleaseChunk(job.data)
+	packed, err := e.readPacked(file)
+	if err != nil {
 		return nil, err
 	}
+	job := fcChunkJob{entry: e, data: packed}
 	b.stats.compressedBytes.Add(uint64(e.compLen))
 	if err := job.unpack(); err != nil {
 		fcReleaseChunk(job.data)
@@ -701,12 +701,28 @@ func (o *fcUFFDOverlay) close() {
 // Admission already opened and verified <snapshots>/<BaseSnapshotID>/snapshot.mem.
 // Duplicate that exact inode, not a fresh pathname lookup. The startup scope
 // closes its copy while the handler keeps its own until the VM goes away.
-func (base *fcVerifiedBase) pinMem() (firecracker.UFFDBacking, error) {
+func (base *fcVerifiedBase) pinMem(hotset bool) (firecracker.UFFDBacking, error) {
+	if hotset {
+		return base.pinMemAt(&fcNodeTemplateHotSets, time.Now())
+	}
+	return base.pinMemAt(nil, time.Time{})
+}
+
+func (base *fcVerifiedBase) pinMemAt(cache *fcTemplateHotCache, now time.Time) (firecracker.UFFDBacking, error) {
 	fd, err := unix.FcntlInt(base.mem.Fd(), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
 	file := os.NewFile(uintptr(fd), base.mem.Name())
+	if cache != nil {
+		b, err := cache.openHotSet(&fcImage{File: file, before: base.mem.before}, now)
+		if err != nil {
+			return nil, errors.Join(err, file.Close())
+		}
+		if b != nil {
+			return b, nil
+		}
+	}
 	b, err := firecracker.NewSparseFileUFFDBacking(file, base.mem.before.Size, true)
 	if err != nil {
 		return nil, errors.Join(err, file.Close())
@@ -714,8 +730,8 @@ func (base *fcVerifiedBase) pinMem() (firecracker.UFFDBacking, error) {
 	return fcAsyncMemBacking{b}, nil
 }
 
-func (o *fcUFFDOverlay) pinLayers(ctx context.Context, vmDir string, cache *SharedChunkCache) (_ firecracker.UFFDBacking, err error) {
-	pinned, err := o.base.pinMem()
+func (o *fcUFFDOverlay) pinLayers(ctx context.Context, vmDir string, cache *SharedChunkCache, hotset bool) (_ firecracker.UFFDBacking, err error) {
+	pinned, err := o.base.pinMem(hotset)
 	if err != nil {
 		return nil, err
 	}
@@ -750,12 +766,10 @@ func (o *fcUFFDOverlay) pinLayers(ctx context.Context, vmDir string, cache *Shar
 }
 
 func (f *Firecracker) pinMemOverlay(ctx context.Context, vmDir string, overlay *fcUFFDOverlay) (backing firecracker.UFFDBacking, err error) {
-	cache := f.SharedChunkCache
-	if cache == nil {
-		cache = fcNodeSharedChunks
-	}
+	cache := f.sharedChunkCache()
+	hotset := f.w != nil && f.w.config.uffdHotsetEnabled()
 	if len(overlay.ancestors) != 0 {
-		return overlay.pinLayers(ctx, vmDir, cache)
+		return overlay.pinLayers(ctx, vmDir, cache, hotset)
 	}
 	p, size := overlay.meta.MemPayload, overlay.meta.MemLogicalBytes
 	base, src := overlay.base, overlay.chunks
@@ -791,7 +805,7 @@ func (f *Firecracker) pinMemOverlay(ctx context.Context, vmDir string, overlay *
 			err = errors.Join(err, os.Remove(parent.Name()))
 		}
 	}()
-	pinned, err := base.pinMem()
+	pinned, err := base.pinMem(hotset)
 	if err != nil {
 		return nil, err
 	}
