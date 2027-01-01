@@ -1025,7 +1025,9 @@ func runtimeCPUProcessCount(value string) (int, error) {
 	fields := strings.Fields(value)
 	for _, field := range fields {
 		pid, err := runtimeCPUUint(field)
-		if err != nil || pid == 0 || pid > math.MaxInt32 {
+		// from_kpid_munged can report 0 between release_task and cgroup_exit
+		// or for an unmapped PID namespace. That entry still counts as occupied.
+		if err != nil || (pid == 0 && field != "0") || pid > math.MaxInt32 {
 			return 0, errors.New("invalid runtime CPU cgroup.procs")
 		}
 	}
