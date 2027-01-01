@@ -1,0 +1,135 @@
+cmd/vmm-helper/authority.go
+  s_7f3f3767669d1e::t_65f80f270bf5b1 464,485-486
+cmd/vmm-helper/daemon_hardening_test.go
+  s_261dd8967ad929::t_f7ebfb3f320b05 125
+cmd/vmm-helper/daemon_test.go
+  s_964b8060c25a49::t_e4858aab2631d7 202-398,516
+cmd/vmm-helper/first_execution.go
+  s_7f3f3767669d1e::t_331942c618c8f0 107-116,141,302,321-329,336-337,340-343,375-377,381-384,388-395,397,413-418,440-441,447-466,471-477,483-484,494-506,524-531,598-607,610,614,617-639,641
+cmd/vmm-helper/main.go
+  s_7f3f3767669d1e::t_0dea19e083ca8a 83,92-95,99,641-643,743-745,840-844,865
+cmd/vmm-helper/network_claim.go
+  s_7f3f3767669d1e::t_7c78902be29c9c 1-151
+cmd/vmm-helper/network_claim_test.go
+  s_7f3f3767669d1e::t_41f4b0d6c32f2b 1-640
+cmd/vmm-helper/network_policy.go
+  s_7f3f3767669d1e::t_0405120be29d11 321-324,326-327,333-339,341-349,356,1287,1289,1293,1296,1298-1302,1304-1317,1320-1325,1329,1333-1334,1348
+cmd/vmm-helper/network_policy_test.go
+  s_261dd8967ad929::t_7c62ff6fa89aed 336-337
+cmd/vmm-helper/nft_namespace.go
+  s_261dd8967ad929::t_4424dff86ce923 45-57
+cmd/vmm-helper/nft_netlink_test.go
+  s_261dd8967ad929::t_7a07996f56c4a5 795,848-862
+cmd/vmm-helper/standby_test.go
+  s_964b8060c25a49::t_26e502639a2930 49-55,98,134-135,146,177-181
+deploy/helm/cellglen/templates/_helpers.tpl
+  s_261dd8967ad929::t_e98455b0b786de 750-766
+deploy/helm/cellglen/values.schema.json
+  s_261dd8967ad929::t_ede31bc6234d48 1354-1396
+deploy/helm/cellglen/values.yaml
+  s_261dd8967ad929::t_07d2ec45041614 817-823
+docs/reference/configuration.md
+  s_7f3f3767669d1e::t_80ab09b1fce2bc 197,208-213,217-218
+docs/reference/limits.md
+  s_7f3f3767669d1e::t_7c056e73872f01 7-9
+internal/deploymentcheck/helm_chart_test.go
+  s_964b8060c25a49::t_e73adfec9a7804 132-134,309-344
+internal/nodeagent/egress_audit.go
+  s_7f3f3767669d1e::t_bfaec769cfc0e3 4,79,296-302,356-357,394,401,403,412-413,457,476,529,533,578,762
+internal/nodeagent/egress_audit_test.go
+  s_7f3f3767669d1e::t_24db6418b6f3ff 116-129,208,244,253,255,260,268,271-272,284-297,305-307,314-315,318,324,339-350,357,379-397,431-433,439,486-545,659,663-666,717,754-757
+internal/nodeagent/egress_dns.go
+  s_7f3f3767669d1e::t_fc955c7dd812f5 4,28,523-529,653,657
+internal/nodeagent/egress_dns_audit_test.go
+  s_7f3f3767669d1e::t_4f624ec8af3ce1 26-27,47-50,94-98,144
+internal/nodeagent/fencing_test.go
+  s_7f3f3767669d1e::t_24d83e9313583a 230,234-235,266-271
+internal/nodeagent/standby_claim.go
+  s_261dd8967ad929::t_bcd6601fc336cc 15-17,22-29,43-45,48,77
+internal/nodeagent/standby_pool.go
+  s_261dd8967ad929::t_cf3e9e22508997 32-36,101-105,355-362,371,384-387,389-391,394,401
+internal/nodeagent/standby_pool_test.go
+  s_a187ed119c8d9a::t_3b323b35437876 6,316,335,340-341,344-527
+internal/nodeagent/wire.go
+  s_7f3f3767669d1e::t_fa865cf620bdbf 410
+internal/vmm/firecracker/audit.go
+  s_261dd8967ad929::t_8e410c1c08da19 6,126-128,267-268,270-275,280,300,314,373,402
+internal/vmm/firecracker/audit_daemon_test.go
+  s_261dd8967ad929::t_e7ba4a27696299 111,139,151,190,248,267-342,367,385
+internal/vmm/firecracker/audit_errors_test.go
+  s_261dd8967ad929::t_9fbd97f8a2641a 33
+internal/vmm/firecracker/audit_nflog_test.go
+  s_261dd8967ad929::t_fbf7d1400660e5 49,51-52,74,85,117,193,221,235
+internal/vmm/firecracker/daemon_client.go
+  s_261dd8967ad929::t_36272a2ec18a6b 264-276,344-351,353,355
+internal/vmm/firecracker/first_execution.go
+  s_261dd8967ad929::t_9d413ff5c057b1 41-42,44-46,51-61,74,83-95
+internal/vmm/firecracker/network_client.go
+  s_261dd8967ad929::t_276c168d89e7a5 9,22-28,33,137,147-150,168-169
+internal/vmm/firecracker/network_limit.go
+  s_7f3f3767669d1e::t_6cc327de9feaa5 67-70
+internal/vmm/firecracker/network_limit_test.go
+  s_7f3f3767669d1e::t_8aefab8b4f92f5 6,120-189
+internal/vmm/firecracker/standby_test.go
+  s_7f3f3767669d1e::t_7c5bd5cc45e4a8 5,8,10,17-19,34-43,55-61,67-78,93-108,114-118,122-125,127-130,140-146,152,160-165,245,262-264,270,284,289-290,294-325,329-333,336-600
+internal/worker/fc_engine.go
+  s_261dd8967ad929::t_427a8c9e6b4f0e 700,2191-2195,2232
+internal/worker/fc_standby.go
+  s_7f3f3767669d1e::t_1dc8ec7867ef78 14,39,47,49-63,82,204,210,221-243,332,377-378,434-437,444,459-480,484-485,488,613,623,625-627,631
+internal/worker/fc_standby_linux_test.go
+  s_261dd8967ad929::t_376d460021255d 42,44,47,74-77,86-89,101-114,126-128,157-170,212-216,247,540
+internal/worker/native_identity.go
+  s_261dd8967ad929::t_9ee732abd81655 330-334
+internal/worker/native_identity_test.go
+  s_261dd8967ad929::t_2018ee6a971534 8-9,11-12,47-75
+internal/worker/native_recovery.go
+  s_7f3f3767669d1e::t_b92f1bff5de1a7 268-272,277,279-280,282-288
+internal/worker/native_takeover.go
+  s_261dd8967ad929::t_e6407fd16e2a99 7,439-440,453
+internal/worker/resources.go
+  s_7f3f3767669d1e::t_86c7e7a00a1fed 55,843,845,1898,1945-1948,1973-1978,1992,1994,2002,2016-2047,2053
+internal/worker/runtime_cpu_resources.go
+  s_7f3f3767669d1e::t_24ea1bd2aec657 1020-1024
+validation/test_helm_chart.py
+  s_964b8060c25a49::t_2129cffd883956 292-346
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6030e226b0f17c521f0384e66b37c4558c70a18d",
+  "prompts": {},
+  "sessions": {
+    "s_261dd8967ad929": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "0338415a-ac51-44e8-9d27-04477dac9c4f",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_7f3f3767669d1e": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "a100de4b-febf-4d6a-b7c1-b4d7319d826e",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_964b8060c25a49": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "1bd00e2b-bd14-468f-9067-af12b4786dbb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a187ed119c8d9a": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2d241-60eb-756b-a5fa-1e64e249f133",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
