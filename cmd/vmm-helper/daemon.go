@@ -482,10 +482,26 @@ func (d *daemonServer) rejectBusyConn(conn *net.UnixConn) {
 	_ = conn.CloseWrite()
 }
 
+func pollImmediateWith(fds []unix.PollFd, poll func([]unix.PollFd, int) (int, error)) (int, error) {
+	for {
+		n, err := poll(fds, 0)
+		if err != unix.EINTR {
+			return n, err
+		}
+		for i := range fds {
+			fds[i].Revents = 0
+		}
+	}
+}
+
 // Only the daemon supplies the authenticated net-up peer connection.
 type netUpPeerConnKey struct{}
 
 func checkNetUpPeer(ctx context.Context, out io.Writer) error {
+	return checkNetUpPeerWith(ctx, out, unix.Poll)
+}
+
+func checkNetUpPeerWith(ctx context.Context, out io.Writer, poll func([]unix.PollFd, int) (int, error)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -514,7 +530,7 @@ func checkNetUpPeer(ctx context.Context, out io.Writer) error {
 	var pollErr error
 	if err := raw.Control(func(fd uintptr) {
 		fds := [1]unix.PollFd{{Fd: int32(fd)}}
-		_, pollErr = unix.Poll(fds[:], 0)
+		_, pollErr = pollImmediateWith(fds[:], poll)
 		revents = fds[0].Revents
 	}); err != nil {
 		return fmt.Errorf("check net-up peer: %w", err)

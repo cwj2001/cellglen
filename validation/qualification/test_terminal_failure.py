@@ -108,7 +108,17 @@ class TerminalFailure(unittest.TestCase):
             st = os.fstat(fd)
             self.assertEqual((st.st_dev, st.st_ino), (receipt["Child"]["Device"], receipt["Child"]["Inode"]))
             pinned = Path(f"/proc/self/fd/{fd}")
-            self.assertEqual((pinned / "cgroup.procs").read_text().split(), [str(pid)])
+            procs = (pinned / "cgroup.procs").read_text().split()
+            self.assertIn(str(pid), procs)
+            # KVM can place per-VM kernel workers in the VMM's leaf cgroup.
+            for extra in procs:
+                if extra == str(pid):
+                    continue
+                worker = Path("/proc") / extra
+                self.assertTrue((worker / "comm").read_text().startswith("kvm-"), extra)
+                self.assertEqual(len((worker / "cmdline").read_bytes()), 0, extra)
+                self.assertFalse(any(line.startswith("VmRSS:") for line in
+                                     (worker / "status").read_text().splitlines()), extra)
             self.assertFalse(any(child.is_dir() for child in pinned.iterdir()))
             (pinned / "memory.max").write_text("1\n")
         finally:
