@@ -1,0 +1,73 @@
+cmd/vmm-helper/jail_namespaces.go
+  s_261dd8967ad929::t_b8315191cf176c 60-63,76
+cmd/vmm-helper/jailer_test.go
+  s_261dd8967ad929::t_07cadc7cf1788c 23-33
+cmd/vmm-helper/network_policy.go
+  s_261dd8967ad929::t_513272970a0909 1318
+cmd/vmm-helper/network_policy_test.go
+  s_261dd8967ad929::t_07d0f134399827 4,339-340,349-365
+internal/nodeagent/suspension.go
+  s_261dd8967ad929::t_31c1bec52aa593 686-689,692,928-935
+internal/nodeagent/suspension_absence_test.go
+  s_261dd8967ad929::t_5bcd4475e14373 7,15-19,21-70,75,78,85-86,95,105-113,115,127-167,170,175-176,195,203
+internal/vmm/firecracker/driver.go
+  s_261dd8967ad929::t_31462a77d684f7 677,683,686-697,713-717
+internal/vmm/firecracker/driver_test.go
+  s_261dd8967ad929::t_cf7b66646c9daa 181,184-187,189,240-242
+internal/worker/bootstrap.go
+  s_261dd8967ad929::t_3fc0e48e64531f 78-79
+internal/worker/fc_diff_snapshot_test.go
+  s_410fb0b8827d69::t_c7f6aaac7268f4 420-471,710-723,733-735,1266,1333-1337,1340,1342,1346,1495-1496,1708-1710,1722-1723
+internal/worker/fc_direct_init_test.go
+  s_261dd8967ad929::t_a2cc57252f538d 129,132-137,141,151,158-186
+internal/worker/fc_rewind_test.go
+  s_261dd8967ad929::t_9dce0ded1d7904 44-46,535-536
+internal/worker/fc_sharedfs_test.go
+  s_261dd8967ad929::t_9dd2d515504846 470-471
+internal/worker/fc_startup_test.go
+  s_261dd8967ad929::t_aed699409d5db7 36-40
+internal/worker/fc_suspension.go
+  s_261dd8967ad929::t_0388464dc785b7 420-423,441,443
+internal/worker/fc_suspension_test.go
+  s_261dd8967ad929::t_9902c36a9684e2 327,329-334
+internal/worker/fc_uffd_hybrid_linux_test.go
+  s_261dd8967ad929::t_b553e61c341572 106-107,110,126,137,141
+internal/worker/fc_uffd_linux.go
+  s_261dd8967ad929::t_140bd60bdba3ff 360-361,364,704-711,717-725,733-734,769-770,772,808
+internal/worker/fc_uffd_prefetch.go
+  s_261dd8967ad929::t_060ff13aca73e8 141-146
+internal/worker/fc_uffd_shared_cache.go
+  s_261dd8967ad929::t_c7a2b4cfffeb50 25-31,78-90
+internal/worker/fc_uffd_shared_cache_test.go
+  s_261dd8967ad929::t_5e94e2bfe00ddd 22-45
+internal/worker/resources_linux.go
+  s_261dd8967ad929::t_d6dd289361e0bb 187-190
+internal/worker/runtime_cpu_recovery_linux_test.go
+  s_261dd8967ad929::t_32f6b4518930b2 119-141
+internal/worker/runtime_cpu_resources_linux.go
+  s_261dd8967ad929::t_4b6195535c35c0 192-194
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "616a84a78c49aeb83ed1ae60cab9f9a2068e1a9b",
+  "prompts": {},
+  "sessions": {
+    "s_261dd8967ad929": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "0338415a-ac51-44e8-9d27-04477dac9c4f",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_410fb0b8827d69": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "f4ec80f0-93c4-4236-bc6b-b371697ac489",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
