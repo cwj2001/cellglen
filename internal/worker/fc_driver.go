@@ -53,12 +53,6 @@ func (d fcDriverAdapter) RestoreWithUFFD(ctx context.Context, id string, s fcSna
 	r, err := d.Driver.RestoreWithUFFD(ctx, id, s, disk, n.driverNetwork(), firecracker.Placement{Name: p.Name}, uffdSock)
 	return fcRun(r), err
 }
-func (d fcDriverAdapter) CreateSnapshot(ctx context.Context, id, dest string) error {
-	return d.Driver.CreateSnapshot(ctx, id, dest)
-}
-func (d fcDriverAdapter) CreateDiffSnapshot(ctx context.Context, id, dest string) error {
-	return d.Driver.CreateDiffSnapshot(ctx, id, dest)
-}
 func (d fcDriverAdapter) Alive(id string) (fcRun, bool, error) {
 	r, ok, e := d.Driver.Alive(id)
 	return fcRun(r), ok, e

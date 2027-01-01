@@ -343,8 +343,10 @@ topology are not hot-reloaded: plan their migration and roll pods explicitly.
   `nodeAgent.resources.limits.memory: null` on dedicated hosts to omit the limit;
   check namespace defaults, ancestor limits and actual headroom. Drain before
   resizing a persisted pool. `nodeAgent.worker.memBackend` selects `auto`, `file`,
-  `uffd` or `hybrid`. Hybrid uses UFFD only for remote ranges and eligible diff
-  overlays, falling back to `file` when UFFD is unavailable.
+  `uffd` or `hybrid`. On capable hosts, hybrid uses UFFD for raw snapshot
+  restores and forks, remote range restores, and eligible diff overlays.
+  Template creates and local compact full restores use `file`. Hybrid falls
+  back to `file` when UFFD is unavailable or denied.
   `uffdHotset: false` disables startup hotsets (enabled by default); it also
   works in `controller.workerProfile`.
   The execution worker's `helperSocket` follows `nodeAgent.vmmHelper.socketPath`.

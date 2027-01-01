@@ -116,6 +116,29 @@ func TestRuntimeCPURecoveryExactOriginalReceiptNoWrites(t *testing.T) {
 	}
 }
 
+func TestRuntimeCPURecoveryAcceptsLegacyBurstControl(t *testing.T) {
+	for _, state := range []string{"absent", "zero"} {
+		t.Run(state, func(t *testing.T) {
+			root, receipt, child := runtimeCPURecoveryTestFixture(t)
+			if state == "zero" {
+				runtimeCPUTestWrite(t, child, "cpu.max.burst", "0\n")
+				old := time.Unix(1000000000, 0)
+				path := filepath.Join(child, "cpu.max.burst")
+				fcMust(t, os.Chtimes(path, old, old))
+			}
+			before := runtimeCPURecoverySnapshot(t, root.path)
+			run, err := root.RecoverRun(receipt)
+			fcMust(t, err)
+			defer run.Close()
+			_, err = run.Status()
+			fcMust(t, err)
+			if after := runtimeCPURecoverySnapshot(t, root.path); !reflect.DeepEqual(before, after) {
+				t.Fatal("recovering or observing a v0.9.7 run changed its controls")
+			}
+		})
+	}
+}
+
 func TestRuntimeCPURecoverRunNeverWritesStartupWeight(t *testing.T) {
 	root, receipt, child := runtimeCPURecoveryTestFixture(t)
 	receipt.Spec.StartupWeight = 400

@@ -20,6 +20,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestJailLauncherCount(t *testing.T) {
+	for _, tc := range []struct{ procs, want int }{
+		{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 4}, {7, 4}, {8, 4}, {9, 4},
+		{10, 5}, {11, 5}, {30, 15}, {31, 15}, {32, 16}, {33, 16}, {128, 16},
+	} {
+		if got := jailLauncherCount(tc.procs); got != tc.want {
+			t.Errorf("GOMAXPROCS=%d: launchers=%d, want %d", tc.procs, got, tc.want)
+		}
+	}
+}
+
 func TestJailerStat(t *testing.T) {
 	dir := unix.Stat_t{Mode: unix.S_IFDIR | 0755}
 	file := unix.Stat_t{Mode: unix.S_IFREG | 0755}

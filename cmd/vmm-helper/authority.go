@@ -73,6 +73,8 @@ type authority struct {
 	// unprivileged unit tests of the daemon/slotIndex layer.
 	slotFileCheck func(*os.File, bool) error
 
+	closeCapture func(*os.File) error // nil uses File.Close; tests inject delayed writeback errors
+
 	// Always root:root in the helper. Unprivileged socket tests use their
 	// own credentials to exercise the same inode checks and handoff.
 	bootOwner  bootSocketOwner

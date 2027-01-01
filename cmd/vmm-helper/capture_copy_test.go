@@ -15,6 +15,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestCaptureCopyRejectsInvalidPairCounts(t *testing.T) {
+	for _, count := range []int{0, 3} {
+		err := new(authority).copyCaptureContents(os.Getegid(), make([]captureCopyPair, count))
+		if err == nil || !strings.Contains(err.Error(), "invalid internal capture copy request") {
+			t.Fatalf("%d pairs reached capture-copy dispatch: %v", count, err)
+		}
+	}
+}
+
 func TestCaptureBudgetCountsBothFiles(t *testing.T) {
 	const limit = 1 << 20
 	for _, sizes := range [][2]int64{{limit + 1, 0}, {700 << 10, 500 << 10}, {-1, 0}} {
@@ -386,8 +395,12 @@ func TestCaptureCopyBoundsMutationAndOwnership(t *testing.T) {
 						if e != nil {
 							t.Fatal(e)
 						}
-						uid := current.config.NodeUID
-						nodeCredentials = strings.Contains(string(status), fmt.Sprintf("Uid:\t%d\t%d\t%d\t%d", uid, uid, uid, uid)) && strings.Contains(string(status), "CapEff:\t0000000000000000") && strings.Contains(string(status), "CapPrm:\t0000000000000000")
+						uid, gid := current.config.NodeUID, current.gid
+						nodeCredentials = strings.Contains(string(status), fmt.Sprintf("Uid:\t%d\t%d\t%d\t%d", uid, uid, uid, uid)) &&
+							strings.Contains(string(status), fmt.Sprintf("Gid:\t%d\t%d\t%d\t%d", gid, gid, gid, gid)) &&
+							strings.Contains(string(status), "CapEff:\t0000000000000000") &&
+							strings.Contains(string(status), "CapPrm:\t0000000000000000") &&
+							strings.Contains(string(status), "NoNewPrivs:\t1")
 						if change == "growth" {
 							if _, e = writer.WriteAt(bytes.Repeat([]byte{0x42}, int(size)), size); e != nil {
 								t.Fatal(e)
@@ -451,7 +464,7 @@ func TestCaptureCopyBoundsMutationAndOwnership(t *testing.T) {
 				t.Error("mid-copy temporary inode was not node-owned")
 			}
 			if !nodeCredentials {
-				t.Error("data allocation ran with root credentials or effective capabilities")
+				t.Error("data allocation did not run under the expected unprivileged credentials")
 			}
 			if maxSize > size || maxBlocks > size {
 				t.Fatalf("copier exceeded checked byte span: logical=%d allocated=%d limit=%d", maxSize, maxBlocks, size)

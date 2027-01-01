@@ -85,55 +85,77 @@ func (h *authority) copiedCaptureExists(dest *os.File, name string, want capture
 	return true, nil
 }
 
-// Deliver only a checked capture into a node-owned temporary inode. All data
-// allocation runs without root credentials; the root process only validates
-// and publishes the completed file under the pinned Home directory.
-func (h *authority) copyCapture(peerGID int, source, dest *os.File, name string, checked captureStamp, record func(captureFile) error) error {
-	limit, err := h.config.CaptureLimitBytes()
-	if err != nil {
+// All data allocation runs without root credentials, into node-owned temporary
+// inodes. A single child copies exactly the files still pending publication.
+func (h *authority) prepareCaptureCopies(peerGID int, dest *os.File, pairs []captureCopyPair, copyContents captureCopyFunc) error {
+	for i := range pairs {
+		pair := &pairs[i]
+		if err := captureUnchanged(pair.source, pair.checked); err != nil {
+			return err
+		}
+		tmp, err := os.CreateTemp(fdPath(int(dest.Fd())), ".vmm-capture-")
+		if err != nil {
+			return err
+		}
+		pair.target = tmp
+		if err = tmp.Chown(h.config.NodeUID, peerGID); err != nil {
+			return err
+		}
+	}
+	return copyContents(peerGID, pairs)
+}
+
+func discardCaptureCopies(dest *os.File, pairs []captureCopyPair) {
+	for _, pair := range pairs {
+		if pair.target != nil {
+			_ = unix.Unlinkat(int(dest.Fd()), filepath.Base(pair.target.Name()), 0)
+			pair.target.Close()
+		}
+	}
+}
+
+func (h *authority) publishCapture(dest *os.File, name string, pair *captureCopyPair, ephemeral bool, record func(captureFile) error) error {
+	if err := captureUnchanged(pair.source, pair.checked); err != nil {
 		return err
 	}
-	if checked.Size < 0 || checked.Size > limit {
-		return errors.New("capture exceeds configured maxCaptureMiB")
-	}
-	if err = captureUnchanged(source, checked); err != nil {
+	tmp := pair.target
+	if err := tmp.Chmod(firecracker.RestoreInputMode); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(fdPath(int(dest.Fd())), ".vmm-capture-")
-	if err != nil {
-		return err
-	}
-	tmpName := filepath.Base(tmp.Name())
-	defer tmp.Close()
-	defer unix.Unlinkat(int(dest.Fd()), tmpName, 0)
-	if err = tmp.Chown(h.config.NodeUID, peerGID); err != nil {
-		return err
-	}
-	if err = h.copyCaptureContents(peerGID, source, tmp, checked); err != nil {
-		return err
-	}
-	if err = captureUnchanged(source, checked); err != nil {
-		return err
-	}
-	if err = tmp.Chmod(firecracker.RestoreInputMode); err != nil {
-		return err
-	}
-	if err = tmp.Sync(); err != nil {
-		return err
+	if !ephemeral {
+		if err := tmp.Sync(); err != nil {
+			return err
+		}
 	}
 	st, err := statFile(tmp)
 	if err != nil {
 		return err
 	}
-	if st.Size != checked.Size {
+	if st.Size != pair.checked.Size {
 		return errors.New("copied capture has unexpected size")
 	}
-	identity := captureFile{Device: uint64(st.Dev), Inode: st.Ino, Size: checked.Size}
-	if err = record(identity); err != nil {
+	// Pin the exact inode through publication without keeping the writer
+	// open. A failed writer close must leave no proof that replay can accept.
+	pin, err := unix.Open(fdPath(int(tmp.Fd())), unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil {
 		return err
 	}
-	if err = unix.Renameat2(int(dest.Fd()), tmpName, int(dest.Fd()), name, unix.RENAME_NOREPLACE); err != nil {
-		return err
+	defer unix.Close(pin)
+	identity := captureFile{Device: uint64(st.Dev), Inode: st.Ino, Size: pair.checked.Size}
+	tmpName := filepath.Base(tmp.Name())
+	closeCapture := h.closeCapture
+	if closeCapture == nil {
+		closeCapture = (*os.File).Close
+	}
+	pair.target = nil // We now own cleanup, including a failed close.
+	if err = closeCapture(tmp); err == nil {
+		err = record(identity)
+	}
+	if err == nil {
+		err = unix.Renameat2(int(dest.Fd()), tmpName, int(dest.Fd()), name, unix.RENAME_NOREPLACE)
+	}
+	if err != nil {
+		return errors.Join(err, unix.Unlinkat(int(dest.Fd()), tmpName, 0))
 	}
 	ok, err := h.copiedCaptureExists(dest, name, identity)
 	if err != nil {
@@ -142,7 +164,10 @@ func (h *authority) copyCapture(peerGID int, source, dest *os.File, name string,
 	if !ok {
 		return errors.New("published capture disappeared")
 	}
-	return dest.Sync()
+	if !ephemeral {
+		return dest.Sync()
+	}
+	return nil
 }
 
 func copiedCaptureExists(dest *os.File, name string, want captureFile) (bool, error) {
@@ -150,7 +175,20 @@ func copiedCaptureExists(dest *os.File, name string, want captureFile) (bool, er
 }
 
 func copyCapture(source, dest *os.File, name string, checked captureStamp, record func(captureFile) error) error {
-	return current.copyCapture(current.gid, source, dest, name, checked, record)
+	h := current
+	limit, err := h.config.CaptureLimitBytes()
+	if err != nil {
+		return err
+	}
+	if checked.Size < 0 || checked.Size > limit {
+		return errors.New("capture exceeds configured maxCaptureMiB")
+	}
+	pairs := []captureCopyPair{{source: source, checked: checked}}
+	defer discardCaptureCopies(dest, pairs)
+	if err = h.prepareCaptureCopies(h.gid, dest, pairs, h.copyCaptureContents); err != nil {
+		return err
+	}
+	return h.publishCapture(dest, name, &pairs[0], false, record)
 }
 
 func requestSocket() (*os.File, *os.File, error) {
@@ -788,7 +826,7 @@ func spawn(s spawnSpec) error {
 	return current.spawn(current.gid, s, os.Stdout)
 }
 
-func (h *authority) adopt(peerGID int, s state, snapshot string) error {
+func (h *authority) adopt(peerGID int, s state, snapshot string, ephemeral bool) error {
 	if s.StandbyState != "" {
 		return errors.New("cannot adopt a snapshot from a standby")
 	}
@@ -841,24 +879,36 @@ func (h *authority) adopt(peerGID int, s state, snapshot string) error {
 		return err
 	}
 	defer staging.Close()
+	return h.adoptCapture(peerGID, uid, limit, snapshot, ephemeral, out, staging, dest, h.copyCaptureContents)
+}
+
+func (h *authority) adoptCapture(peerGID, slotUID int, limit int64, snapshot string, ephemeral bool, out, staging, dest *os.File, copyContents captureCopyFunc) error {
 	type receipt struct {
-		Snapshot string
-		Checked  map[string]captureStamp
-		Done     map[string]bool
-		Copied   map[string]captureFile
+		Snapshot  string
+		Checked   map[string]captureStamp
+		Done      map[string]bool
+		Copied    map[string]captureFile
+		Ephemeral bool `json:"ephemeral,omitempty"`
 	}
-	r := receipt{Snapshot: snapshot, Checked: map[string]captureStamp{}, Done: map[string]bool{}, Copied: map[string]captureFile{}}
+	// Decode into a false mode so legacy receipts without the field stay durable.
+	r := receipt{
+		Snapshot: snapshot,
+		Checked:  map[string]captureStamp{}, Done: map[string]bool{}, Copied: map[string]captureFile{},
+	}
 	rf, e := beneath(staging, "adoption.json", unix.O_RDONLY, 0)
 	if e == nil {
-		e = json.NewDecoder(rf).Decode(&r)
-		rf.Close()
-		if e != nil {
+		if e = errors.Join(json.NewDecoder(rf).Decode(&r), rf.Close()); e != nil {
 			return e
 		}
 		if r.Snapshot != snapshot {
 			return errors.New("capture already belongs to another snapshot")
 		}
-	} else if !errors.Is(e, unix.ENOENT) {
+		if r.Ephemeral != ephemeral {
+			return errors.New("capture adoption durability mode changed")
+		}
+	} else if errors.Is(e, unix.ENOENT) {
+		r.Ephemeral = ephemeral
+	} else {
 		return e
 	}
 	persist := func() error {
@@ -872,17 +922,19 @@ func (h *authority) adopt(peerGID int, s state, snapshot string) error {
 			return e
 		}
 		_, e = f.Write(b)
-		if e == nil {
+		if e == nil && !ephemeral {
 			e = f.Sync()
 		}
-		f.Close()
-		if e != nil {
+		if e = errors.Join(e, f.Close()); e != nil {
 			return e
 		}
 		if e = unix.Renameat(int(staging.Fd()), "receipt.tmp", int(staging.Fd()), "adoption.json"); e != nil {
 			return e
 		}
-		return staging.Sync()
+		if !ephemeral {
+			return staging.Sync()
+		}
+		return nil
 	}
 	names := [2]string{"snapshot.mem", "snapshot.state"}
 	var sources [2]*os.File
@@ -932,7 +984,7 @@ func (h *authority) adopt(peerGID int, s state, snapshot string) error {
 		if e != nil {
 			return e
 		}
-		if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 || int(st.Uid) != uid {
+		if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 || int(st.Uid) != slotUID {
 			return errors.New("capture output must be slot-owned single-link regular file")
 		}
 		stamp, exists := r.Checked[name]
@@ -946,28 +998,48 @@ func (h *authority) adopt(peerGID int, s state, snapshot string) error {
 		}
 		checked[i] = stamp
 	}
-	if err = captureBudget(checked, limit); err != nil {
+	if err := captureBudget(checked, limit); err != nil {
 		return err
 	}
-	if err = persist(); err != nil {
+	if err := persist(); err != nil {
 		return err
 	}
+	var pending [2]captureCopyPair
+	pairs := pending[:0]
+	for i, source := range sources {
+		if source != nil {
+			pairs = append(pairs, captureCopyPair{source: source, checked: checked[i]})
+		}
+	}
+	defer discardCaptureCopies(dest, pairs)
+	next := 0
 	for i, name := range names {
 		if r.Done[name] {
 			continue
 		}
 		if !delivered[i] {
-			if err = h.copyCapture(peerGID, sources[i], dest, name, checked[i], func(proof captureFile) error { r.Copied[name] = proof; return persist() }); err != nil {
+			if next == 0 {
+				if err := h.prepareCaptureCopies(peerGID, dest, pairs, copyContents); err != nil {
+					return err
+				}
+			}
+			if err := h.publishCapture(dest, name, &pairs[next], ephemeral, func(proof captureFile) error {
+				r.Copied[name] = proof
+				return persist()
+			}); err != nil {
 				return err
 			}
-		} else if err = dest.Sync(); err != nil {
-			return err
+			next++
+		} else if !ephemeral {
+			if err := dest.Sync(); err != nil {
+				return err
+			}
 		}
-		if err = unix.Unlinkat(int(staging.Fd()), name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		if err := unix.Unlinkat(int(staging.Fd()), name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 			return err
 		}
 		r.Done[name] = true
-		if err = persist(); err != nil {
+		if err := persist(); err != nil {
 			return err
 		}
 	}
@@ -975,7 +1047,7 @@ func (h *authority) adopt(peerGID int, s state, snapshot string) error {
 }
 
 func adopt(s state, snapshot string) error {
-	return current.adopt(current.gid, s, snapshot)
+	return current.adopt(current.gid, s, snapshot, false)
 }
 
 func main() {
@@ -1097,6 +1169,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 	id := f.String("id", "", "")
 	slot := f.Int("slot", 0, "")
 	snapshot := f.String("snapshot", "", "")
+	ephemeral := f.Bool("ephemeral", false, "")
 	uffd := f.Bool("uffd", false, "")
 	noNIC := f.Bool("no-nic", false, "")
 	rewind := f.Bool("rewind", false, "")
@@ -1330,7 +1403,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 			return cleanup(s)
 		})
 	case "adopt":
-		return h.withID(*id, *slot, func(s state) error { return h.adopt(peerGID, s, *snapshot) })
+		return h.withID(*id, *slot, func(s state) error { return h.adopt(peerGID, s, *snapshot, *ephemeral) })
 	case "status":
 		err := h.withCustody(*id, *slot, func(s state) error {
 			alive, e := live(s.VMM)

@@ -138,6 +138,12 @@ func (p *fcChunkPrefetch) waitIdle() bool {
 	return false
 }
 
+func (b *fcChunkPager) sealStartup() {
+	if s, ok := b.base.(fcUFFDStartupSealer); ok {
+		s.sealStartup()
+	}
+}
+
 func (b *fcChunkPager) start() {
 	if b.shared == nil {
 		b.prefetchBudget = min(b.prefetchBudget, b.maxCacheBytes)

@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
@@ -127,6 +131,293 @@ func owner(t *testing.T, p string) int {
 	}
 	return int(info.Sys().(*syscall.Stat_t).Uid)
 }
+
+// These descriptors exercise sealing, receipt handling, and publication without
+// requiring root or a mount namespace. Only the credential-changing exec is
+// replaced; the test copier runs the real child file operations.
+func captureAdoptionDirs(t *testing.T) (out, staging, dest *os.File) {
+	t.Helper()
+	root := t.TempDir()
+	openDir := func(name string) *os.File {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		dir, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { dir.Close() })
+		return dir
+	}
+	out, staging, dest = openDir("out"), openDir("staging"), openDir("dest")
+	for _, name := range []string{"snapshot.mem", "snapshot.state"} {
+		if err := os.WriteFile(filepath.Join(out.Name(), name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out, staging, dest
+}
+
+func TestAdoptCaptureReplayByDurability(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		ephemeral bool
+	}{{"durable", false}, {"ephemeral", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, staging, dest := captureAdoptionDirs(t)
+			h := &authority{config: firecracker.JailConfig{NodeUID: os.Geteuid()}}
+			var batches [][]string
+			adoptMode := func(ephemeral bool) error {
+				return h.adoptCapture(os.Getegid(), os.Geteuid(), 1<<20, "capture", ephemeral, out, staging, dest, func(_ int, pairs []captureCopyPair) error {
+					var names []string
+					for _, pair := range pairs {
+						names = append(names, pair.source.Name())
+					}
+					batches = append(batches, names)
+					return copyCaptureFiles(pairs)
+				})
+			}
+			read := func(path string) []byte {
+				t.Helper()
+				b, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}
+			mem := filepath.Join(dest.Name(), "snapshot.mem")
+			state := filepath.Join(dest.Name(), "snapshot.state")
+			receiptPath := filepath.Join(staging.Name(), "adoption.json")
+			if err := os.WriteFile(state, []byte("collision"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := adoptMode(tc.ephemeral); !errors.Is(err, os.ErrExist) {
+				t.Fatalf("second publication should refuse collision: %v", err)
+			}
+			if got := string(read(mem)); got != "snapshot.mem" {
+				t.Fatalf("first publication: %q", got)
+			}
+			if got := string(read(state)); got != "collision" {
+				t.Fatalf("second publication replaced collision: %q", got)
+			}
+			first, err := os.Stat(mem)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var receipt map[string]json.RawMessage
+			if err := json.Unmarshal(read(receiptPath), &receipt); err != nil {
+				t.Fatal(err)
+			}
+			if mode, present := receipt["ephemeral"]; present != tc.ephemeral || present && string(mode) != "true" {
+				t.Fatalf("stored durability mode: %q (present %t)", mode, present)
+			}
+
+			// Model losing the first Done update after publication and source
+			// unlink. The first copy is still proven while the second needs a copy.
+			receipt["Done"] = json.RawMessage("{}")
+			b, err := json.Marshal(receipt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(receiptPath, b, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(state); err != nil {
+				t.Fatal(err)
+			}
+			if err := adoptMode(!tc.ephemeral); err == nil || !strings.Contains(err.Error(), "durability mode changed") {
+				t.Fatalf("partial replay accepted opposite mode: %v", err)
+			}
+			if got := read(receiptPath); !bytes.Equal(got, b) {
+				t.Fatal("mode mismatch rewrote partial receipt")
+			}
+			if got := string(read(filepath.Join(staging.Name(), "snapshot.state"))); got != "snapshot.state" {
+				t.Fatalf("mode mismatch disturbed pending source: %q", got)
+			}
+			for range 2 {
+				if err := adoptMode(tc.ephemeral); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := adoptMode(!tc.ephemeral); err == nil || !strings.Contains(err.Error(), "durability mode changed") {
+				t.Fatalf("completed replay accepted opposite mode: %v", err)
+			}
+			if want := [][]string{{"snapshot.mem", "snapshot.state"}, {"snapshot.state"}}; !reflect.DeepEqual(batches, want) {
+				t.Fatalf("copy batches = %v, want %v", batches, want)
+			}
+			replayed, err := os.Stat(mem)
+			if err != nil || !os.SameFile(first, replayed) {
+				t.Fatalf("partial replay replaced delivered inode: %v", err)
+			}
+			if got := string(read(state)); got != "snapshot.state" {
+				t.Fatalf("retried publication: %q", got)
+			}
+			entries, err := os.ReadDir(staging.Name())
+			if err != nil || len(entries) != 1 || entries[0].Name() != "adoption.json" {
+				t.Fatalf("completed replay did not clean staging: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestAdoptCaptureChecksBothSourceStamps(t *testing.T) {
+	for _, phase := range []string{"before-copy", "after-copy"} {
+		for _, name := range []string{"snapshot.mem", "snapshot.state"} {
+			t.Run(phase+"/"+name, func(t *testing.T) {
+				out, staging, dest := captureAdoptionDirs(t)
+				h := &authority{config: firecracker.JailConfig{NodeUID: os.Geteuid()}}
+				attempts := 0
+				copyContents := func(_ int, pairs []captureCopyPair) error {
+					attempts++
+					change := func() {
+						stale := time.Unix(1, 0)
+						if err := os.Chtimes(filepath.Join(staging.Name(), name), stale, stale); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if phase == "before-copy" {
+						change()
+					}
+					if err := copyCaptureFiles(pairs); err != nil {
+						return err
+					}
+					if phase == "after-copy" {
+						change()
+					}
+					return nil
+				}
+				for range 2 {
+					err := h.adoptCapture(os.Getegid(), os.Geteuid(), 1<<20, "capture", true, out, staging, dest, copyContents)
+					if err == nil || !strings.Contains(err.Error(), "changed size or mtime") {
+						t.Fatalf("stale source accepted: %v", err)
+					}
+				}
+				if attempts != 1 {
+					t.Fatalf("replay copied source after its stamp changed: %d copy attempts", attempts)
+				}
+				if _, err := os.Stat(filepath.Join(dest.Name(), name)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("stale source was published: %v", err)
+				}
+				temps, err := filepath.Glob(filepath.Join(dest.Name(), ".vmm-capture-*"))
+				if err != nil || len(temps) != 0 {
+					t.Fatalf("copy failure left temporary file(s): %v, %v", temps, err)
+				}
+			})
+		}
+	}
+}
+
+func TestAdoptCaptureRetriesFailedClose(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		ephemeral bool
+	}{{"durable", false}, {"ephemeral", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, staging, dest := captureAdoptionDirs(t)
+			h := &authority{config: firecracker.JailConfig{NodeUID: os.Geteuid()}}
+			var batches [][]string
+			adopt := func() error {
+				return h.adoptCapture(os.Getegid(), os.Geteuid(), 1<<20, "capture", tc.ephemeral, out, staging, dest, func(_ int, pairs []captureCopyPair) error {
+					var names []string
+					for _, pair := range pairs {
+						names = append(names, pair.source.Name())
+					}
+					batches = append(batches, names)
+					return copyCaptureFiles(pairs)
+				})
+			}
+			// Model delayed writeback failure: the writer is closed even on EIO.
+			closes := 0
+			h.closeCapture = func(f *os.File) error {
+				closes++
+				if err := f.Close(); err != nil {
+					return err
+				}
+				if closes == 2 {
+					return unix.EIO
+				}
+				return nil
+			}
+			if err := adopt(); !errors.Is(err, unix.EIO) {
+				t.Fatalf("second close error lost: %v", err)
+			}
+			const mem, state = "snapshot.mem", "snapshot.state"
+			entries, err := os.ReadDir(dest.Name())
+			if err != nil || len(entries) != 1 || entries[0].Name() != mem {
+				t.Fatalf("failed target published or temporary file leaked: %v, %v", entries, err)
+			}
+			var receipt struct {
+				Copied map[string]captureFile
+				Done   map[string]bool
+			}
+			b, err := os.ReadFile(filepath.Join(staging.Name(), "adoption.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(b, &receipt); err != nil {
+				t.Fatal(err)
+			}
+			if _, copied := receipt.Copied[state]; copied || receipt.Done[state] || !receipt.Done[mem] {
+				t.Fatalf("unexpected partial receipt after close failure: %+v", receipt)
+			}
+			source := filepath.Join(staging.Name(), state)
+			if b, err := os.ReadFile(source); err != nil || string(b) != state {
+				t.Fatalf("pending source lost: %q, %v", b, err)
+			}
+
+			h.closeCapture = nil
+			for range 2 { // successful retry, then lost-ACK replay
+				if err := adopt(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if want := [][]string{{mem, state}, {state}}; !reflect.DeepEqual(batches, want) {
+				t.Fatalf("copy batches = %v, want %v", batches, want)
+			}
+			if b, err := os.ReadFile(filepath.Join(dest.Name(), state)); err != nil || string(b) != state {
+				t.Fatalf("retried target: %q, %v", b, err)
+			}
+			if _, err := os.Stat(source); !os.IsNotExist(err) {
+				t.Fatalf("source not retired after successful retry: %v", err)
+			}
+		})
+	}
+}
+
+func TestAdoptCaptureSyncsDirectoriesOnlyWhenDurable(t *testing.T) {
+	for _, which := range []string{"staging", "destination"} {
+		for _, tc := range []struct {
+			name      string
+			ephemeral bool
+		}{{"durable", false}, {"ephemeral", true}} {
+			t.Run(which+"/"+tc.name, func(t *testing.T) {
+				out, staging, dest := captureAdoptionDirs(t)
+				h := &authority{config: firecracker.JailConfig{NodeUID: os.Geteuid()}}
+				dir := &staging
+				if which == "destination" {
+					dir = &dest
+				}
+				// O_PATH pins the directory and supports relative operations,
+				// but fsync on it fails with EBADF.
+				pin, err := absolute((*dir).Name(), unix.O_PATH|unix.O_DIRECTORY)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer pin.Close()
+				*dir = pin
+				err = h.adoptCapture(os.Getegid(), os.Geteuid(), 1<<20, "capture", tc.ephemeral, out, staging, dest, func(_ int, pairs []captureCopyPair) error {
+					return copyCaptureFiles(pairs)
+				})
+				if tc.ephemeral && err != nil || !tc.ephemeral && !errors.Is(err, unix.EBADF) {
+					t.Fatalf("unexpected result on directory without fsync: %v", err)
+				}
+			})
+		}
+	}
+}
+
 func TestAdoptMovesVMMOutputsToNodeIdempotently(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("adopt ownership checks require root")
@@ -179,6 +470,9 @@ func TestAdoptMovesVMMOutputsToNodeIdempotently(t *testing.T) {
 		info, _ := os.Stat(p)
 		if info.Mode().Perm() != 0644 {
 			t.Fatalf("mode %v", info.Mode())
+		}
+		if b, err := os.ReadFile(p); err != nil || string(b) != name {
+			t.Fatalf("paired copy for %s: %q, %v", name, b, err)
 		}
 	}
 	statePath := filepath.Join(dest, "snapshot.state")

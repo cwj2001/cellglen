@@ -467,8 +467,8 @@ func (d *sharedFSCaptureDriver) CreateSnapshot(ctx context.Context, id, dir stri
 	return errors.Join(d.fcCycleDriver.CreateSnapshot(ctx, id, dir), d.lostACK)
 }
 
-func (d *sharedFSCaptureDriver) CreateDiffSnapshot(ctx context.Context, id, dir string) error {
-	return errors.Join(d.fcCycleDriver.CreateDiffSnapshot(ctx, id, dir), d.lostACK)
+func (d *sharedFSCaptureDriver) CreateEphemeralSnapshot(ctx context.Context, id, dir string) error {
+	return errors.Join(d.fcCycleDriver.CreateEphemeralSnapshot(ctx, id, dir), d.lostACK)
 }
 
 func TestFCSharedFSReconnectBeforeCaptureThaw(t *testing.T) {

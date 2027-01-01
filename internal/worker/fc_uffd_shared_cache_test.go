@@ -19,6 +19,30 @@ import (
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
+func TestFCSharedChunkCachePrepopulate(t *testing.T) {
+	cache := NewSharedChunkCache(8)
+	digest := [32]byte{0x61}
+	key := SharedChunkKey{CompressedSHA256: digest, ChunkIdx: 7}
+	cache.Prepopulate(digest, 7, []byte("verified"))
+	var pager fcChunkPager
+	data, ok := cache.tryGet(key, &pager)
+	if !ok || string(data) != "verified" {
+		t.Fatalf("inline hit = %q, %t", data, ok)
+	}
+	data, err := cache.load(key, &pager, false, func() ([]byte, error) {
+		return nil, errors.New("demand reloaded a prepopulated chunk")
+	})
+	fcMust(t, err)
+	if s := pager.Stats(); string(data) != "verified" || s.SharedCacheHits != 2 || s.PrefetchHits != 0 || s.SharedCacheMisses != 0 {
+		t.Fatalf("prepopulated demand = %q, stats=%+v", data, s)
+	}
+	cache.Prepopulate(digest, 8, []byte("oversized"))
+	cache.Prepopulate(digest, 9, nil)
+	if cache.Entries() != 1 || cache.Bytes() != 8 {
+		t.Fatal("invalid prepopulation displaced a resident chunk")
+	}
+}
+
 func TestFCSharedChunkCacheLRU(t *testing.T) {
 	c := NewSharedChunkCache(8)
 	var pager fcChunkPager

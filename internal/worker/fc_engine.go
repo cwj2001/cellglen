@@ -65,7 +65,8 @@ type fcDriver interface {
 	Resume(context.Context, string) error
 	// CreateSnapshot writes snapshot.mem/snapshot.state into dest (existing, node-owned).
 	CreateSnapshot(ctx context.Context, id, dest string) error
-	CreateDiffSnapshot(ctx context.Context, id, dest string) error
+	CreateEphemeralSnapshot(ctx context.Context, id, dest string) error
+	CreateEphemeralDiffSnapshot(ctx context.Context, id, dest string) error
 	State(context.Context, string) (string, error)
 	Kill(context.Context, string) error
 	Alive(string) (fcRun, bool, error)
@@ -1389,7 +1390,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		}
 	}
 	if memBackend == firecracker.MemBackendHybrid {
-		if remote != nil || compact != nil && compact.usesUFFDOverlay(firecracker.MemBackendUffd) {
+		if remote != nil || snap != nil && (compact == nil || compact.usesUFFDOverlay(firecracker.MemBackendUffd)) {
 			memBackend = firecracker.MemBackendUffd
 		} else {
 			memBackend = firecracker.MemBackendFile
@@ -2204,37 +2205,48 @@ func (f *Firecracker) teardownVM(ctx context.Context, i core.Instance, nativeID 
 		return err
 	}
 	f.EvictVsock(i.ID)
-	// Retire the stopped run's memory even when rewind keeps its slot.
-	if memErr := f.closeUFFD(nativeID); memErr != nil {
-		defer func() { err = errors.Join(err, memErr) }()
-	}
-	if err := os.RemoveAll(f.materializedSnapshotDir(i.ID)); err != nil {
-		return err
-	}
-	if retained == nil {
-		if stopped == nil {
-			if err := f.reserveNetworkRetirement(nativeID, n.Index); err != nil {
-				return err
-			}
+	if retained == nil && stopped == nil {
+		if err := f.reserveNetworkRetirement(nativeID, n.Index); err != nil {
+			// A successful stop hands pager retirement to us even if the
+			// slot and resident must remain in custody for reconciliation.
+			return errors.Join(err, f.closeUFFD(nativeID))
 		}
-		if networkErr == nil {
-			if !n.Vsock {
-				if err := f.downNetwork(ctx, i.ID, n.Index); err != nil {
-					return err
+	}
+	var wg sync.WaitGroup
+	var memErr, filesErr, networkCleanupErr error
+	wg.Go(func() {
+		// Retire the stopped run's memory even when rewind keeps its slot.
+		memErr = f.closeUFFD(nativeID)
+		filesErr = errors.Join(
+			os.RemoveAll(f.materializedSnapshotDir(i.ID)),
+			os.RemoveAll(f.vmDir(i.ID)),
+		)
+	})
+	retireNetwork := retained == nil && networkErr == nil
+	if retireNetwork {
+		wg.Go(func() {
+			if !n.Vsock && stopped == nil {
+				if networkCleanupErr = f.downNetwork(ctx, i.ID, n.Index); networkCleanupErr != nil {
+					return
 				}
 			}
-			if err := f.unpinSnapshotBase(n.BaseImageSHA256, "vm:"+nativeID); err != nil {
-				return err
-			}
-			if err := os.Remove(f.netPath(i.ID)); err != nil {
-				return err
-			}
-		} else if !os.IsNotExist(networkErr) {
-			return networkErr
-		}
+			networkCleanupErr = f.unpinSnapshotBase(n.BaseImageSHA256, "vm:"+nativeID)
+		})
 	}
-	if err := os.RemoveAll(f.vmDir(i.ID)); err != nil {
+	wg.Wait()
+	if memErr != nil {
+		defer func() { err = errors.Join(err, memErr) }()
+	}
+	if os.IsNotExist(networkErr) {
+		networkErr = nil
+	}
+	if err := errors.Join(filesErr, networkCleanupErr, networkErr); err != nil {
 		return err
+	}
+	if retireNetwork {
+		if err := os.Remove(f.netPath(i.ID)); err != nil {
+			return err
+		}
 	}
 	f.reapTemplateBackings()
 	if err := f.w.resources.settleResidentRemoval(i.ID, f.w.config.Home, false, retained != nil); err != nil {

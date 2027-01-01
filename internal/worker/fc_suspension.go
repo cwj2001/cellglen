@@ -417,7 +417,10 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 	if err != nil {
 		return err
 	}
-	source := fcHibernationSource{rootfs: filepath.Join(vm, "rootfs.ext4"), templateID: i.TemplateID, inodes: uint32(geom.InodesCount)}
+	source := fcHibernationSource{
+		rootfs: filepath.Join(vm, "rootfs.ext4"), templateID: i.TemplateID, inodes: uint32(geom.InodesCount),
+		cache: f.sharedChunkCache(),
+	}
 	// Missing origins (old workers), evicted templates and mismatches require
 	// a self-contained Full. Only known balloon discards turn dirty holes into zeroes.
 	o, originErr := f.readVMOriginByNativeID(nativeID)
@@ -435,9 +438,9 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 	// Only staging files depend on exact SEEK_DATA/SEEK_HOLE semantics.
 	source.dirtyRAM = source.base != nil && !o.DirtyBitmapReset && o.ParentFullMemPath == "" &&
 		f.supportsExact4KSparse(vm) && f.supportsExact4KSparse(filepath.Dir(dir))
-	capture := f.driver.CreateSnapshot
+	capture := f.driver.CreateEphemeralSnapshot
 	if source.dirtyRAM {
-		capture = f.driver.CreateDiffSnapshot
+		capture = f.driver.CreateEphemeralDiffSnapshot
 		if o.ParentMemDiffFile != "" {
 			source.parentMemDiffPath = filepath.Join(vm, o.ParentMemDiffFile)
 			source.parent = o.ParentMemPayload

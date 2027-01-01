@@ -674,16 +674,27 @@ func (d *Driver) Resume(ctx context.Context, id string) error {
 // output directory, then the helper adopts the files into dest (node-owned,
 // existing). The VMM never gets write access outside its jail.
 func (d *Driver) CreateSnapshot(ctx context.Context, id, dest string) error {
-	return d.createSnapshot(ctx, id, dest, "Full")
+	return d.createSnapshot(ctx, id, dest, "Full", false)
 }
 
 // CreateDiffSnapshot creates a Diff snapshot and adopts it into dest under
 // the same jail and destination rules as CreateSnapshot.
 func (d *Driver) CreateDiffSnapshot(ctx context.Context, id, dest string) error {
-	return d.createSnapshot(ctx, id, dest, "Diff")
+	return d.createSnapshot(ctx, id, dest, "Diff", false)
 }
 
-func (d *Driver) createSnapshot(ctx context.Context, id, dest, snapshotType string) error {
+// CreateEphemeralSnapshot stages a Full for immediate encoding. The caller
+// must durably publish the encoded payloads, not the adopted staging files.
+func (d *Driver) CreateEphemeralSnapshot(ctx context.Context, id, dest string) error {
+	return d.createSnapshot(ctx, id, dest, "Full", true)
+}
+
+// CreateEphemeralDiffSnapshot stages a Diff under the same durability contract.
+func (d *Driver) CreateEphemeralDiffSnapshot(ctx context.Context, id, dest string) error {
+	return d.createSnapshot(ctx, id, dest, "Diff", true)
+}
+
+func (d *Driver) createSnapshot(ctx context.Context, id, dest, snapshotType string, ephemeral bool) error {
 	if _, err := d.vm(id); err != nil {
 		return err
 	}
@@ -699,7 +710,11 @@ func (d *Driver) createSnapshot(ctx context.Context, id, dest, snapshotType stri
 	}); err != nil {
 		return err
 	}
-	_, err = d.helper(ctx, "adopt", "--id", id, "--snapshot", snapshot)
+	args := []string{"adopt", "--id", id, "--snapshot", snapshot}
+	if ephemeral {
+		args = append(args, "--ephemeral")
+	}
+	_, err = d.helper(ctx, args...)
 	return err
 }
 

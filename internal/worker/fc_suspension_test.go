@@ -324,9 +324,14 @@ func (d *fcAliasedSuspensionDriver) CreateSnapshot(ctx context.Context, id, dir 
 	return d.fcCycleDriver.CreateSnapshot(ctx, id, dir)
 }
 
-func (d *fcAliasedSuspensionDriver) CreateDiffSnapshot(ctx context.Context, id, dir string) error {
+func (d *fcAliasedSuspensionDriver) CreateEphemeralSnapshot(ctx context.Context, id, dir string) error {
 	d.checkNativeID(id)
-	return d.fcCycleDriver.CreateDiffSnapshot(ctx, id, dir)
+	return d.fcCycleDriver.CreateEphemeralSnapshot(ctx, id, dir)
+}
+
+func (d *fcAliasedSuspensionDriver) CreateEphemeralDiffSnapshot(ctx context.Context, id, dir string) error {
+	d.checkNativeID(id)
+	return d.fcCycleDriver.CreateEphemeralDiffSnapshot(ctx, id, dir)
 }
 
 func TestFirecrackerAliasedCaptureAndSuspension(t *testing.T) {
