@@ -1,0 +1,22 @@
+internal/worker/fc_engine.go
+  h_ccf8ab871ccace 2192-2200,2202
+internal/worker/fc_fenced_removal.go
+  h_ccf8ab871ccace 21-24
+internal/worker/fc_network_standby_linux_test.go
+  h_ccf8ab871ccace 255-257,261
+internal/worker/fc_standby.go
+  h_ccf8ab871ccace 45
+internal/worker/fc_teardown_linux_test.go
+  h_ccf8ab871ccace 61-67,363-390,398-399
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "81aab9ba28b44d126d8a315ec3387a90327c6d46",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
