@@ -1,0 +1,20 @@
+cmd/vmm-helper/daemon.go
+  h_ccf8ab871ccace 485-496,501-504,533
+cmd/vmm-helper/daemon_test.go
+  h_ccf8ab871ccace 228-277
+cmd/vmm-helper/volume_live.go
+  h_ccf8ab871ccace 141
+validation/qualification/test_terminal_failure.py
+  h_ccf8ab871ccace 111-121
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d26c00964955f8c28a4b9ef693c6126ce372bec3",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
