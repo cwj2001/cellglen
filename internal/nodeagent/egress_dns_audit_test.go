@@ -23,6 +23,8 @@ type dnsAuditTestEngine struct {
 	rulesPolicy
 }
 
+func (*dnsAuditTestEngine) NativeIDFor(string) string { return nodeAuditNativeID }
+
 func (e *dnsAuditTestEngine) PlanEgress(ctx context.Context, id string, req egress.Request, mode string, s core.Storage) (egress.Captured, error) {
 	c, err := e.rulesPolicy.PlanEgress(ctx, id, req, mode, s)
 	if err != nil {
@@ -42,7 +44,10 @@ func TestEgressDNSRefusalAuditReasonsAndDetach(t *testing.T) {
 	a.mu.Lock()
 	a.engine = &dnsAuditTestEngine{stateEngine: h.engine}
 	a.egressDNS.listen = loopbackDNSListen
-	a.egressDNS.query = func(_ context.Context, _, _ string, _ int, req firecracker.DomainDNSRequest) (firecracker.DomainDNSResponse, error) {
+	a.egressDNS.query = func(_ context.Context, _, id string, _ int, req firecracker.DomainDNSRequest) (firecracker.DomainDNSResponse, error) {
+		if id != nodeAuditNativeID {
+			t.Errorf("DNS helper got sandbox identity %q, want native identity", id)
+		}
 		helperCalls++
 		q, err := egressdns.ParseQuery(req.Query, req.TCP)
 		if err != nil {
@@ -68,7 +73,6 @@ func TestEgressDNSRefusalAuditReasonsAndDetach(t *testing.T) {
 	const slot, birth, helper = 1, "dns-audit-birth", "unused-helper"
 	receipt := domainTestReceipt(birth, inst.Egress.Digest)
 	mustOK(t, a.BindEgressReceipt(inst.ID, slot, receipt))
-	mustOK(t, a.attachEgressDNS(t.Context(), helper, inst.ID, slot, receipt))
 	store := a.egressAudit.store
 	before := store.Snapshot()
 
@@ -87,6 +91,11 @@ func TestEgressDNSRefusalAuditReasonsAndDetach(t *testing.T) {
 			t.Fatalf("DNS reply code/ID = %v/%d, want %v/123", hdr.RCode, hdr.ID, rcode)
 		}
 	}
+	// The slot is authorized in the journal before a listener is attached.
+	// The helper still needs the native ID; the refusal belongs to the logical ID.
+	want["protected_destination"] = observation{"protected.example.com", "A", "udp"}
+	query(buildTestDNSQuery(t, 123, "Protected.Example.com.", dnsmessage.TypeA), false, dnsmessage.RCodeRefused)
+	mustOK(t, a.attachEgressDNS(t.Context(), helper, inst.ID, slot, receipt))
 	for _, tc := range []struct {
 		reason, qname, canonical, qtype string
 		typ                             dnsmessage.Type
@@ -96,7 +105,6 @@ func TestEgressDNSRefusalAuditReasonsAndDetach(t *testing.T) {
 		{"domain_denied", "Blocked.Example.com.", "blocked.example.com", "A", dnsmessage.TypeA, false},
 		{"broker_unprovisioned", "Broker.Example.com.", "broker.example.com", "A", dnsmessage.TypeA, false},
 		{"unsupported_qtype", "_SiP.Example.COM.", "_sip.example.com", "OTHER", dnsmessage.TypeSRV, true},
-		{"protected_destination", "Protected.Example.com.", "protected.example.com", "A", dnsmessage.TypeA, false},
 		{"domain_set_full", "Full.Example.com.", "full.example.com", "A", dnsmessage.TypeA, true},
 	} {
 		protocol := "udp"
@@ -133,7 +141,7 @@ func TestEgressDNSRefusalAuditReasonsAndDetach(t *testing.T) {
 		t.Fatalf("unexpected DNS observations after detach: calls=%d records=%d counters=%+v", helperCalls, len(page.Records), page.Counters)
 	}
 	for _, r := range page.Records {
-		if !egressaudit.ValidRecord(r) || r.DNS == nil || r.Kind != "dns_refused_window" || r.Owner != inst.Owner.NodeID ||
+		if !egressaudit.ValidRecord(r) || r.DNS == nil || r.Kind != "dns_refused_window" || r.SandboxID != inst.ID || r.Owner != inst.Owner.NodeID ||
 			r.Birth != birth || !validBootID(r.BootID) || r.BootID != a.bootID || r.Generation != receipt.Generation || r.PolicyDigest != receipt.PolicyDigest ||
 			r.Slot != slot || r.Count != 1 || !r.First.Equal(now) || !r.Last.Equal(now) {
 			t.Fatalf("bad DNS audit record: %+v", r)

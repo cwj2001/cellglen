@@ -261,6 +261,19 @@ func callHelperDaemon(ctx context.Context, helper, verb string, args []string, i
 	return callHelperDaemonWithACK(ctx, helper, verb, args, input, waitAfterDispatch, nil)
 }
 
+// claimResumeWriter reports whether any part of claim-resume was sent,
+// even if writing the complete request failed.
+type claimResumeWriter struct {
+	conn *net.UnixConn
+	sent bool
+}
+
+func (w *claimResumeWriter) Write(data []byte) (int, error) {
+	n, err := w.conn.Write(data)
+	w.sent = w.sent || n > 0
+	return n, err
+}
+
 // A standby caller uses the foreground context until transmission, then
 // switches to its bounded operation context through the terminal reply.
 func callHelperDaemonWithACK(ctx context.Context, helper, verb string, args []string, input []byte, waitAfterDispatch bool, ackCtx context.Context) (res HelperDaemonResult, used, dispatched bool, err error) {
@@ -328,11 +341,18 @@ func callHelperDaemonWithACK(ctx context.Context, helper, verb string, args []st
 	if err := ctx.Err(); err != nil {
 		return HelperDaemonResult{}, true, false, err
 	}
-	if err := WriteHelperRPCRequest(conn, req, input); err != nil {
+	writer := io.Writer(conn)
+	var claimWriter *claimResumeWriter
+	if verb == "claim-resume" {
+		claimWriter = &claimResumeWriter{conn: conn}
+		writer = claimWriter
+	}
+	if err := WriteHelperRPCRequest(writer, req, input); err != nil {
+		dispatched = claimWriter == nil || claimWriter.sent
 		if !waitAfterDispatch && ackCtx.Err() != nil {
-			return HelperDaemonResult{}, true, true, ackCtx.Err()
+			return HelperDaemonResult{}, true, dispatched, ackCtx.Err()
 		}
-		return HelperDaemonResult{}, true, true, fmt.Errorf("send vmm-helper daemon request: %w", err)
+		return HelperDaemonResult{}, true, dispatched, fmt.Errorf("send vmm-helper daemon request: %w", err)
 	}
 
 	if waitAfterDispatch {

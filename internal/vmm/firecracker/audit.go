@@ -3,6 +3,7 @@ package firecracker
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -122,8 +123,9 @@ type AuditMessage struct {
 }
 
 type AuditStream struct {
-	id      string
-	pending *AuditMessage
+	id       string
+	helperID string
+	pending  *AuditMessage
 
 	cmd     *exec.Cmd
 	output  io.ReadCloser
@@ -262,16 +264,20 @@ func RefreshAuditRules(ctx context.Context, helper, id string, slot int, receipt
 	return resp.Rules, nil
 }
 
-// OpenAudit attaches once to one known owned namespace. Only an absent or
-// disabled daemon permits falling back to the streaming sudo helper.
+// OpenAudit attaches to the helper's native run and emits observations for the
+// logical sandbox id. Only an absent or disabled daemon permits CLI fallback.
 // The caller supplies a lifetime context, not a create-operation context.
-func OpenAudit(ctx context.Context, helper, id string, slot int, receipt NetworkReceipt) (*AuditStream, error) {
-	if err := validateAuditAttachment(helper, id, slot, receipt); err != nil {
+func OpenAudit(ctx context.Context, helper, helperID, id string, slot int, receipt NetworkReceipt) (*AuditStream, error) {
+	helperID = cmp.Or(helperID, id)
+	if helperID != id && !validID.MatchString(id) {
+		return nil, auditReasonFailure("network_policy_receipt_invalid")
+	}
+	if err := validateAuditAttachment(helper, helperID, slot, receipt); err != nil {
 		return nil, err
 	}
 	attachCtx, attachCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer attachCancel()
-	res, used, daemonErr := CallHelperDaemon(attachCtx, helper, "net-audit-open", []string{"--id", id, "--slot", strconv.Itoa(slot)}, nil)
+	res, used, daemonErr := CallHelperDaemon(attachCtx, helper, "net-audit-open", []string{"--id", helperID, "--slot", strconv.Itoa(slot)}, nil)
 	if used {
 		if daemonErr != nil {
 			if res.FD != nil {
@@ -291,7 +297,7 @@ func OpenAudit(ctx context.Context, helper, id string, slot int, receipt Network
 	}
 
 	lifetime, cancel := context.WithCancel(ctx)
-	cmd := exec.CommandContext(lifetime, "sudo", "-n", helper, "net-audit", "--id", id, "--slot", strconv.Itoa(slot))
+	cmd := exec.CommandContext(lifetime, "sudo", "-n", helper, "net-audit", "--id", helperID, "--slot", strconv.Itoa(slot))
 	cmd.WaitDelay = time.Second
 	output, err := cmd.StdoutPipe()
 	if err != nil {
@@ -305,7 +311,7 @@ func OpenAudit(ctx context.Context, helper, id string, slot int, receipt Network
 		output.Close()
 		return nil, errors.New("audit helper unavailable")
 	}
-	stream := &AuditStream{cmd: cmd, output: output, scanner: bufio.NewScanner(output), id: id, receipt: receipt, cancel: cancel}
+	stream := &AuditStream{cmd: cmd, output: output, scanner: bufio.NewScanner(output), id: id, helperID: helperID, receipt: receipt, cancel: cancel}
 	stream.scanner.Buffer(make([]byte, 4096), 16<<10)
 	type observation struct {
 		message AuditMessage
@@ -364,7 +370,7 @@ func (s *AuditStream) Next() (AuditMessage, error) {
 	var message AuditMessage
 	d := json.NewDecoder(bytes.NewReader(s.scanner.Bytes()))
 	d.DisallowUnknownFields()
-	if d.Decode(&message) != nil || d.Decode(new(any)) != io.EOF || message.Version != 1 || message.SandboxID != s.id || message.Birth != s.receipt.Birth || message.BootID != s.receipt.BootID || message.PolicyDigest != s.receipt.PolicyDigest || message.Generation != s.receipt.Generation || message.ReceivedAt.IsZero() {
+	if d.Decode(&message) != nil || d.Decode(new(any)) != io.EOF || message.Version != 1 || message.SandboxID != cmp.Or(s.helperID, s.id) || message.Birth != s.receipt.Birth || message.BootID != s.receipt.BootID || message.PolicyDigest != s.receipt.PolicyDigest || message.Generation != s.receipt.Generation || message.ReceivedAt.IsZero() {
 		return AuditMessage{}, &auditAttachmentError{reason: "network_policy_receipt_invalid", integrity: true}
 	}
 	switch message.Kind {
@@ -393,6 +399,7 @@ func (s *AuditStream) Next() (AuditMessage, error) {
 	default:
 		return AuditMessage{}, errors.New("invalid audit observation kind")
 	}
+	message.SandboxID = s.id
 	return message, nil
 }
 

@@ -46,10 +46,10 @@ func auditPacketFrame(generation, rule, sequence uint32) []byte {
 	return auditFrame(4<<8, body)
 }
 
-func checkAuditScope(t *testing.T, m AuditMessage, receipt NetworkReceipt) {
+func checkAuditScope(t *testing.T, m AuditMessage, id string, receipt NetworkReceipt) {
 	t.Helper()
-	if m.Version != 1 || m.SandboxID != "owned" || m.Birth != receipt.Birth || m.BootID != receipt.BootID || m.Generation != receipt.Generation || m.PolicyDigest != receipt.PolicyDigest || m.ReceivedAt.IsZero() || m.ReceivedAt.Location() != time.UTC {
-		t.Fatalf("wrong audit scope: %+v, want %+v", m, receipt)
+	if m.Version != 1 || m.SandboxID != id || m.Birth != receipt.Birth || m.BootID != receipt.BootID || m.Generation != receipt.Generation || m.PolicyDigest != receipt.PolicyDigest || m.ReceivedAt.IsZero() || m.ReceivedAt.Location() != time.UTC {
+		t.Fatalf("wrong audit scope: %+v, want id=%q receipt=%+v", m, id, receipt)
 	}
 }
 
@@ -71,6 +71,7 @@ func takeAuditEvent(t *testing.T, s *AuditStream) AuditMessage {
 
 func TestInProcessAuditPackets(t *testing.T) {
 	s := decoderStream(t)
+	s.helperID = "sb-11111111111111111111111111111111"
 	// A non-word-sized, ignored message tests the nlmsghdr alignment step.
 	data := auditFrame(unix.NLMSG_NOOP, []byte{1})
 	for i := range s.rules {
@@ -81,7 +82,7 @@ func TestInProcessAuditPackets(t *testing.T) {
 	}
 	for i, rule := range s.rules {
 		m := takeAuditEvent(t, s)
-		checkAuditScope(t, m, s.receipt)
+		checkAuditScope(t, m, "owned", s.receipt)
 		verdict := "allow"
 		if i == 0 {
 			verdict = "deny"
@@ -113,7 +114,7 @@ func TestInProcessAuditLossAndPeerFiltering(t *testing.T) {
 	loss := func(reason string, count uint64) {
 		t.Helper()
 		m := takeAuditEvent(t, s)
-		checkAuditScope(t, m, s.receipt)
+		checkAuditScope(t, m, "owned", s.receipt)
 		if m.Kind != "loss" || m.Reason != reason || m.Count != count || m.LostCountKnown != (count != 0) || m.Packet != nil || m.RuleID != "" {
 			t.Fatalf("want loss %q count=%d, got %+v", reason, count, m)
 		}
@@ -189,7 +190,7 @@ func TestAuditPublicationKeepsFilterEpoch(t *testing.T) {
 			t.Fatal(err)
 		}
 		m := takeAuditEvent(t, s)
-		checkAuditScope(t, m, next)
+		checkAuditScope(t, m, "owned", next)
 		if epoch == 1 {
 			if m.Kind != "packet" || m.Packet.Generation != next.Generation || m.RuleID != s.rules[1].ID {
 				t.Fatalf("retained filter lost attribution: %+v", m)
@@ -217,7 +218,7 @@ func TestInProcessAuditUpdateReceipt(t *testing.T) {
 		return takeAuditEvent(t, s)
 	}
 	before := decode(auditPacketFrame(1, 1, 1))
-	checkAuditScope(t, before, initial)
+	checkAuditScope(t, before, "owned", initial)
 	if before.RuleID != s.rules[1].ID || before.Kind != "packet" {
 		t.Fatalf("before: %+v", before)
 	}
@@ -231,7 +232,7 @@ func TestInProcessAuditUpdateReceipt(t *testing.T) {
 	}
 	rules[1].ID = "mutated after publication"
 	after := decode(auditPacketFrame(2, 1, 2))
-	checkAuditScope(t, after, next)
+	checkAuditScope(t, after, "owned", next)
 	if after.RuleID != strings.Repeat("f", 64) || after.Kind != "packet" {
 		t.Fatalf("after: %+v", after)
 	}

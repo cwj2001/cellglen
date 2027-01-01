@@ -29,10 +29,11 @@ const standbyQuietPeriod = 5 * time.Second
 var errStandbyRetirementPending = errors.New("standby retirement pending")
 
 type standbyEntry struct {
-	vm      *worker.Standby
-	state   standbyState
-	readyAt time.Time
-	retry   bool // excluded from claims; no irreversible retirement effect yet
+	vm        *worker.Standby
+	state     standbyState
+	readyAt   time.Time
+	networked bool
+	retry     bool // excluded from claims; no irreversible retirement effect yet
 }
 
 type standbyFlight struct {
@@ -95,6 +96,11 @@ func (p *standbyPool) start() {
 
 func (p *standbyPool) blockedLocked() bool {
 	return p.paused != nil || p.agent.selfFenced.Load() || p.agent.lifeCtx.Err() != nil
+}
+
+// networkStandbyAllowedLocked requires Agent.mu, taken before pool.mu.
+func (p *standbyPool) networkStandbyAllowedLocked() bool {
+	return p.agent.directPeer != nil && p.agent.egressAdmissionFence == ""
 }
 
 func (p *standbyPool) replenish() {
@@ -346,7 +352,14 @@ func (p *standbyPool) fill(ctx context.Context) bool {
 		return false
 	}
 	meta, ok := p.engine.StandbyTemplate(v.TemplateID, v.TemplateIdentity)
-	if !ok || int64(meta.Manifest.MemMiB)<<20 != v.Geometry.MemoryBytes || ctx.Err() != nil {
+	networked := !meta.Manifest.Vsock
+	allowed := true
+	if ok && networked {
+		p.agent.mu.Lock()
+		allowed = p.networkStandbyAllowedLocked()
+		p.agent.mu.Unlock()
+	}
+	if !ok || !allowed || int64(meta.Manifest.MemMiB)<<20 != v.Geometry.MemoryBytes || ctx.Err() != nil {
 		p.mu.Lock()
 		p.metrics.suppressed[suppressTemplate]++
 		p.endFillLocked(e, nil)
@@ -354,8 +367,8 @@ func (p *standbyPool) fill(ctx context.Context) bool {
 		return false
 	}
 	vm, err := p.engine.PrepareStandby(ctx, v.NativeID, v.TemplateID, v.TemplateIdentity)
-	p.mu.Lock()
 	if err != nil {
+		p.mu.Lock()
 		if errors.Is(err, worker.ErrResourceUnavailable) || errors.Is(err, worker.ErrFirecrackerSlotsExhausted) {
 			p.metrics.suppressed[suppressCapacity]++
 		} else {
@@ -368,17 +381,24 @@ func (p *standbyPool) fill(ctx context.Context) bool {
 		p.mu.Unlock()
 		return false
 	}
+	// Publish under the same lock order as a networked claim. A fence
+	// arriving during preparation must not expose the unfinished fill.
+	p.agent.mu.Lock()
+	p.mu.Lock()
 	e.vm = vm
-	if ctx.Err() == nil && e.state == standbyFilling && !p.blockedLocked() && p.current(vm) && p.resources.PublishStandby(vm.NativeID, vm.Geometry) {
-		e.state, e.readyAt = standbyReady, p.agent.wallTime()
+	if ctx.Err() == nil && e.state == standbyFilling && !p.blockedLocked() && (!networked || p.networkStandbyAllowedLocked()) &&
+		p.current(vm) && p.resources.PublishStandby(vm.NativeID, vm.Geometry) {
+		e.state, e.readyAt, e.networked = standbyReady, p.agent.wallTime(), networked
 		p.endFillLocked(e, nil)
 		p.mu.Unlock()
+		p.agent.mu.Unlock()
 		return true
 	}
 	// A fill may cross cancellation, a catalog change or a custody fence.
 	// This birth was never published, so rollback belongs to the filler.
 	e.state = standbyRetiring
 	p.mu.Unlock()
+	p.agent.mu.Unlock()
 	started := time.Now()
 	cleanup, cancelCleanup := p.drainContext()
 	err = p.engine.RetireStandby(cleanup, vm)

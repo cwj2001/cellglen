@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -35,7 +36,7 @@ var (
 	// ErrStandbyRetirementRetry leaves the exact anonymous standby reserved.
 	// Retirement must re-prove it before any mutation.
 	ErrStandbyRetirementRetry = errors.New("standby retirement needs reproof")
-	errStandbyTemplate        = errors.New("standby requires a resident file-backed vsock template")
+	errStandbyTemplate        = errors.New("standby requires a resident file-backed template")
 )
 
 type fcStandbyDriver interface {
@@ -43,7 +44,23 @@ type fcStandbyDriver interface {
 	fcDeadSlotCleaner
 	fcRewindStopper
 	PrepareStandby(context.Context, context.Context, string, fcSnapshot, string, fcNetwork, RuntimeCPUPlacement) (fcRun, error)
+	ClaimStandbyNetwork(context.Context, string, int, firecracker.RunIdentity, firecracker.NetworkPlan) (firecracker.NetworkResult, error)
 	ClaimStandby(context.Context, string, int, firecracker.RunIdentity, firecracker.ClaimConfiguration) error
+	DownDeadNetwork(context.Context, string, int, firecracker.RunIdentity) error
+}
+
+// NetworkStandbyEligible reports whether the captured policy and port mappings
+// can use a networked standby. Request and node eligibility are checked separately.
+func NetworkStandbyEligible(i core.Instance) bool {
+	if i.Egress.HasBroker() || i.Egress.HasCredentialRoutes() || len(i.Egress.BrokerHosts) != 0 {
+		return false
+	}
+	for _, port := range i.Ports {
+		if port.HostPort != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // StandbyTemplate checks local availability and returns only standby geometry
@@ -62,7 +79,7 @@ func (f *Firecracker) StandbyTemplate(templateID, identity string) (TemplateMeta
 }
 
 func (f *Firecracker) standbyTemplateReady(tpl fcValidatedTemplate, identity string) bool {
-	if tpl.identity != identity || !tpl.manifest.Vsock || tpl.loadFailed || tpl.manifest.BaseImageSHA256 != "" && f.BaseStore == nil ||
+	if tpl.identity != identity || tpl.loadFailed || tpl.manifest.BaseImageSHA256 != "" && f.BaseStore == nil ||
 		!firecracker.IsTemplateSnapshotID(fcTemplateBasePrefix+identity) || tpl.cacheDir != f.templateBundleDir(identity) {
 		return false
 	}
@@ -184,13 +201,13 @@ func (f *Firecracker) PrepareStandby(ctx context.Context, nativeID, templateID, 
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err = claim.BeginNative(); err != nil {
+	if err = claim.beginNative(!m.Vsock); err != nil {
 		return nil, err
 	}
 	entered = true
 	var network fcNetwork
 	// Anonymous preparation must not evict another standby to acquire a slot.
-	network, err = f.reserveSlot(nativeID, fcNetwork{Vsock: true, BaseImageSHA256: m.BaseImageSHA256, RootfsInit: &m.Init})
+	network, err = f.reserveSlot(nativeID, fcNetwork{Vsock: m.Vsock, BaseImageSHA256: m.BaseImageSHA256, RootfsInit: &m.Init})
 	if err != nil {
 		// A failed publication can leave a visible record without authority
 		// to remove it. Never delete a record that this attempt didn't acquire.
@@ -201,7 +218,29 @@ func (f *Firecracker) PrepareStandby(ctx context.Context, nativeID, templateID, 
 	standby.Slot = network.Index
 	input := fcSnapshot{
 		Mem: filepath.Join(tpl.cacheDir, "snapshot.mem"), State: filepath.Join(tpl.cacheDir, "snapshot.state"), VolumeSlots: m.VolumeSlots,
-		Vsock: &firecracker.VsockConfig{GuestCID: firecracker.VsockMinGuestCID, UDSPath: firecracker.JailVsockSock},
+	}
+	if network.Vsock {
+		input.Vsock = &firecracker.VsockConfig{GuestCID: firecracker.VsockMinGuestCID, UDSPath: firecracker.JailVsockSock}
+	} else {
+		stage = "network"
+		helperCtx, helper := f.w.config.HelperContext(ctx), f.w.config.Helper
+		plan, planErr := firecracker.PrepareNetwork(helperCtx, helper, nativeID, network.Index,
+			firecracker.NetworkRequest{Request: egress.Request{Native: &egress.Selection{Mode: egress.Deny}}})
+		if planErr != nil {
+			return nil, planErr
+		}
+		// Explicitly publish nothing, even if a caller carries a routing ceiling.
+		plan.PublishedTCPRanges = []egress.PortRange{}
+		applied, applyErr := firecracker.ApplyNetwork(helperCtx, helper, nativeID, network.Index, plan, nil)
+		if applyErr != nil {
+			return nil, applyErr
+		}
+		// The anonymous namespace has no tenant receipt or guest configuration.
+		network.Namespace, network.TapName, network.GuestMAC = applied.Namespace, applied.Tap, applied.GuestMAC
+		if err = f.writeNetwork(nativeID, network); err != nil {
+			return nil, err
+		}
+		stage = "native restore"
 	}
 	if m.BaseImageSHA256 != "" {
 		if err = f.pinSnapshotBase(m.BaseImageSHA256, "vm:"+nativeID); err != nil {
@@ -290,7 +329,7 @@ func (f *Firecracker) provisionStandby(ctx context.Context, i core.Instance, s c
 		span = phasetrace.StartFromContext(ctx, phasetrace.CategoryCreate, name)
 	}
 	var claim *TakeoverClaim
-	var attempted, resumed, rejected, finishing, ready bool
+	var attempted, claimResumeDispatched, claimNotDispatched, resumed, rejected, finishing, ready bool
 	defer func() {
 		span.End()
 		if ready {
@@ -335,7 +374,8 @@ func (f *Firecracker) provisionStandby(ctx context.Context, i core.Instance, s c
 			if state != nativeClaimed {
 				state = nativeClaiming
 			}
-			retireErr := f.retireStandby(cleanup, i, *standby, run, state, resumed, settleErr)
+			stopIfLive := !claimResumeDispatched || claimNotDispatched || resumed
+			retireErr := f.retireStandby(cleanup, i, *standby, run, state, stopIfLive, settleErr)
 			complete, uncertain = retireErr == nil, retireErr != nil
 			err = errors.Join(err, retireErr)
 			if complete && rejected {
@@ -391,15 +431,17 @@ func (f *Firecracker) provisionStandby(ctx context.Context, i core.Instance, s c
 	drives, _ := ctx.Value(fcVolumeDrivesKey{}).([]FCVolumeDrive)
 	q := EffectiveQoS(ctx)
 	if !supported || i.TemplateID != standby.TemplateID || mode != BootModeSnapshotRestore || !f.standbyTemplateReady(tpl, standby.TemplateIdentity) ||
-		i.StorageMode != "none" || !s.Empty() || !f.AirGappedEligible(i) || len(drives) != 0 || len(sharedDirMounts(ctx)) != 0 ||
-		VolumeMountModeFromContext(ctx) == MountRequireExisting || q.NetworkConnLimit != nil {
+		i.StorageMode != "none" || !s.Empty() || len(drives) != 0 || len(sharedDirMounts(ctx)) != 0 ||
+		VolumeMountModeFromContext(ctx) == MountRequireExisting ||
+		tpl.manifest.Vsock && (!f.AirGappedEligible(i) || q.NetworkConnLimit != nil) ||
+		!tpl.manifest.Vsock && (!NetworkStandbyEligible(i) || f.auditAttach == nil) {
 		return result, errors.New("instance is ineligible for standby activation")
 	}
 	if err = validateInstanceStorage(i, s); err != nil {
 		return result, err
 	}
 	network, err := f.readNetwork(standby.NativeID)
-	if err != nil || !network.Vsock || network.Index != standby.Slot {
+	if err != nil || network.Vsock != tpl.manifest.Vsock || network.Index != standby.Slot {
 		return result, errors.Join(errNativeBinding, err)
 	}
 	origin, err := f.readVMOriginByNativeID(standby.NativeID)
@@ -414,12 +456,36 @@ func (f *Firecracker) provisionStandby(ctx context.Context, i core.Instance, s c
 	if err != nil {
 		return result, err
 	}
+	f.takeNetworkPlan(i.ID)
+	config := firecracker.ClaimConfiguration{DriveRateLimit: q.DriveRateLimit}
+	if !network.Vsock {
+		stage = "network"
+		phase("network")
+		ports, ranges := f.publishedTCPRangesForPolicy(i.Ports, PublishedTCPRangesFromContext(ctx))
+		applied, claimErr := driver.ClaimStandbyNetwork(ctx, standby.NativeID, standby.Slot, firecracker.RunIdentity(run), firecracker.NetworkPlan{
+			Policy: i.Egress, PublishedTCP: ports, PublishedTCPRanges: ranges, RequestedConnLimit: q.NetworkConnLimit,
+		})
+		if claimErr != nil {
+			rejected = firecracker.ClaimRejected(claimErr)
+			return result, claimErr
+		}
+		network.Receipt, network.Guest = applied.Receipt, applied.Guest
+		if err = f.writeNetwork(i.ID, network); err != nil {
+			return result, err
+		}
+		if err = f.auditAttach(ctx, f.w.config.Helper, i.ID, network.Index, network.Receipt); err != nil {
+			return result, err
+		}
+		config.NetworkRateLimit, config.ExpectedReceipt = q.NetworkRateLimit, &network.Receipt
+	}
 	stage = "native restore"
 	phase("vmm_restore")
 	f.diagnostics.forget(i.ID)
-	err = driver.ClaimStandby(ctx, standby.NativeID, standby.Slot, firecracker.RunIdentity(run), firecracker.ClaimConfiguration{DriveRateLimit: q.DriveRateLimit})
+	claimResumeDispatched = true
+	err = driver.ClaimStandby(ctx, standby.NativeID, standby.Slot, firecracker.RunIdentity(run), config)
 	if err != nil {
 		rejected = firecracker.ClaimRejected(err)
+		claimNotDispatched = firecracker.ClaimNotDispatched(err)
 		return result, err
 	}
 	resumed = true
@@ -544,7 +610,7 @@ func (f *Firecracker) retireStandby(ctx context.Context, i core.Instance, standb
 		if err := f.proveNoVMResidue(i.ID); err != nil {
 			return err
 		}
-	} else if err != nil || !network.Vsock || network.Index != standby.Slot {
+	} else if err != nil || network.Index != standby.Slot {
 		if standbyNetworkReadFailure(err) {
 			return retry(err)
 		}
@@ -554,13 +620,15 @@ func (f *Firecracker) retireStandby(ctx context.Context, i core.Instance, standb
 	if err != nil {
 		return retry(err)
 	}
+	exactSlot := st.Slot != 0 && st.Slot == standby.Slot && st.AirGapped == network.Vsock && !st.UFFD && st.Pager == (firecracker.RunIdentity{})
 	if run == (fcRun{}) {
-		if st != (firecracker.Status{}) {
+		// Failed spawn can leave a stopped birth before the node received
+		// its receipt. The helper must clean that exact dead slot, not kill it.
+		if st != (firecracker.Status{}) && (st.Alive || !exactSlot) {
 			return errNativeBinding
 		}
 	} else {
-		if run.PID <= 1 || run.StartTicks == 0 || st.Slot != standby.Slot || !st.AirGapped || st.UFFD ||
-			st.Pager != (firecracker.RunIdentity{}) || fcRun(st.Run) != run {
+		if run.PID <= 1 || run.StartTicks == 0 || !exactSlot || fcRun(st.Run) != run {
 			return errNativeBinding
 		}
 		if st.Alive && (!stopIfLive || r.birth.PID == 0) {

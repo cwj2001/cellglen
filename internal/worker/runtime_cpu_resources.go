@@ -1017,6 +1017,11 @@ func (c *StartupClaim) launchNative(cmd *exec.Cmd) (RuntimeCPUPlacement, error) 
 	c.startAttempted = true
 	if n.runtimeCPU == nil {
 		n.mu.Unlock()
+		if c.standbyNetworkOnly {
+			if err := c.commitStandbySpawnIntent(); err != nil {
+				return placement, err
+			}
+		}
 		if cmd != nil {
 			return placement, cmd.Start()
 		}

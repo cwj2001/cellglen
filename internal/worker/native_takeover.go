@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -435,7 +436,8 @@ func (x *StandbyReservation) authenticate(ctx context.Context, f *Firecracker) e
 		f.netByID[source] != 0 && f.netByID[source] != network.Index || f.netUsed[network.Index] != "" && f.netUsed[network.Index] != source
 	f.netMu.RUnlock()
 	driver, ok := f.driver.(fcCustodyDriver)
-	if !ok || conflict || !network.Vsock {
+	if !ok || conflict || x.standby.Slot != 0 && network.Index != x.standby.Slot ||
+		!network.Vsock && network.Namespace != fmt.Sprintf("cgvm-%d", network.Index) {
 		return errIndeterminateCustody
 	}
 	// Status-by-ID consults the helper's synchronized, unique slot index.
@@ -448,7 +450,7 @@ func (x *StandbyReservation) authenticate(ctx context.Context, f *Firecracker) e
 	if err != nil {
 		return err
 	}
-	if !status.Alive || !status.AirGapped || status.UFFD || status.Slot != network.Index ||
+	if !status.Alive || status.AirGapped != network.Vsock || status.UFFD || status.Pager != (firecracker.RunIdentity{}) || status.Slot != network.Index ||
 		status.Run != (firecracker.RunIdentity{PID: int(x.standby.Birth.PID), StartTicks: x.standby.Birth.StartTicks}) {
 		return errIndeterminateCustody
 	}

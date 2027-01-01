@@ -108,7 +108,7 @@ func TestAuditDaemonInputValidation(t *testing.T) {
 		{"relative", "owned", 7, r}, {"/opt/../helper", "owned", 7, r}, {"/helper", "../id", 7, r},
 		{"/helper", "owned", 0, r}, {"/helper", "owned", 32768, r}, {"/helper", "owned", 7, NetworkReceipt{}},
 	} {
-		_, openErr := OpenAudit(t.Context(), tc.helper, tc.id, tc.slot, tc.receipt)
+		_, openErr := OpenAudit(t.Context(), tc.helper, "", tc.id, tc.slot, tc.receipt)
 		_, rulesErr := RefreshAuditRules(t.Context(), tc.helper, tc.id, tc.slot, tc.receipt)
 		if !errors.Is(openErr, ErrNetworkIntegrity) || !errors.Is(rulesErr, ErrNetworkIntegrity) {
 			t.Errorf("invalid attachment: open=%v rules=%v", openErr, rulesErr)
@@ -136,7 +136,7 @@ func TestOpenAuditDaemonRejectsAndClosesFD(t *testing.T) {
 			}
 			defer r.Close()
 			mockAuditDaemon(t, "net-audit-open", mockRPCResult{resp: HelperRPCResponse{OK: true}, output: tc.output, fd: w})
-			stream, err := OpenAudit(t.Context(), auditTestHelper, "owned", 7, receipt)
+			stream, err := OpenAudit(t.Context(), auditTestHelper, "", "owned", 7, receipt)
 			if stream != nil || err == nil || errors.Is(err, ErrNetworkIntegrity) != tc.integrity {
 				t.Fatalf("open: stream=%v err=%v", stream, err)
 			}
@@ -148,7 +148,7 @@ func TestOpenAuditDaemonRejectsAndClosesFD(t *testing.T) {
 	}
 	t.Run("missing_fd", func(t *testing.T) {
 		mockAuditDaemon(t, "net-audit-open", mockRPCResult{resp: HelperRPCResponse{OK: true}, output: valid})
-		_, err := OpenAudit(t.Context(), auditTestHelper, "owned", 7, receipt)
+		_, err := OpenAudit(t.Context(), auditTestHelper, "", "owned", 7, receipt)
 		if err == nil || err.Error() != "audit attachment receipt mismatch or unavailable" || errors.Is(err, ErrNetworkIntegrity) {
 			t.Fatalf("missing FD: %v", err)
 		}
@@ -187,7 +187,7 @@ func TestAuditDaemonErrorsAreSanitized(t *testing.T) {
 				mockAuditDaemon(t, verb, mockRPCResult{resp: HelperRPCResponse{Error: tc.message}})
 				var err error
 				if verb == "net-audit-open" {
-					_, err = OpenAudit(t.Context(), auditTestHelper, "owned", 7, receipt)
+					_, err = OpenAudit(t.Context(), auditTestHelper, "", "owned", 7, receipt)
 				} else {
 					_, err = RefreshAuditRules(t.Context(), auditTestHelper, "owned", 7, receipt)
 				}
@@ -245,7 +245,7 @@ printf '%s\n' "$ATTACHED"
 					t.Fatal(err)
 				}
 			}
-			stream, err := OpenAudit(t.Context(), auditTestHelper, "owned", 7, receipt)
+			stream, err := OpenAudit(t.Context(), auditTestHelper, "", "owned", 7, receipt)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -262,6 +262,82 @@ printf '%s\n' "$ATTACHED"
 			}
 		})
 	}
+}
+
+func TestLegacyAuditAuthenticatesNativeIDBeforeTranslation(t *testing.T) {
+	const nativeID, logicalID = "sb-11111111111111111111111111111111", "logical-sandbox"
+	receipt := policyReceipt(t)
+	bin := t.TempDir()
+	script := `#!/bin/sh
+[ "$*" = "-n /usr/local/bin/vmm-helper net-audit --id $AUDIT_NATIVE_ID --slot 7" ] || exit 42
+printf '%s\n' "$AUDIT_MESSAGES"
+`
+	if err := os.WriteFile(filepath.Join(bin, "sudo"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv(HelperDaemonSocketEnv, "off")
+	t.Setenv("AUDIT_NATIVE_ID", nativeID)
+	encode := func(t *testing.T, messages ...AuditMessage) {
+		t.Helper()
+		var lines []string
+		for _, m := range messages {
+			b, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines = append(lines, string(b))
+		}
+		t.Setenv("AUDIT_MESSAGES", strings.Join(lines, "\n"))
+	}
+	attached := AuditMessage{Version: 1, SandboxID: nativeID, Kind: "attached", Reason: "attach",
+		Birth: receipt.Birth, BootID: receipt.BootID, PolicyDigest: receipt.PolicyDigest,
+		Generation: receipt.Generation, Receipt: &receipt, ReceivedAt: time.Now().UTC()}
+	heartbeat := attached
+	heartbeat.Kind, heartbeat.Reason, heartbeat.Receipt = "heartbeat", "", nil
+	logicalAttached := attached
+	logicalAttached.SandboxID = logicalID
+	foreignHeartbeat := heartbeat
+	foreignHeartbeat.SandboxID = "sb-22222222222222222222222222222222"
+
+	t.Run("invalid logical ID", func(t *testing.T) {
+		encode(t, attached)
+		stream, err := OpenAudit(t.Context(), auditTestHelper, nativeID, "../logical", 7, receipt)
+		if stream != nil {
+			_ = stream.Close()
+		}
+		if err == nil {
+			t.Fatal("accepted invalid logical identity for an authenticated native run")
+		}
+	})
+	t.Run("logical ID in handshake is not proof", func(t *testing.T) {
+		encode(t, logicalAttached)
+		stream, err := OpenAudit(t.Context(), auditTestHelper, nativeID, logicalID, 7, receipt)
+		if stream != nil {
+			_ = stream.Close()
+		}
+		if !errors.Is(err, ErrNetworkIntegrity) {
+			t.Fatalf("accepted pretranslated handshake identity: %v", err)
+		}
+	})
+	t.Run("native observations translated but foreign native rejected", func(t *testing.T) {
+		encode(t, attached, heartbeat, foreignHeartbeat)
+		stream, err := OpenAudit(t.Context(), auditTestHelper, nativeID, logicalID, 7, receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+		for _, kind := range []string{"attached", "heartbeat"} {
+			m, err := stream.Next()
+			if err != nil || m.Kind != kind {
+				t.Fatalf("legacy %s: %+v %v", kind, m, err)
+			}
+			checkAuditScope(t, m, logicalID, receipt)
+		}
+		if m, err := stream.Next(); m != (AuditMessage{}) || !errors.Is(err, ErrNetworkIntegrity) {
+			t.Fatalf("accepted foreign helper identity: %+v %v", m, err)
+		}
+	})
 }
 
 func auditNetlinkFile(t *testing.T, protocol int) *os.File {
@@ -288,7 +364,7 @@ func TestOpenAuditDaemonNetlinkLifecycle(t *testing.T) {
 	mockAuditDaemon(t, "net-audit-open", mockRPCResult{resp: HelperRPCResponse{OK: true}, output: auditTestReply(t, receipt), fd: file})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	s, err := OpenAudit(ctx, auditTestHelper, "owned", 7, receipt)
+	s, err := OpenAudit(ctx, auditTestHelper, "owned", "logical", 7, receipt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +382,7 @@ func TestOpenAuditDaemonNetlinkLifecycle(t *testing.T) {
 	if err != nil || first.Kind != "attached" || first.Reason != "attach" || first.Receipt == nil || *first.Receipt != receipt || first.LostCountKnown {
 		t.Fatalf("attachment: %+v %v", first, err)
 	}
-	checkAuditScope(t, first, receipt)
+	checkAuditScope(t, first, "logical", receipt)
 	select {
 	case m, ok := <-s.events:
 		t.Fatalf("idle stream woke: message=%+v open=%t", m, ok)

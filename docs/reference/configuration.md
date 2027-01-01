@@ -194,7 +194,7 @@ The controller learns and pins the incarnation of an initialized node; you do no
 
 ### Local warm standby pool
 
-`nodeagent.Config.standbyPool` is optional and disabled by default. Restart the node agent for any change, including enable or disable; live configuration reload does not apply it. Helm passes this object through as `nodeAgent.extraConfig.standbyPool`.
+`nodeagent.Config.standbyPool` is optional and disabled by default. In Helm, set `nodeAgent.config.standbyPool` using the fields below. Restart the node agent for any change, including enabling or disabling the pool; live reload does not apply it.
 
 | Field | Meaning |
 | --- | --- |
@@ -205,9 +205,16 @@ The controller learns and pins the incarnation of an initialized node; you do no
 | `templates[].templateId` | Unique valid template ID. An enabled pool needs at least one entry. A configured template must be resident and eligible before it can fill. |
 | `templates[].targetCount` | Positive refill target for the template. The sum must not exceed `maxTotalStandbys`. |
 
-The supported scope is fresh, air-gapped creates using resident, pristine `base-vsock` template artifacts on the `file` or `hybrid` memory backend. The request must match the pinned template generation and its vCPU, memory, and disk sizing. Deterministic creates, attached volumes or shared directories, non-`none` storage mode, and a network connection limit make a request ineligible. Standbys are paused and have no sandbox identity or credentials until claim; the pool does not accelerate resume, rewind, or checkpoint restore requests.
+Only fresh creates can use a standby. The pristine template must be resident on the node and use the `file` or `hybrid` memory backend. The request must match its pinned generation, vCPU count, memory, and disk size.
+
+- **Air-gapped (`base-vsock`)**: the request must qualify for vsock-only operation. A network connection limit makes it ineligible.
+- **Networked**: `bare` workloads can request `allow` egress. Static `hardened` workloads can use `deny` or numeric and domain allowlists. The host ceiling still applies, including routed IPv6. The node must use direct-peer networking, with no host port assignments. Published TCP ports and ranges, drive and network rate limits, and `networkConnLimit` are supported. Each VM starts paused with default-deny networking. Before resuming it, the node installs the tenant policy, starts auditing, and attaches a DNS proxy if needed.
+
+Deterministic creates, non-`none` storage, volumes, shared directories, and requests requiring existing mounts use the cold path. So do workloads that need credential brokering or TLS interception, including credential routes and dynamic broker hosts. The pool does not accelerate resume, rewind, or checkpoint restore.
 
 Pool targets are not reservations. Foreground admission can preempt background fills, and the node can retire idle standbys to release memory, disk, inodes, or slots. Balloon reclaim and tiered demotion coordinate with standby eviction before reclaiming active workloads. A request without an eligible, reservable standby uses the cold path. Once a standby is reserved, only a proven claim rejection followed by retirement allows a cold retry.
+
+**Upgrade and rollback:** Upgrade `vmm-helper` and the `cellglen` node agent together. Restart the resident helper daemon before enabling networked standbys. Before downgrading, disable the pool, drain idle standbys and all active sandboxes claimed from networked standbys, then run `cellglen upgrade preflight` against the rollback candidate. Resolve any retained ownership with the current binaries before downgrading. See [Upgrades](../operations/upgrades.md).
 
 ### Shared role TLS object
 

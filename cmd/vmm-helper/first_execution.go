@@ -104,6 +104,16 @@ func loadPausedSnapshot(ctx context.Context, api firstExecutionAPI, s state, dri
 	return patchSnapshotDrives(ctx, api, s.SpawnConfiguration, drive)
 }
 
+// PATCH both directions even without a budget: a snapshot may carry limits.
+func patchSnapshotNetwork(ctx context.Context, api firstExecutionAPI, limit *firecracker.NetworkRateLimitConfig) error {
+	if limit == nil {
+		limit = &firecracker.NetworkRateLimitConfig{}
+	}
+	body := map[string]any{"iface_id": "eth0"}
+	limit.ApplyPATCH(body)
+	return api(ctx, http.MethodPatch, "/network-interfaces/eth0", body)
+}
+
 func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, mode string, inventory []netip.Addr, api firstExecutionAPI) error {
 	if s.ExecutionStarted || s.StandbyState != "" {
 		return errors.New("guest execution already started or reserved for standby")
@@ -128,12 +138,7 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 			return err
 		}
 		if !s.AirGapped {
-			if network == nil {
-				network = &firecracker.NetworkRateLimitConfig{}
-			}
-			body := map[string]any{"iface_id": "eth0"}
-			network.ApplyPATCH(body)
-			if err := api(ctx, http.MethodPatch, "/network-interfaces/eth0", body); err != nil {
+			if err := patchSnapshotNetwork(ctx, api, network); err != nil {
 				return err
 			}
 		}
@@ -294,6 +299,7 @@ func (m *bootMonitor) close() {
 func (h *authority) finishBoot(m *bootMonitor, s state, configuration firecracker.JailConfig, peerGID int) error {
 	s.StandbyState = ""
 	s.ClaimAttempted = false
+	s.NetworkClaiming, s.NetworkClaimed = false, false
 	s.recordBoot(configuration)
 	if err := h.save(s); err != nil {
 		return err
@@ -312,19 +318,29 @@ func (h *authority) finishBoot(m *bootMonitor, s state, configuration firecracke
 
 func (s state) validateStandby(c firecracker.JailConfig) error {
 	cfg := s.SpawnConfiguration
-	if !s.AirGapped || s.UFFD || !firecracker.IsTemplateSnapshotID(s.SnapshotID) ||
-		len(cfg.VolumePaths) != 0 || cfg.SharedFSSock != "" || cfg.Vsock == nil {
-		return errors.New("standby requires a file-backed air-gapped template without attached volumes or sharedfs")
+	if s.UFFD || !firecracker.IsTemplateSnapshotID(s.SnapshotID) || len(cfg.VolumePaths) != 0 || cfg.SharedFSSock != "" {
+		return errors.New("standby requires a file-backed template without attached volumes or sharedfs")
+	}
+	if s.AirGapped {
+		if cfg.Vsock == nil || s.Policy != nil {
+			return errors.New("air-gapped standby requires vsock and no network policy")
+		}
+	} else if cfg.Vsock != nil || s.Policy == nil || len(s.HostStoragePorts) != 0 || len(s.CredentialBrokerPorts) != 0 || s.Restore {
+		return errors.New("networked standby requires a fresh network without vsock, storage or broker ports")
 	}
 	return cfg.Validate(true, c.MaxCaptureMiB)
 }
 
 var errStandbyBinaryChanged = errors.New("standby VMM binary changed since spawn")
 
-func (h *authority) authorizeStandby(c firecracker.JailConfig, s state) error {
-	if err := authorizeAirGappedSlot(c, s); err != nil {
+func (h *authority) authorizeStandby(c firecracker.JailConfig, s state, inventory []netip.Addr) error {
+	if err := authorizeSlotBoot(c, s, inventory); err != nil {
 		return errors.Join(errBootPolicyChanged, err)
 	}
+	return h.verifyStandbyBinary(s)
+}
+
+func (h *authority) verifyStandbyBinary(s state) error {
 	stamp, err := h.binaryIdentity()
 	if err != nil {
 		return err
@@ -356,21 +372,29 @@ func (h *authority) boot(peerGID int, s state, mode string, run firecracker.RunI
 		return errors.Join(errors.New("recorded VMM unavailable before first execution"), err)
 	}
 	if mode == "standby" {
+		if s.NetworkClaiming || s.NetworkClaimed {
+			return errors.New("standby network claim already started")
+		}
 		if err := s.validateStandby(h.config); err != nil {
 			return err
 		}
-	}
-	var inventory []netip.Addr
-	if !s.AirGapped {
-		var err error
-		inventory, _, err = h.inspectNetworkWithInventory(s)
-		if err != nil {
-			return err
+		if !s.AirGapped {
+			if err := isAnonymousStandbyPolicy(s); err != nil {
+				return err
+			}
 		}
 	}
 	return h.currentBootPolicy(func(configuration firecracker.JailConfig) error {
+		var inventory []netip.Addr
+		if !s.AirGapped {
+			var err error
+			inventory, _, err = h.inspectNetworkWithInventoryForConfig(&configuration, s)
+			if err != nil {
+				return err
+			}
+		}
 		if mode == "standby" {
-			if err := h.authorizeStandby(configuration, s); err != nil {
+			if err := h.authorizeStandby(configuration, s, inventory); err != nil {
 				return err
 			}
 		}
@@ -386,7 +410,12 @@ func (h *authority) boot(peerGID int, s state, mode string, run firecracker.RunI
 			if err := loadPausedSnapshot(ctx, api, s, s.driveLimit(configuration)); err != nil {
 				return err
 			}
-			if err := verifyRestoreVsock(ctx, m.client, true, s.SpawnConfiguration.Vsock); err != nil {
+			if s.AirGapped {
+				err = verifyRestoreVsock(ctx, m.client, true, s.SpawnConfiguration.Vsock)
+			} else {
+				err = verifyRestoreNetworked(ctx, m.client)
+			}
+			if err != nil {
 				return err
 			}
 			s.StandbyState = firecracker.StandbyPrepared
@@ -408,32 +437,51 @@ func (h *authority) boot(peerGID int, s state, mode string, run firecracker.RunI
 }
 
 // withCustody has matched the native ID and slot under the slot lock.
-func (h *authority) claimResume(ctx context.Context, peerGID int, s state, run firecracker.RunIdentity, data []byte) (result error) {
-	if s.ExecutionStarted || s.ClaimAttempted || s.StandbyState != firecracker.StandbyPrepared || s.VMM != run {
+func (s state) checkPreparedBirth(run firecracker.RunIdentity) error {
+	if s.ExecutionStarted || s.ClaimAttempted || s.NetworkClaiming || s.StandbyState != firecracker.StandbyPrepared || s.VMM != run {
 		return errors.New("standby is not prepared for this birth")
-	}
-	if err := s.validateStandby(h.config); err != nil {
-		return err
 	}
 	if alive, err := live(s.VMM); err != nil || !alive {
 		return errors.Join(errors.New("prepared VMM unavailable"), err)
 	}
+	return nil
+}
+
+func (s state) failClaim(cause error, rejected bool) error {
+	if killErr := firecracker.KillIdentity(s.VMM); killErr != nil {
+		return errors.Join(cause, killErr)
+	}
+	if rejected && s.StandbyState == firecracker.StandbyPrepared {
+		return &provenClaimRejection{cause}
+	}
+	return cause
+}
+
+func (h *authority) claimResume(ctx context.Context, peerGID int, s state, run firecracker.RunIdentity, data []byte) (result error) {
+	if err := s.checkPreparedBirth(run); err != nil {
+		return err
+	}
+	if err := s.validateStandby(h.config); err != nil {
+		return err
+	}
 	claim, err := firecracker.DecodeClaimConfiguration(data)
 	if err != nil {
 		return err
+	}
+	if s.AirGapped {
+		if s.NetworkClaimed || claim.NetworkRateLimit != nil || claim.ExpectedReceipt != nil {
+			return errors.New("air-gapped standby cannot claim a network")
+		}
+	} else if !s.NetworkClaimed || claim.ExpectedReceipt == nil {
+		return errors.New("networked standby requires a completed network claim")
 	}
 
 	// Only this matched, live, still-paused birth is ours to kill. A save
 	// failure, lost resume ACK or failed handoff is never a rejection proof.
 	rejected := false
 	defer func() {
-		if result == nil {
-			return
-		}
-		if killErr := firecracker.KillIdentity(s.VMM); killErr != nil {
-			result = errors.Join(result, killErr)
-		} else if rejected && s.StandbyState == firecracker.StandbyPrepared {
-			result = &provenClaimRejection{result}
+		if result != nil {
+			result = s.failClaim(result, rejected)
 		}
 	}()
 	return h.currentBootPolicy(func(configuration firecracker.JailConfig) error {
@@ -443,7 +491,19 @@ func (h *authority) claimResume(ctx context.Context, peerGID int, s state, run f
 		}
 		defer m.close()
 		// Only a verified, still private monitor can support a rejection proof.
-		if err := h.authorizeStandby(configuration, s); err != nil {
+		var inventory []netip.Addr
+		if !s.AirGapped {
+			if s.Receipt != *claim.ExpectedReceipt {
+				rejected = true
+				return errors.New("standby network receipt changed before resume")
+			}
+			inventory, _, err = h.inspectNetworkWithInventoryForConfig(&configuration, s)
+			if err != nil {
+				rejected = true
+				return err
+			}
+		}
+		if err := h.authorizeStandby(configuration, s, inventory); err != nil {
 			rejected = errors.Is(err, errBootPolicyChanged) || errors.Is(err, errStandbyBinaryChanged)
 			return err
 		}
@@ -460,6 +520,14 @@ func (h *authority) claimResume(ctx context.Context, peerGID int, s state, run f
 		if err := patchSnapshotDrives(ctx, api, s.SpawnConfiguration, s.driveLimit(configuration)); err != nil {
 			rejected = true
 			return err
+		}
+		if !s.AirGapped {
+			s.SpawnConfiguration.NetworkRateLimit = claim.NetworkRateLimit
+			network := qos.ClampNetwork(configuration.NetworkRateLimit, claim.NetworkRateLimit)
+			if err := patchSnapshotNetwork(ctx, api, network); err != nil {
+				rejected = true
+				return err
+			}
 		}
 		// Consumption is durable before the monitor can see a resume. Never
 		// roll it back, even if the PATCH fails or its reply is lost.
@@ -527,25 +595,50 @@ func monitorMutation(client *http.Client) firstExecutionAPI {
 	}
 }
 
-func verifyRestoreVsock(ctx context.Context, client *http.Client, airGapped bool, expected *firecracker.VsockConfig) error {
-	// Firecracker v1.17 restores the vsock device, CID and jailed UDS
-	// from the snapshot; do not PUT a second vsock device.
+type restoredDevices struct {
+	Interfaces []struct {
+		IfaceID     string `json:"iface_id"`
+		HostDevName string `json:"host_dev_name"`
+	} `json:"network-interfaces"`
+	Vsock *firecracker.VsockConfig `json:"vsock"`
+}
+
+func readRestoredDevices(ctx context.Context, client *http.Client) (restoredDevices, error) {
+	var devices restoredDevices
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://firecracker/vm/config", nil)
 	if err != nil {
-		return err
+		return devices, err
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return errors.New("restored VMM configuration unavailable")
+		return devices, errors.New("restored VMM configuration unavailable")
 	}
 	defer response.Body.Close()
-	var configuration struct {
-		Interfaces []json.RawMessage        `json:"network-interfaces"`
-		Vsock      *firecracker.VsockConfig `json:"vsock"`
+	if response.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(response.Body, 65536)).Decode(&devices) != nil {
+		return devices, errors.New("invalid restored VMM configuration")
 	}
-	if response.StatusCode != http.StatusOK ||
-		json.NewDecoder(io.LimitReader(response.Body, 65536)).Decode(&configuration) != nil ||
-		(airGapped && len(configuration.Interfaces) != 0) || configuration.Vsock == nil ||
+	return devices, nil
+}
+
+func verifyRestoreNetworked(ctx context.Context, client *http.Client) error {
+	devices, err := readRestoredDevices(ctx, client)
+	if err != nil {
+		return err
+	}
+	if devices.Vsock != nil || len(devices.Interfaces) != 1 || devices.Interfaces[0].IfaceID != "eth0" || devices.Interfaces[0].HostDevName != "tap0" {
+		return errors.New("snapshot does not match the standby network interface")
+	}
+	return nil
+}
+
+func verifyRestoreVsock(ctx context.Context, client *http.Client, airGapped bool, expected *firecracker.VsockConfig) error {
+	// Firecracker v1.17 restores the vsock device, CID and jailed UDS
+	// from the snapshot; do not PUT a second vsock device.
+	configuration, err := readRestoredDevices(ctx, client)
+	if err != nil {
+		return err
+	}
+	if (airGapped && len(configuration.Interfaces) != 0) || configuration.Vsock == nil ||
 		configuration.Vsock.GuestCID != expected.GuestCID || configuration.Vsock.UDSPath != expected.UDSPath {
 		return errors.New("snapshot does not match the slot's vsock configuration")
 	}

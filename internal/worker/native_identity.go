@@ -327,6 +327,11 @@ func (f *Firecracker) resolveRunBinding(id string) runBinding {
 	return runBinding{id, id}
 }
 
+// NativeIDFor returns the helper's run ID for a logical sandbox.
+func (f *Firecracker) NativeIDFor(sandboxID string) string {
+	return f.resolveRunBinding(sandboxID).nativeID
+}
+
 func (f *Firecracker) resourceSID(nativeID string) string {
 	return f.resolveRunBinding(nativeID).resourceSID
 }

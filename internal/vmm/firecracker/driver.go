@@ -444,6 +444,17 @@ func ClaimRejected(err error) bool {
 	return errors.As(err, &rejected)
 }
 
+type claimNotDispatchedError struct{ error }
+
+func (e *claimNotDispatchedError) Unwrap() error { return e.error }
+
+// ClaimNotDispatched reports that the helper never received claim-resume.
+// The caller can retire the paused birth, but this does not permit replay.
+func ClaimNotDispatched(err error) bool {
+	var undispatched *claimNotDispatchedError
+	return errors.As(err, &undispatched)
+}
+
 type spawnACKLostError struct{ cause error }
 
 func (e *spawnACKLostError) Error() string { return "Firecracker spawn ACK lost: " + e.cause.Error() }
@@ -611,31 +622,68 @@ func (d *Driver) restoreFile(ctx context.Context, id string, s Snapshot, rootfs 
 	if err != nil {
 		return RunIdentity{}, err
 	}
-	if standby && (s.Rewind || !IsTemplateSnapshotID(snapshot) || n.Slot < 1 || n.Namespace != "" ||
-		s.Vsock == nil || s.SharedFSSock != "" || len(s.VolumePaths) != 0) {
-		return RunIdentity{}, errors.New("standby requires a fresh air-gapped template without attached volumes or sharedfs")
+	if standby {
+		airGapped := n.Slot >= 1 && n.Namespace == "" && s.Vsock != nil
+		networked := n.Slot == 0 && n.Namespace != "" && s.Vsock == nil
+		if s.Rewind || !IsTemplateSnapshotID(snapshot) || (!airGapped && !networked) || s.SharedFSSock != "" || len(s.VolumePaths) != 0 {
+			return RunIdentity{}, errors.New("standby requires a fresh template with matching network mode and without attached volumes or sharedfs")
+		}
 	}
 	return d.start(ctx, id, rootfs, n, p, startOptions{
 		snapshotID: snapshot, rewind: s.Rewind, standby: standby, configuration: s.spawnConfiguration(),
 	})
 }
 
-// ClaimStandby consumes one prepared birth. An error without ClaimRejected
-// leaves execution uncertain, even on cancellation or daemon overload.
+func validStandbyBirth(id string, slot int, run RunIdentity) bool {
+	return validID.MatchString(id) && slot >= 1 && slot <= 32767 && run.PID > 1 && run.StartTicks != 0
+}
+
+// ClaimStandby consumes one prepared birth. An error without ClaimRejected or
+// ClaimNotDispatched leaves execution uncertain.
 func (d *Driver) ClaimStandby(ctx context.Context, id string, slot int, run RunIdentity, cfg ClaimConfiguration) error {
-	if !validID.MatchString(id) || slot < 1 || slot > 32767 || run.PID <= 1 || run.StartTicks == 0 {
-		return errors.New("invalid standby birth")
+	if !validStandbyBirth(id, slot, run) {
+		return &claimNotDispatchedError{errors.New("invalid standby birth")}
 	}
 	if err := cfg.validate(); err != nil {
-		return err
+		return &claimNotDispatchedError{err}
 	}
 	input, err := json.Marshal(cfg)
 	if err != nil {
-		return err
+		return &claimNotDispatchedError{err}
 	}
 	args := run.appendBirthFlags([]string{"claim-resume", "--id", id, "--slot", strconv.Itoa(slot)})
 	_, err = d.helperInput(ctx, input, args...)
 	return err
+}
+
+// ClaimStandbyNetwork replaces the anonymous policy of an exact paused birth.
+// It does not resume the VMM.
+func (d *Driver) ClaimStandbyNetwork(ctx context.Context, id string, slot int, run RunIdentity, plan NetworkPlan) (NetworkResult, error) {
+	if !validStandbyBirth(id, slot, run) {
+		return NetworkResult{}, errors.New("invalid standby birth")
+	}
+	input, err := json.Marshal(plan)
+	if err != nil || len(input) > NetworkInputLimit {
+		return NetworkResult{}, errors.New("invalid network helper input")
+	}
+	args := run.appendBirthFlags([]string{"net-claim", "--id", id, "--slot", strconv.Itoa(slot)})
+	var out []byte
+	err = networkMutations.run(ctx, args[0], func() error {
+		var err error
+		out, err = d.helperInput(ctx, input, args...)
+		return err
+	})
+	if err != nil {
+		return NetworkResult{}, err
+	}
+	result, err := decodeNetworkResult(out, slot, plan.Policy, "claimed")
+	if err != nil {
+		return NetworkResult{}, err
+	}
+	if result.Receipt.Generation != 1 {
+		return NetworkResult{}, errors.New("invalid claimed network receipt generation")
+	}
+	return result, nil
 }
 
 // RestoreWithUFFD uses the caller's listener as the only RAM source. Mem
@@ -854,6 +902,16 @@ func (d *Driver) Status(ctx context.Context, id string) (Status, error) {
 	}
 	return s, err
 }
+
+// StatusSlot takes the helper's exact slot lock even when the ID index has
+// no entry yet. Zero must never silently select an unlocked index lookup.
+func (d *Driver) StatusSlot(ctx context.Context, id string, slot int) (Status, error) {
+	if slot < 1 || slot > 32767 {
+		return Status{}, errors.New("invalid status slot")
+	}
+	return d.statusSlot(ctx, id, slot)
+}
+
 func (d *Driver) statusSlot(ctx context.Context, id string, slot int) (Status, error) {
 	var s Status
 	if _, err := d.vm(id); err != nil {
@@ -896,14 +954,29 @@ func (d *Driver) KillUFFDRun(ctx context.Context, id string, slot int, run RunId
 	return err
 }
 
+func validDeadSlotIdentity(id string, slot int, run RunIdentity) bool {
+	return validID.MatchString(id) && slot >= 1 && slot <= 32767 &&
+		(run == (RunIdentity{}) || run.PID > 1 && run.StartTicks != 0)
+}
+
 // CleanDeadSlot only retires the observed, dead air-gapped slot.
 func (d *Driver) CleanDeadSlot(ctx context.Context, id string, slot int, run RunIdentity) error {
-	if !validID.MatchString(id) || slot < 1 || slot > 32767 ||
-		(run.PID == 0) != (run.StartTicks == 0) || run.PID < 0 || run.PID == 1 {
+	if !validDeadSlotIdentity(id, slot, run) {
 		return errors.New("invalid dead slot identity")
 	}
-	_, err := d.helper(ctx, "clean", "--id", id, "--slot", strconv.Itoa(slot),
-		"--pid", strconv.Itoa(run.PID), "--start-ticks", strconv.FormatUint(run.StartTicks, 10))
+	args := run.appendBirthFlags([]string{"clean", "--id", id, "--slot", strconv.Itoa(slot)})
+	_, err := d.helper(ctx, args...)
+	return err
+}
+
+// DownDeadNetwork only retires the observed, dead networked slot. Zero birth
+// flags require the helper to prove that the reservation never had a VMM.
+func (d *Driver) DownDeadNetwork(ctx context.Context, id string, slot int, run RunIdentity) error {
+	if !validDeadSlotIdentity(id, slot, run) {
+		return errors.New("invalid dead slot identity")
+	}
+	var birthFlags [4]string
+	_, err := invokeNetwork(WithHelperSocket(ctx, d.HelperSocket), d.Helper, id, slot, "net-down", nil, run.appendBirthFlags(birthFlags[:0])...)
 	return err
 }
 
@@ -1033,9 +1106,12 @@ func (d *Driver) helperInput(ctx context.Context, input []byte, args ...string) 
 
 func (d *Driver) helperInputWithACK(ctx, ackCtx context.Context, input []byte, args ...string) ([]byte, error) {
 	spawn := len(args) > 0 && args[0] == "spawn"
-	claim := len(args) > 0 && args[0] == "claim-resume"
+	claimResume := len(args) > 0 && args[0] == "claim-resume"
+	netClaim := len(args) > 0 && args[0] == "net-claim"
+	claim := claimResume || netClaim
 	if len(args) > 0 {
-		res, used, dispatched, err := callHelperDaemonWithACK(WithHelperSocket(ctx, d.HelperSocket), d.Helper, args[0], args[1:], input, false, ackCtx)
+		// Keep net-claim's mutation permits through the bounded daemon reply.
+		res, used, dispatched, err := callHelperDaemonWithACK(WithHelperSocket(ctx, d.HelperSocket), d.Helper, args[0], args[1:], input, netClaim, ackCtx)
 		if used {
 			if res.FD != nil {
 				_ = res.FD.Close()
@@ -1045,7 +1121,9 @@ func (d *Driver) helperInputWithACK(ctx, ackCtx context.Context, input []byte, a
 				if spawn && dispatched && (!errors.As(err, &rejection) || string(res.Output) != SpawnRejectionProof) {
 					err = &spawnACKLostError{err}
 				}
-				if claim && dispatched && errors.As(err, &rejection) && string(res.Output) == ClaimRejectionProof {
+				if claimResume && !dispatched {
+					err = &claimNotDispatchedError{err}
+				} else if claim && dispatched && errors.As(err, &rejection) && string(res.Output) == ClaimRejectionProof {
 					err = &claimRejectedError{err}
 				}
 				return nil, err
@@ -1068,6 +1146,9 @@ func (d *Driver) helperInputWithACK(ctx, ackCtx context.Context, input []byte, a
 	}
 	if guardACK {
 		if err := ctx.Err(); err != nil {
+			if claimResume {
+				err = &claimNotDispatchedError{err}
+			}
 			return nil, err
 		}
 	}
@@ -1078,7 +1159,9 @@ func (d *Driver) helperInputWithACK(ctx, ackCtx context.Context, input []byte, a
 		if spawn && command.Process != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1 || string(out) != SpawnRejectionProof) {
 			cause = &spawnACKLostError{cause}
 		}
-		if claim && errors.As(err, &exit) && exit.ExitCode() == 1 && string(out) == ClaimRejectionProof {
+		if claimResume && command.Process == nil {
+			cause = &claimNotDispatchedError{cause}
+		} else if claim && errors.As(err, &exit) && exit.ExitCode() == 1 && string(out) == ClaimRejectionProof {
 			cause = &claimRejectedError{cause}
 		}
 		return nil, cause

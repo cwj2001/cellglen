@@ -318,26 +318,42 @@ func filterHostAddresses(entries []hostInterfaceAddr, protected []netip.Prefix) 
 }
 
 func (h *authority) protectedHostPrefixes() []netip.Prefix {
+	return protectedHostPrefixes(h.config.NetworkIPv6)
+}
+
+func protectedHostPrefixes(routed *firecracker.RoutedIPv6) []netip.Prefix {
 	protected := egress.ProtectedPrefixes()
-	if h != nil && h.config.NetworkIPv6 != nil {
-		protected = append(protected, h.config.NetworkIPv6.GuestPrefix, h.config.NetworkIPv6.UplinkPrefix)
+	if routed != nil {
+		protected = append(protected, routed.GuestPrefix, routed.UplinkPrefix)
 	}
 	return protected
 }
 
 func (h *authority) hostAddresses() ([]netip.Addr, error) {
+	if h == nil {
+		return h.hostAddressesForIPv6(nil)
+	}
+	return h.hostAddressesForIPv6(h.config.NetworkIPv6)
+}
+
+func (h *authority) hostAddressesForIPv6(routed *firecracker.RoutedIPv6) ([]netip.Addr, error) {
 	if h != nil && h.hostIPCache != nil {
-		entries, err := h.hostIPCache.list()
-		if err != nil {
-			return nil, err
+		// The cache skips churn for its own protected prefixes, so it cannot
+		// supply inventory for a policy with different routed prefixes.
+		cached := h.config.NetworkIPv6
+		if cached == routed || cached != nil && routed != nil && *cached == *routed {
+			entries, err := h.hostIPCache.list()
+			if err != nil {
+				return nil, err
+			}
+			return filterHostAddresses(entries, h.hostIPCache.protected)
 		}
-		return filterHostAddresses(entries, h.hostIPCache.protected)
 	}
 	entries, err := h.listHostInterfaceAddrs(nil)
 	if err != nil {
 		return nil, err
 	}
-	return filterHostAddresses(entries, h.protectedHostPrefixes())
+	return filterHostAddresses(entries, protectedHostPrefixes(routed))
 }
 
 func hostAddresses() ([]netip.Addr, error) {
@@ -1268,31 +1284,54 @@ func (h *authority) inspectNetwork(s state) error {
 	return err
 }
 
-func (h *authority) inspectNetworkWithInventory(s state) ([]netip.Addr, egress.RulesetPlan, error) {
+func (h *authority) verifyNetworkIdentity(s state) error {
 	if s.Policy == nil || s.Receipt.Validate() != nil || s.Receipt.PolicyDigest != s.Policy.Digest {
-		return nil, egress.RulesetPlan{}, errors.New("network policy receipt missing or incompatible")
+		return errors.New("network policy receipt missing or incompatible")
 	}
 	dev, ino, err := h.netnsIdentity(s.Index)
 	if err != nil {
-		return nil, egress.RulesetPlan{}, err
+		return err
 	}
 	if dev != s.Receipt.NamespaceDevice || ino != s.Receipt.NamespaceInode {
-		return nil, egress.RulesetPlan{}, errors.New("network namespace identity mismatch")
+		return errors.New("network namespace identity mismatch")
 	}
-	inventory, err := h.listHostAddresses()
-	if err != nil {
-		return nil, egress.RulesetPlan{}, err
-	}
-	plan, err := recordedNetworkPlan(h.config, s, inventory)
-	if err != nil {
-		return nil, egress.RulesetPlan{}, err
-	}
+	return nil
+}
+
+func (h *authority) verifyNetworkEnforcement(s state) error {
 	observed, err := h.enforcementDigest(s)
 	if err != nil {
-		return nil, egress.RulesetPlan{}, err
+		return err
 	}
 	if observed != s.Receipt.EnforcementDigest {
-		return nil, egress.RulesetPlan{}, errNFTMismatch
+		return errNFTMismatch
+	}
+	return nil
+}
+
+func (h *authority) inspectNetworkWithInventory(s state) ([]netip.Addr, egress.RulesetPlan, error) {
+	return h.inspectNetworkWithInventoryForConfig(nil, s)
+}
+
+func (h *authority) inspectNetworkWithInventoryForConfig(c *firecracker.JailConfig, s state) ([]netip.Addr, egress.RulesetPlan, error) {
+	if err := h.verifyNetworkIdentity(s); err != nil {
+		return nil, egress.RulesetPlan{}, err
+	}
+	// Only consult the default policy after validating the receipt.
+	// Boot callers supply the policy generation locked for first execution.
+	if c == nil {
+		c = &h.config
+	}
+	inventory, err := h.listHostAddressesForIPv6(c.NetworkIPv6)
+	if err != nil {
+		return nil, egress.RulesetPlan{}, err
+	}
+	plan, err := recordedNetworkPlan(*c, s, inventory)
+	if err != nil {
+		return nil, egress.RulesetPlan{}, err
+	}
+	if err := h.verifyNetworkEnforcement(s); err != nil {
+		return nil, egress.RulesetPlan{}, err
 	}
 	return inventory, plan, nil
 }
@@ -1306,7 +1345,7 @@ func helperFlagAllowed(verb, name string) bool {
 		return name == "id" || name == "slot" || name == "guest-port" || name == "host-port"
 	case "net-plan", "net-update", "net-inspect", "net-audit", "net-audit-open", "net-audit-rules", "audit-counters", "net-dns", "status":
 		return name == "id" || name == "slot"
-	case "kill", "clean", "net-down", "claim-resume":
+	case "kill", "clean", "net-down", "net-claim", "claim-resume":
 		return name == "id" || name == "slot" || name == "pid" || name == "start-ticks"
 	case "spawn":
 		return name == "id" || name == "slot" || name == "snapshot" || name == "group" || name == "uffd" || name == "no-nic" || name == "rewind"

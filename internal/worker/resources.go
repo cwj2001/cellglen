@@ -52,6 +52,7 @@ const (
 
 const (
 	startupCleanupPendingReason = "startup-cleanup-pending"
+	standbyNetworkOnlyReason    = "standby-network-before-spawn"
 	startupCustodyPendingReason = "native-startup-identity-pending"
 	startupCustodyUnknownReason = "native-startup-custody-unknown"
 )
@@ -839,9 +840,9 @@ func (n *NodeResources) loadCustodyFences(tx *sql.Tx) error {
 	// use a reboot retirement. Its artifacts remain charged until removal.
 	rows, err := tx.Query(`SELECT sid,bytes,charged,
 		? AND EXISTS (SELECT 1 FROM metadata m WHERE m.key=?||resident.sid AND m.value=resident.owner)
-		FROM resident WHERE reason IN (?,?) OR (phase='native-starting' AND reason=? AND (pid=0 OR start_ticks=0))`,
+		FROM resident WHERE reason IN (?,?) OR (phase='native-starting' AND reason IN (?,?) AND (pid=0 OR start_ticks=0))`,
 		n.runtimeCPU != nil && n.cfg.AllowCrashRebootRebind, runtimeCPURebootKey,
-		startupCustodyUnknownReason, runtimeCPUCustodyUnknownReason, startupCustodyPendingReason)
+		startupCustodyUnknownReason, runtimeCPUCustodyUnknownReason, startupCustodyPendingReason, standbyNetworkOnlyReason)
 	if err != nil {
 		return err
 	}
@@ -1894,6 +1895,7 @@ type StartupClaim struct {
 	transferCustodyLost             error // latched under node.mu until ownership is resolved
 	retryOwned, retryReady          bool
 	nativeIntent                    bool
+	standbyNetworkOnly              bool
 	finished                        bool
 	finishSettled                   bool // Durable Finish outcome, protected by NodeResources.mu.
 	startAttempted                  bool
@@ -1940,6 +1942,10 @@ func (c *StartupClaim) previousRun(db residentReader) (RunIdentity, error) {
 // BeginNative durably records mutation intent before invoking a native creator.
 // It is not an ownership ACK. A previous ended run cannot prove this attempt absent.
 func (c *StartupClaim) BeginNative() error {
+	return c.beginNative(false)
+}
+
+func (c *StartupClaim) beginNative(networkedStandby bool) error {
 	if err := c.lockOperation(); err != nil {
 		return err
 	}
@@ -1964,6 +1970,12 @@ func (c *StartupClaim) BeginNative() error {
 			err = errPreviousRun
 		}
 	}
+	// Without a runtime CPU group, only an explicit pre-dispatch intent can
+	// distinguish a network reservation from a VMM whose spawn ACK was lost.
+	reason := startupCustodyPendingReason
+	if networkedStandby && n.runtimeCPU == nil {
+		reason = standbyNetworkOnlyReason
+	}
 	if err == nil && n.runtimeCPU != nil {
 		err = c.beginRuntimeCPUNative()
 	} else if err == nil {
@@ -1977,9 +1989,9 @@ func (c *StartupClaim) BeginNative() error {
 					return errPreviousRun
 				}
 			}
-			_, err := tx.Exec("UPDATE resident SET phase='native-starting',reason=?,pid=0,start_ticks=0,uid=0,exe_dev=0,exe_ino=0 WHERE sid=?", startupCustodyPendingReason, c.sid)
+			_, err := tx.Exec("UPDATE resident SET phase='native-starting',reason=?,pid=0,start_ticks=0,uid=0,exe_dev=0,exe_ino=0 WHERE sid=?", reason, c.sid)
 			if err == nil && n.cfg.Disk != nil {
-				_, err = tx.Exec("UPDATE disk_resident SET phase='native-starting',reason=?,guest_inodes=COALESCE(NULLIF(?,0),guest_inodes) WHERE sid=?", startupCustodyPendingReason, c.pendingGuestInodes, c.sid)
+				_, err = tx.Exec("UPDATE disk_resident SET phase='native-starting',reason=?,guest_inodes=COALESCE(NULLIF(?,0),guest_inodes) WHERE sid=?", reason, c.pendingGuestInodes, c.sid)
 			}
 			return err
 		})
@@ -1987,6 +1999,7 @@ func (c *StartupClaim) BeginNative() error {
 	n.mu.Lock()
 	if err == nil {
 		c.nativeIntent = true
+		c.standbyNetworkOnly = reason == standbyNetworkOnlyReason
 		c.pendingGuestInodes = 0
 	} else if _, pending := errors.AsType[*runtimeCPURetirementPendingError](err); pending {
 		// Preserve the full charge (or its deferred promotion) for the previous
@@ -2000,12 +2013,44 @@ func (c *StartupClaim) BeginNative() error {
 	return err
 }
 
+// launchNative holds the claim's one-shot start exclusion. Consume the
+// network-only proof durably before the helper can receive spawn.
+func (c *StartupClaim) commitStandbySpawnIntent() error {
+	n := c.node
+	var written bool
+	err := n.batcher.Do(c.writeContext(), n.db, func(tx *sql.Tx) error {
+		if err := verifyNative(tx, c.native); err != nil {
+			return err
+		}
+		err := requireResidentUpdate(tx.Exec(`UPDATE resident SET reason=? WHERE sid=? AND owner=?
+			AND phase='native-starting' AND reason=? AND pid=0 AND start_ticks=0`,
+			startupCustodyPendingReason, c.sid, c.native.Home, standbyNetworkOnlyReason))
+		if err == nil && n.cfg.Disk != nil {
+			err = requireResidentUpdate(tx.Exec(`UPDATE disk_resident SET reason=? WHERE sid=? AND owner=?
+				AND phase='native-starting' AND reason=?`,
+				startupCustodyPendingReason, c.sid, c.native.Home, standbyNetworkOnlyReason))
+		}
+		written = err == nil
+		return err
+	})
+	if err != nil {
+		err = ledgerCommitOutcome(err, written)
+		n.mu.Lock()
+		n.latchLedgerErrLocked(err)
+		n.publishCapacityLocked()
+		n.mu.Unlock()
+		return err
+	}
+	c.standbyNetworkOnly = false
+	return nil
+}
+
 func (c *StartupClaim) registrationErrorLocked(run RunIdentity) error {
 	n := c.node
 	if c.finished {
 		return errors.New("startup claim already finished")
 	}
-	if !c.nativeIntent {
+	if !c.nativeIntent || c.standbyNetworkOnly {
 		return errors.New("native run registration requires prior durable startup intent")
 	}
 	if c.custodyUnknown || n.nativeCustodyFencedLocked(c.sid) {

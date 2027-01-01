@@ -333,6 +333,8 @@ func TestHelperFlagsCannotBecomeAlternateGrantPaths(t *testing.T) {
 	}{
 		{"net-up", "guest-port", true}, {"net-up", "host-port", true}, {"net-up", "egress", false}, {"net-up", "snapshot", false},
 		{"net-update", "guest-port", false},
+		{"net-claim", "id", true}, {"net-claim", "slot", true}, {"net-claim", "pid", true}, {"net-claim", "start-ticks", true},
+		{"net-claim", "guest-port", false}, {"net-claim", "host-port", false}, {"net-claim", "mode", false},
 		{"net-plan", "id", true}, {"net-plan", "slot", true}, {"net-audit", "group", false},
 		{"spawn", "group", true}, {"adopt", "snapshot", true}, {"list", "id", false},
 		{"spawn", "uffd", true}, {"spawn", "uffd-sock", false}, {"boot", "uffd", false}, {"adopt", "uffd", false},

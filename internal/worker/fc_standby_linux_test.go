@@ -39,9 +39,12 @@ type fcStandbyTestDriver struct {
 	status                        firecracker.Status
 	birth                         fcRun
 	fills, resumes, stops, cleans int
+	downs                         int
 	claimConfig                   firecracker.ClaimConfiguration
+	networkDriver                 *fcDriverAdapter
 	prepareError, cleanError      error
 	prepareWithoutBirth           bool
+	prepareDead                   bool
 	beforeClone                   func()
 	claim                         func() error
 	prepared                      func(fcSnapshot, string, fcNetwork)
@@ -68,9 +71,10 @@ func (d *fcStandbyTestDriver) Status(ctx context.Context, id string) (firecracke
 	return st, nil
 }
 
-func (d *fcStandbyTestDriver) PrepareStandby(ctx, ackCtx context.Context, id string, snapshot fcSnapshot, disk string, network fcNetwork, _ RuntimeCPUPlacement) (fcRun, error) {
-	if id != testStandbyID || !network.Vsock || network.Namespace != "" || network.Index == 0 || snapshot.Vsock == nil ||
-		snapshot.SharedFSSock != "" || len(snapshot.VolumePaths) != 0 || snapshot.Rewind {
+func (d *fcStandbyTestDriver) PrepareStandby(ctx, ackCtx context.Context, id string, snapshot fcSnapshot, disk string, network fcNetwork, placement RuntimeCPUPlacement) (fcRun, error) {
+	if id != testStandbyID || network.Index == 0 || network.Vsock != (snapshot.Vsock != nil) ||
+		snapshot.SharedFSSock != "" || len(snapshot.VolumePaths) != 0 || snapshot.Rewind ||
+		network.Vsock && network.Namespace != "" || !network.Vsock && (network.Namespace == "" || d.networkDriver == nil) {
 		return fcRun{}, errors.New("invalid standby spawn")
 	}
 	if d.prepared != nil {
@@ -79,7 +83,10 @@ func (d *fcStandbyTestDriver) PrepareStandby(ctx, ackCtx context.Context, id str
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.fills++
-	d.status = firecracker.Status{Run: firecracker.RunIdentity(d.birth), Slot: network.Index, Alive: true, AirGapped: true}
+	d.status = firecracker.Status{Run: firecracker.RunIdentity(d.birth), Slot: network.Index, Alive: !d.prepareDead, AirGapped: network.Vsock}
+	if !network.Vsock {
+		return d.networkDriver.PrepareStandby(ctx, ackCtx, id, snapshot, disk, network, placement)
+	}
 	if d.afterSpawn != nil {
 		if err := d.afterSpawn(ctx, ackCtx); err != nil {
 			return fcRun{}, err
@@ -91,7 +98,20 @@ func (d *fcStandbyTestDriver) PrepareStandby(ctx, ackCtx context.Context, id str
 	return d.birth, d.prepareError
 }
 
-func (d *fcStandbyTestDriver) ClaimStandby(_ context.Context, id string, slot int, run firecracker.RunIdentity, config firecracker.ClaimConfiguration) error {
+func (d *fcStandbyTestDriver) ClaimStandbyNetwork(ctx context.Context, id string, slot int, run firecracker.RunIdentity, plan firecracker.NetworkPlan) (firecracker.NetworkResult, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if id != testStandbyID || slot != d.status.Slot || run != d.status.Run || !d.status.Alive || d.status.AirGapped || d.networkDriver == nil {
+		return firecracker.NetworkResult{}, errors.New("network claim did not target exact networked birth")
+	}
+	result, err := d.networkDriver.ClaimStandbyNetwork(ctx, id, slot, run, plan)
+	if firecracker.ClaimRejected(err) {
+		d.status.Alive = false
+	}
+	return result, err
+}
+
+func (d *fcStandbyTestDriver) ClaimStandby(ctx context.Context, id string, slot int, run firecracker.RunIdentity, config firecracker.ClaimConfiguration) error {
 	d.mu.Lock()
 	if id != testStandbyID || slot != d.status.Slot || run != d.status.Run || !d.status.Alive {
 		d.mu.Unlock()
@@ -102,6 +122,9 @@ func (d *fcStandbyTestDriver) ClaimStandby(_ context.Context, id string, slot in
 	d.mu.Unlock()
 	if d.claim != nil {
 		return d.claim()
+	}
+	if d.networkDriver != nil {
+		return d.networkDriver.ClaimStandby(ctx, id, slot, run, config)
 	}
 	return nil
 }
@@ -126,6 +149,20 @@ func (d *fcStandbyTestDriver) CleanDeadSlot(_ context.Context, id string, slot i
 	d.cleans++
 	if d.cleanError != nil {
 		return d.cleanError
+	}
+	d.status = firecracker.Status{}
+	return nil
+}
+
+func (d *fcStandbyTestDriver) DownDeadNetwork(ctx context.Context, id string, slot int, run firecracker.RunIdentity) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if id != testStandbyID || d.status.Slot != slot || d.status.Run != run || d.status.Alive || d.status.AirGapped || d.networkDriver == nil {
+		return errors.New("invalid dead network cleanup target")
+	}
+	d.downs++
+	if err := d.networkDriver.DownDeadNetwork(ctx, id, slot, run); err != nil {
+		return err
 	}
 	d.status = firecracker.Status{}
 	return nil
@@ -173,6 +210,11 @@ func standbyEngineFixture(t *testing.T, base string) (*Firecracker, *fcStandbyTe
 
 func standbyEngineWithPolicy(t *testing.T, base string, memoryPolicy MemoryPolicy) (*Firecracker, *fcStandbyTestDriver, core.Instance, fcValidatedTemplate) {
 	t.Helper()
+	return standbyEngineForTransport(t, base, memoryPolicy, true)
+}
+
+func standbyEngineForTransport(t *testing.T, base string, memoryPolicy MemoryPolicy, vsock bool) (*Firecracker, *fcStandbyTestDriver, core.Instance, fcValidatedTemplate) {
+	t.Helper()
 	home := t.TempDir()
 	r := &standbyProcessProofReader{diskNumericReader: newDiskNumericReader(testDiskFrame())}
 	n, err := openNodeResources(NodeResourceConfig{
@@ -202,7 +244,7 @@ func standbyEngineWithPolicy(t *testing.T, base string, memoryPolicy MemoryPolic
 	hash := strings.Repeat("a", 64)
 	m := fctemplate.Manifest{
 		Schema: fctemplate.Schema, VCPUs: 1, MemMiB: 128, DiskSizeMB: 8, DrivePath: firecracker.JailDisk,
-		Vsock: true, VolumeSlots: 1, BaseImageSHA256: base,
+		Vsock: vsock, VolumeSlots: 1, BaseImageSHA256: base,
 		FirecrackerSHA256: hash, KernelSHA256: hash, EnvdSHA256: hash,
 		Bootstrap: fctemplate.BootstrapCapabilities{GuestNetwork: "native-v1", ProcessEnvMode: "explicit-v1", InitReady: "init-ready-v1", EnvdVersion: "1.0.0"},
 	}
@@ -495,7 +537,7 @@ func TestPrepareStandbyAndProvisionThroughReadiness(t *testing.T) {
 	result, err := f.ProvisionStandby(ctx, i, core.Storage{}, standby, mustReserveStandby(t, f, standby, i.ID))
 	fcMust(t, err)
 	if result.EnvdVersion != tpl.manifest.Bootstrap.EnvdVersion || !slices.Equal(steps, []string{"init", applicationTag, "inventory", "platform-readiness", "inventory"}) ||
-		!reflect.DeepEqual(d.claimConfig.DriveRateLimit, drive) || d.fills != 1 || d.resumes != 1 || d.stops != 0 || d.cleans != 0 {
+		!reflect.DeepEqual(d.claimConfig, firecracker.ClaimConfiguration{DriveRateLimit: drive}) || d.fills != 1 || d.resumes != 1 || d.stops != 0 || d.cleans != 0 {
 		t.Fatalf("activation didn't complete shared bootstrap in place: result=%+v steps=%v claim=%+v", result, steps, d.claimConfig)
 	}
 	assertNativeState(t, n, testLogicalSID, nativeClaimed)

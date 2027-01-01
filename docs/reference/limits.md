@@ -4,7 +4,9 @@ CellGlen targets Linux `x86_64` execution nodes with `/dev/kvm`. See [SDK compat
 
 ## Current capabilities
 
-The v0.9.7 [two-node live KVM results](../operations/benchmarks.md#v097-live-kvm) cover warm and cold readiness, slot pressure, and restart recovery. The opt-in [local `standbyPool`](configuration.md#local-warm-standby-pool) serves eligible fresh creates from resident, pristine, air-gapped `base-vsock` templates on `file` or `hybrid` memory backends. Requests must match template sizing; networked workloads, deterministic creates, volumes, and shared directories are outside this scope. Pool capacity is local to each node and is not guaranteed. See the [HTTP API](api.md) for preview-token and checkpoint planning limits.
+The v0.9.7 [two-node live KVM results](../operations/benchmarks.md#v097-live-kvm) cover warm and cold readiness, slot pressure, and restart recovery. See the [HTTP API](api.md) for preview-token and checkpoint planning limits.
+
+The opt-in [local standby pool](configuration.md#local-warm-standby-pool) (`nodeAgent.config.standbyPool` in Helm) serves matching fresh creates from resident `file` or `hybrid` templates. It supports air-gapped `base-vsock` and direct-peer networked `bare` and static `hardened` workloads. Host port assignments, credential brokering or TLS interception, deterministic creates, volumes, and shared directories require a cold start. Capacity is local and not guaranteed. Upgrade the helper and node agent together and restart the helper daemon. Drain standbys and active networked claims before downgrading.
 
 | Area | Capability |
 | --- | --- |

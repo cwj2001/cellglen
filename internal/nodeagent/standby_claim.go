@@ -12,15 +12,21 @@ import (
 // The manifest identity comes from the admission pin, not a caller's hint.
 // Only runAdmitted's fresh-create branch uses this path. The worker checks
 // boot mode, actual mounts and the pinned generation again before transfer.
-func (p *standbyPool) eligible(ctx context.Context, i core.Instance, req *CreateRequest, identity string) bool {
-	if identity == "" || req.Deterministic != nil || i.StorageMode != "none" ||
-		len(req.Volumes) != 0 || len(req.SharedDirs) != 0 || worker.EffectiveQoS(ctx).NetworkConnLimit != nil {
+func (p *standbyPool) eligible(ctx context.Context, i core.Instance, storage core.Storage, req *CreateRequest, identity string) bool {
+	if identity == "" || req.Deterministic != nil || i.StorageMode != "none" || !storage.Empty() ||
+		len(req.Volumes) != 0 || len(req.SharedDirs) != 0 || worker.VolumeMountModeFromContext(ctx) == worker.MountRequireExisting {
 		return false
 	}
 	meta, ok := p.engine.StandbyTemplate(i.TemplateID, identity)
 	m := meta.Manifest
-	return ok && meta.ManifestSHA256 == identity && m.Vsock && i.CPUCount == m.VCPUs &&
-		i.MemoryMB == m.MemMiB && i.DiskSizeMB == m.DiskSizeMB && p.engine.AirGappedEligible(i)
+	if !ok || meta.ManifestSHA256 != identity || i.CPUCount != m.VCPUs ||
+		i.MemoryMB != m.MemMiB || i.DiskSizeMB != m.DiskSizeMB {
+		return false
+	}
+	if m.Vsock {
+		return worker.EffectiveQoS(ctx).NetworkConnLimit == nil && p.engine.AirGappedEligible(i)
+	}
+	return p.agent.directPeer != nil && worker.NetworkStandbyEligible(i)
 }
 
 // The miss guard is only a hint. Never carry a selected birth across the
@@ -34,9 +40,12 @@ func (p *standbyPool) hasCandidate(templateID, identity string) bool {
 // TryClaim consumes a birth only after reserving its transfer. Another
 // identical standby cannot bypass a queued head or improve the startup fit.
 func (p *standbyPool) TryClaim(ctx context.Context, templateID, identity, sandboxID string) (*standbyEntry, *worker.StandbyReservation) {
+	// Serialize the networked reservation with changes to egress admission.
+	p.agent.mu.Lock()
+	defer p.agent.mu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e := p.matchLocked(templateID, identity); e != nil {
+	if e := p.matchLocked(templateID, identity); e != nil && (!e.networked || p.networkStandbyAllowedLocked()) {
 		if reservation, ok := p.resources.TryReserveStandby(ctx, e.vm, sandboxID); ok {
 			e.state = standbyClaiming
 			return e, reservation
@@ -65,7 +74,7 @@ func (a *Agent) provision(ctx context.Context, i core.Instance, storage core.Sto
 	p := a.standbyPool
 	var e *standbyEntry
 	var reservation *worker.StandbyReservation
-	if p != nil && p.hasCandidate(i.TemplateID, identity) && p.eligible(ctx, i, req, identity) {
+	if p != nil && p.hasCandidate(i.TemplateID, identity) && p.eligible(ctx, i, storage, req, identity) {
 		e, reservation = p.TryClaim(ctx, i.TemplateID, identity, i.ID)
 	}
 	if e == nil {

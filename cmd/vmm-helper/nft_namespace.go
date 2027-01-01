@@ -42,6 +42,19 @@ func InstallFreshNamespacePlan(plan egress.RulesetPlan, nat namespaceNATIR, nati
 	return nft(freshNamespaceScript.Replace(namespacePlanScript(plan, nat)))
 }
 
+// ReplaceNamespacePlan replaces all three attested tables in one transaction.
+// Unlike live updates, the standby claim is fenced on disk, not by a marker.
+func ReplaceNamespacePlan(plan egress.RulesetPlan, nat namespaceNATIR, native bool) error {
+	if native {
+		return ApplyNamespacePlanNetlink(plan, nat, false)
+	}
+	body := namespacePlanScript(plan, nat)
+	if body == "" {
+		return errors.New("refusing empty standby network replacement")
+	}
+	return nft("delete table inet cellglen_vmm\ndelete table inet cellglen_egress\ndelete table arp cellglen_egress\n" + body)
+}
+
 type namespaceUpdate struct {
 	plan            egress.RulesetPlan
 	nat             namespaceNATIR

@@ -747,6 +747,23 @@ lifecycle:
 {{- if kindIs "map" $cfg.balloonReclaim -}}
   {{- $_ := set $out "balloonReclaim" (omit $cfg.balloonReclaim "enableFreePageReporting") -}}
 {{- end -}}
+{{- with $cfg.standbyPool -}}
+  {{- if .enabled -}}
+    {{- $seen := dict -}}
+    {{- $remaining := int64 .maxTotalStandbys -}}
+    {{- range .templates -}}
+      {{- if hasKey $seen .templateId -}}
+        {{- fail (printf "nodeAgent.config.standbyPool has duplicate templateId %q" .templateId) -}}
+      {{- end -}}
+      {{- $_ := set $seen .templateId true -}}
+      {{- $remaining = sub $remaining .targetCount -}}
+      {{- if lt $remaining 0 -}}
+        {{- fail "nodeAgent.config.standbyPool total targetCount exceeds maxTotalStandbys" -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $_ := set $out "standbyPool" . -}}
+  {{- end -}}
+{{- end -}}
 {{- if kindIs "map" $cfg.volumes -}}
   {{- $vol := pick $cfg.volumes "backend" "catalogMode" "maxTotalBytes" "objectPrefix" -}}
   {{- if eq $vol.backend "object" -}}
