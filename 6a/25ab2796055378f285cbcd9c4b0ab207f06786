@@ -1,0 +1,33 @@
+README.md
+  s_261dd8967ad929::t_d37dd8cefeabbb 131
+docs/operations/console.md
+  s_261dd8967ad929::t_732ff12954e79b 12,44,86-100
+internal/deploymentcheck/fleet_operator_test.go
+  s_f361eb18cb1b75::t_c5f0559a09556a 5,8,12-24
+validation/test_helm_chart.py
+  s_261dd8967ad929::t_1c985e5eb20e5b 1066-1067,1072-1073,1083-1084,1106-1107,1219-1220,1223
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6a25ab2796055378f285cbcd9c4b0ab207f06786",
+  "prompts": {},
+  "sessions": {
+    "s_261dd8967ad929": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "0338415a-ac51-44e8-9d27-04477dac9c4f",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_f361eb18cb1b75": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "9fcd723a-d47c-4b68-98b5-b06df471a0d9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
