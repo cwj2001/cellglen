@@ -461,6 +461,7 @@ type state struct {
 	VMM                     firecracker.RunIdentity        `json:"vmm"`
 	SerialAppend            bool                           `json:"serialAppend,omitempty"`
 	Policy                  *egress.Captured               `json:"policy,omitempty"`
+	NetworkIPv6             *firecracker.RoutedIPv6        `json:"networkIPv6,omitempty"`
 	Restore                 bool                           `json:"restore,omitempty"`
 	AirGapped               bool                           `json:"airGapped,omitempty"`
 	Receipt                 firecracker.NetworkReceipt     `json:"receipt"`
@@ -481,6 +482,8 @@ type state struct {
 	ExecutionStarted        bool                           `json:"executionStarted,omitempty"`
 	StandbyState            string                         `json:"standbyState,omitempty"`
 	ClaimAttempted          bool                           `json:"claimAttempted,omitempty"`
+	NetworkClaiming         bool                           `json:"networkClaiming,omitempty"`
+	NetworkClaimed          bool                           `json:"networkClaimed,omitempty"`
 	BinaryStamp             *binaryIdentity                `json:"binaryStamp,omitempty"`
 	DriveFastRefillBytes    bool                           `json:"driveFastRefillBytes,omitempty"`
 	DriveFastRefillOps      bool                           `json:"driveFastRefillOps,omitempty"`

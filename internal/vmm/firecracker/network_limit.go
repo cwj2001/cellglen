@@ -64,9 +64,10 @@ func withNetworkSlot(ctx context.Context, slots chan struct{}, fn func() error) 
 
 func (l networkMutationLimiter) run(ctx context.Context, verb string, fn func() error) error {
 	switch verb {
-	case "net-up":
-		// Take create first so queued starts never occupy the slots reserved
-		// for teardown and updates. No path acquires in the reverse order.
+	case "net-up", "net-claim":
+		// Take create first so queued starts and claims never occupy the
+		// slots reserved for teardown and updates. No path acquires in the
+		// reverse order.
 		return withNetworkSlot(ctx, l.create, func() error {
 			return withNetworkSlot(ctx, l.all, fn)
 		})

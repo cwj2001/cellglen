@@ -227,10 +227,12 @@ func TestReadOnlyDiscoveryAndExactMTLSOwnerFence(t *testing.T) {
 func TestStartupStageHTTPDisclosureIsBoundedAndCauseFree(t *testing.T) {
 	for _, test := range []struct{ name, stage, expected string }{
 		{"controlled", "host listener readiness", "host listener readiness"},
+		{"network", "network", "network"},
 		{"retired hooks", "retired lifecycle hooks", "retired lifecycle hooks"},
 		{"longest controlled", "storage bootstrap transaction", "storage bootstrap transaction"},
 		{"unknown label", "private startup diagnostic", ""},
-		{"injected characters", "envd health\nsecret-token", ""},
+		{"network prefix", "network secret-token", ""},
+		{"injected characters", "network\nsecret-token", ""},
 		{"oversized", strings.Repeat("a", 97), ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -261,8 +263,12 @@ func TestStartupStageHTTPDisclosureIsBoundedAndCauseFree(t *testing.T) {
 				t.Fatalf("safe stage changed or startup disposition weakened: %+v", out)
 			}
 			nodeErr := remoteError(out).(*Error)
-			if nodeErr.StartupStage != test.expected || strings.Contains(nodeErr.Error(), "private startup diagnostic") {
-				t.Fatal("remote error lost safe stage or exposed native cause")
+			wantMessage := "execution node: execution_failed"
+			if test.expected != "" {
+				wantMessage += " (startup stage: " + test.expected + ")"
+			}
+			if nodeErr.StartupStage != test.expected || nodeErr.Error() != wantMessage {
+				t.Fatalf("remote error = %q (stage %q), want %q", nodeErr.Error(), nodeErr.StartupStage, wantMessage)
 			}
 		})
 	}

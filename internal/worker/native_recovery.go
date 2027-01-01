@@ -265,16 +265,25 @@ func (f *Firecracker) retainRecoveryFence(ctx context.Context, o nativeOwner, r 
 // FencedStandby is the only exception to agent inventory ownership. The ID
 // prefix, a stale cache entry or a fence alone is not authority for a slot.
 func (f *Firecracker) FencedStandby(ctx context.Context, id string) (bool, error) {
+	reason, err := f.fencedStandbyReason(ctx, id)
+	return reason != "", err
+}
+
+func (f *Firecracker) fencedStandbyReason(ctx context.Context, id string) (string, error) {
 	n := f.w.resources
 	o := n.nativeFor(id)
 	if o.NativeID != id || o.LogicalSID != "" || o.Home != f.w.config.Home || !o.valid(n.identity) ||
 		(!n.NativeCustodyUnknown(id) && !n.RebootRetiredUnknownCustody(id)) {
-		return false, nil
+		return "", nil
 	}
-	var authenticated bool
-	err := n.readHandle().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM resident r JOIN metadata m ON m.key=?
+	var reason string
+	err := n.readHandle().QueryRowContext(ctx, `SELECT r.reason FROM resident r JOIN metadata m ON m.key=?
 		WHERE r.sid=? AND r.owner=? AND m.value=? AND (SELECT value FROM metadata WHERE key='pool_uuid')=?
-		AND (r.reason IN (?,?) OR (r.phase='native-starting' AND r.reason=? AND (r.pid=0 OR r.start_ticks=0))))`,
-		nativeOwnerKey+id, id, o.Home, o.encoded(), o.PoolUUID, startupCustodyUnknownReason, runtimeCPUCustodyUnknownReason, startupCustodyPendingReason).Scan(&authenticated)
-	return authenticated, err
+		AND (r.reason IN (?,?) OR (r.phase='native-starting' AND r.reason IN (?,?) AND (r.pid=0 OR r.start_ticks=0)))`,
+		nativeOwnerKey+id, id, o.Home, o.encoded(), o.PoolUUID, startupCustodyUnknownReason, runtimeCPUCustodyUnknownReason,
+		startupCustodyPendingReason, standbyNetworkOnlyReason).Scan(&reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return reason, err
 }

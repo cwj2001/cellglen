@@ -792,6 +792,7 @@ func TestNFTNetlinkKernel(t *testing.T) {
 	t.Run("RulesetParity", testNFTRulesetParity)
 	t.Run("GuestConnLimits", testNFTGuestConnLimits)
 	t.Run("FreshTableCollisions", testNFTFreshTableCollisions)
+	t.Run("StandbyReplacement", testNFTStandbyReplacement)
 	t.Run("HostNAT", testNFTHostNAT)
 	t.Run("DomainLeases", testNFTDomainLeases)
 	t.Run("UpdateRecovery", testNFTUpdateRecovery)
@@ -842,6 +843,21 @@ func sameNFTBytes(t *testing.T, native, cli []byte) {
 		}
 		t.Fatalf("canonical JSON/SHA-256 mismatch at %d\nnative %s\n   cli %s", i, native[max(i-128, 0):min(i+320, len(native))], cli[max(i-128, 0):min(i+320, len(cli))])
 	}
+}
+
+func testNFTStandbyReplacement(t *testing.T) {
+	original, _ := domainNFTScenario(t, 1)
+	next := publishedNFTScenario(t, networkConfig(), []egress.PortRange{{8080, 8090}})
+	nftRequire(t, nft("flush ruleset\n"))
+	nftRequire(t, InstallFreshNamespacePlan(next.plan, next.nat, false))
+	want := canonicalRuleset(t, next.slot)
+	for _, native := range []bool{true, false} {
+		nftRequire(t, nft("flush ruleset\n"))
+		nftRequire(t, InstallFreshNamespacePlan(original.plan, original.nat, native))
+		nftRequire(t, ReplaceNamespacePlan(next.plan, next.nat, native))
+		sameNFTBytes(t, canonicalRuleset(t, next.slot), want)
+	}
+	nftRequire(t, nft("flush ruleset\n"))
 }
 
 func testNFTFreshTableCollisions(t *testing.T) {

@@ -45,6 +45,7 @@ func (h *authority) recordSpawn(s *state, spec spawnSpec, run firecracker.RunIde
 	s.BinaryStamp = &stamp
 	s.StandbyState = ""
 	s.ClaimAttempted = false
+	s.NetworkClaiming, s.NetworkClaimed = false, false
 	s.SpawnConfiguration = spec.Configuration
 	if spec.Rewind && !spec.AirGapped {
 		// The running filter keeps its installed limit until a full replacement.
@@ -410,7 +411,7 @@ func rejectionOutput(verb string, err error) string {
 		if !errors.As(err, &unproven) {
 			return firecracker.SpawnRejectionProof
 		}
-	case "claim-resume":
+	case "net-claim", "claim-resume":
 		if _, proven := err.(*provenClaimRejection); proven {
 			return firecracker.ClaimRejectionProof
 		}
@@ -469,6 +470,9 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 		}
 		if record.AirGapped != s.AirGapped || s.Rewind && (!record.ExecutionStarted || record.VMM.PID == 0) {
 			return errors.New("spawn does not match prior slot custody")
+		}
+		if !s.Rewind && (record.StandbyState != "" || record.NetworkClaiming || record.NetworkClaimed || record.ClaimAttempted) {
+			return errors.New("standby slot requires net-down before spawn")
 		}
 		if err := requireDead(record); err != nil {
 			return err
@@ -1175,7 +1179,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 	rewind := f.Bool("rewind", false, "")
 	var pid int
 	var startTicks uint64
-	if verb == "kill" || verb == "clean" || verb == "net-down" || verb == "boot" || verb == "claim-resume" {
+	if verb == "kill" || verb == "clean" || verb == "net-down" || verb == "boot" || verb == "net-claim" || verb == "claim-resume" {
 		f.IntVar(&pid, "pid", 0, "")
 		f.Uint64Var(&startTicks, "start-ticks", 0, "")
 	}
@@ -1277,6 +1281,11 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 			return err
 		}
 		defer unlock()
+		// Recovery may have observed an empty slot while this request was
+		// waiting for the lock. Do not publish on behalf of a dead peer.
+		if err := checkNetUpPeer(ctx, out); err != nil {
+			return err
+		}
 		return h.up(*id, *slot, published, plan, out)
 	case "net-update":
 		if !identifier.MatchString(*id) {
@@ -1347,7 +1356,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 		}
 		run := firecracker.RunIdentity{PID: pid, StartTicks: startTicks}
 		return h.withID(*id, *slot, func(s state) error { return h.boot(peerGID, s, *mode, run) })
-	case "claim-resume":
+	case "net-claim", "claim-resume":
 		if birthFlags != 2 || *slot < 1 || pid <= 1 || startTicks == 0 {
 			return errors.New("incomplete standby birth")
 		}
@@ -1357,6 +1366,9 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 		}
 		run := firecracker.RunIdentity{PID: pid, StartTicks: startTicks}
 		return h.withCustody(*id, *slot, func(s state) error {
+			if verb == "net-claim" {
+				return h.claimNetwork(s, run, data, out)
+			}
 			return h.claimResume(ctx, peerGID, s, run, data)
 		})
 	case "resume":

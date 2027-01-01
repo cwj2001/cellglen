@@ -72,6 +72,27 @@ func TestIdentityAndHelperStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestStatusSlotRequiresExactSlot(t *testing.T) {
+	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
+	sock, calls := startMockHelperDaemon(t, func(req HelperRPCRequest, _ []byte) mockRPCResult {
+		if req.Verb != "status" || !reflect.DeepEqual(req.Args, []string{"--id", "one", "--slot", "7"}) {
+			t.Errorf("not an exact-slot status request: %+v", req)
+		}
+		return mockRPCResult{resp: HelperRPCResponse{OK: true}, output: []byte(`{"slot":8}`)}
+	})
+	t.Setenv(HelperDaemonSocketEnv, sock)
+	d := Driver{Root: t.TempDir(), Helper: "/test/helper"}
+	for _, slot := range []int{-1, 0, 32768} {
+		if _, err := d.StatusSlot(t.Context(), "one", slot); err == nil || calls.Load() != 0 {
+			t.Fatalf("invalid slot %d reached the helper: %v", slot, err)
+		}
+	}
+	if _, err := d.StatusSlot(t.Context(), "one", 7); err == nil || calls.Load() != 1 {
+		t.Fatalf("conflicting slot accepted: calls=%d err=%v", calls.Load(), err)
+	}
+}
+
 func TestAliveContextInterruptsBlockedStatus(t *testing.T) {
 	d := testDriver(t)
 	if err := os.WriteFile(d.Helper, []byte("#!/bin/sh\nexec sleep 5\n"), 0700); err != nil {

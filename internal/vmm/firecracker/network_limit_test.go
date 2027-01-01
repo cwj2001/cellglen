@@ -3,6 +3,7 @@ package firecracker
 import (
 	"context"
 	"errors"
+	"net"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -110,6 +111,76 @@ func TestNetworkMutationCancellation(t *testing.T) {
 				}
 				if len(l.all) != beforeAll || len(l.create) != beforeCreate {
 					t.Fatalf("permit imbalance after cancellation: create=%d all=%d", len(l.create), len(l.all))
+				}
+			})
+		})
+	}
+}
+
+func TestClaimStandbyNetworkWaitsForMutationCapacity(t *testing.T) {
+	const socket = "/test/standby-helper.sock"
+	t.Setenv(HelperDaemonSocketEnv, socket)
+	for _, holder := range []string{"net-up", "net-down"} {
+		t.Run(holder, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := networkMutationLimiter{all: make(chan struct{}, 2), create: make(chan struct{}, 1)}
+				prev := networkMutations
+				networkMutations = l
+				t.Cleanup(func() { networkMutations = prev })
+
+				release := make(chan struct{})
+				defer close(release)
+				holders := 1
+				if holder == "net-down" {
+					holders = 2
+				}
+				holdNetworkHelpers(t, l, holder, holders, release)
+				beforeAll, beforeCreate := len(l.all), len(l.create)
+
+				dialErr := errors.New("test helper unavailable")
+				var dials int
+				setHelperDaemonDialContextForTest(t, func(context.Context, string, string) (net.Conn, error) {
+					dials++
+					return nil, dialErr
+				})
+				d := Driver{Helper: "/test/helper"}
+				run := RunIdentity{PID: 234, StartTicks: 456}
+				plan := NetworkPlan{Policy: policyCapture(t)}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					_, err := d.ClaimStandbyNetwork(ctx, "vm", 7, run, plan)
+					done <- err
+				}()
+
+				synctest.Wait()
+				if dials != 0 || len(done) != 0 {
+					t.Fatalf("network claim did not queue behind %s: dials=%d returned=%t", holder, dials, len(done) != 0)
+				}
+				cancel()
+				synctest.Wait()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrNetworkHelperNotDispatched) ||
+						ClaimRejected(err) || ClaimNotDispatched(err) || dials != 0 {
+						t.Fatalf("queued claim cancellation: dials=%d err=%v rejected=%t claim-not-dispatched=%t",
+							dials, err, ClaimRejected(err), ClaimNotDispatched(err))
+					}
+				default:
+					t.Fatal("canceled claim did not return while the limiter was saturated")
+				}
+				if len(l.all) != beforeAll || len(l.create) != beforeCreate {
+					t.Fatalf("queued claim leaked a permit: all=%d create=%d, want %d/%d", len(l.all), len(l.create), beforeAll, beforeCreate)
+				}
+
+				release <- struct{}{}
+				synctest.Wait()
+				nextCtx, stop := context.WithTimeout(t.Context(), time.Second)
+				defer stop()
+				_, err := d.ClaimStandbyNetwork(nextCtx, "vm", 7, run, plan)
+				if !errors.Is(err, dialErr) || dials != 1 {
+					t.Fatalf("network claim after a permit was released: dials=%d err=%v", dials, err)
 				}
 			})
 		})

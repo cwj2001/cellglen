@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -18,14 +19,18 @@ func invokeNetwork(ctx context.Context, helper, id string, slot int, verb string
 	if !filepath.IsAbs(helper) || filepath.Clean(helper) != helper || !validID.MatchString(id) || slot < 0 || slot > 32767 || (slot == 0 && verb != "net-inspect") {
 		return nil, errors.New("invalid network helper invocation")
 	}
-	data, err := json.Marshal(input)
-	if err != nil || len(data) > NetworkInputLimit {
-		return nil, errors.New("invalid network helper input")
+	var stdin io.Reader
+	if input != nil {
+		data, err := json.Marshal(input)
+		if err != nil || len(data) > NetworkInputLimit {
+			return nil, errors.New("invalid network helper input")
+		}
+		stdin = bytes.NewReader(data)
 	}
 	argv := append([]string{"--id", id, "--slot", strconv.Itoa(slot)}, args...)
 	stderr := &boundedDiagnostic{limit: 256}
 	output := networkOutput{}
-	if err := RunNetworkHelper(ctx, helper, verb, bytes.NewReader(data), &output, stderr, argv...); err != nil {
+	if err := RunNetworkHelper(ctx, helper, verb, stdin, &output, stderr, argv...); err != nil {
 		if errors.Is(err, ErrNetworkHelperNotDispatched) {
 			return nil, err
 		}
@@ -129,27 +134,7 @@ func ApplyNetwork(ctx context.Context, helper, id string, slot int, plan Network
 	if err != nil {
 		return NetworkResult{}, err
 	}
-	fields, err := objectFields(data, "namespace", "tap", "guestMAC", "guest", "receipt")
-	if err != nil {
-		return NetworkResult{}, err
-	}
-	if err = validateReceiptFields(fields["receipt"]); err != nil {
-		return NetworkResult{}, err
-	}
-	guestFields, err := objectFields(fields["guest"], "slot", "policyDigest", "ipv6")
-	if err != nil {
-		return NetworkResult{}, err
-	}
-	if raw, ok := guestFields["ipv6"]; ok {
-		if _, err = objectFields(raw, "address", "gateway"); err != nil {
-			return NetworkResult{}, err
-		}
-	}
-	var result NetworkResult
-	if json.Unmarshal(data, &result) != nil || result.Namespace != "cgvm-"+strconv.Itoa(slot) || result.Tap != "tap0" || result.GuestMAC != "06:00:ac:1e:00:02" || result.Receipt.Validate() != nil || result.Receipt.PolicyDigest != plan.Policy.Digest || result.Guest.Validate(slot, plan.Policy) != nil {
-		return NetworkResult{}, errors.New("invalid applied network receipt")
-	}
-	return result, nil
+	return decodeNetworkResult(data, slot, plan.Policy, "applied")
 }
 
 // UpdateNetwork advances the slot receipt on every successful update.
@@ -159,6 +144,10 @@ func UpdateNetwork(ctx context.Context, helper, id string, slot int, plan Networ
 	if err != nil {
 		return NetworkResult{}, err
 	}
+	return decodeNetworkResult(data, slot, plan.Policy, "updated")
+}
+
+func decodeNetworkResult(data []byte, slot int, policy egress.Captured, operation string) (NetworkResult, error) {
 	fields, err := objectFields(data, "namespace", "tap", "guestMAC", "guest", "receipt")
 	if err != nil {
 		return NetworkResult{}, err
@@ -176,8 +165,8 @@ func UpdateNetwork(ctx context.Context, helper, id string, slot int, plan Networ
 		}
 	}
 	var result NetworkResult
-	if json.Unmarshal(data, &result) != nil || result.Namespace != "cgvm-"+strconv.Itoa(slot) || result.Tap != "tap0" || result.GuestMAC != "06:00:ac:1e:00:02" || result.Receipt.Validate() != nil || result.Receipt.PolicyDigest != plan.Policy.Digest || result.Guest.Validate(slot, plan.Policy) != nil {
-		return NetworkResult{}, errors.New("invalid updated network receipt")
+	if json.Unmarshal(data, &result) != nil || result.Namespace != "cgvm-"+strconv.Itoa(slot) || result.Tap != "tap0" || result.GuestMAC != "06:00:ac:1e:00:02" || result.Receipt.Validate() != nil || result.Receipt.PolicyDigest != policy.Digest || result.Guest.Validate(slot, policy) != nil {
+		return NetworkResult{}, errors.New("invalid " + operation + " network receipt")
 	}
 	return result, nil
 }

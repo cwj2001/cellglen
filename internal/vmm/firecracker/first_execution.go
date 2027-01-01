@@ -38,15 +38,27 @@ func (c BalloonConfig) Validate(memoryMiB int) error {
 	return nil
 }
 
-// ClaimConfiguration can replace only the workload drive budget, never
-// device geometry, network configuration or paths from the prepared birth.
+// ClaimConfiguration supplies workload pacing and the receipt the paused
+// networked birth must have before resume, never device geometry or paths.
 type ClaimConfiguration struct {
-	DriveRateLimit *DriveRateLimit `json:"driveRateLimit,omitempty"`
+	DriveRateLimit   *DriveRateLimit         `json:"driveRateLimit,omitempty"`
+	NetworkRateLimit *NetworkRateLimitConfig `json:"networkRateLimit,omitempty"`
+	ExpectedReceipt  *NetworkReceipt         `json:"expectedReceipt,omitempty"`
 }
 
 func (c ClaimConfiguration) validate() error {
 	if c.DriveRateLimit != nil {
-		return c.DriveRateLimit.ValidateResolved()
+		if err := c.DriveRateLimit.ValidateResolved(); err != nil {
+			return err
+		}
+	}
+	if c.NetworkRateLimit != nil {
+		if err := c.NetworkRateLimit.ValidateResolved(); err != nil {
+			return err
+		}
+	}
+	if c.ExpectedReceipt != nil {
+		return c.ExpectedReceipt.Validate()
 	}
 	return nil
 }
@@ -59,12 +71,25 @@ func DecodeClaimConfiguration(data []byte) (ClaimConfiguration, error) {
 	if len(data) > 4<<10 {
 		return c, errors.New("claim configuration too large")
 	}
-	fields, err := objectFields(data, "driveRateLimit")
+	fields, err := objectFields(data, "driveRateLimit", "networkRateLimit", "expectedReceipt")
 	if err != nil {
 		return c, err
 	}
 	if raw, ok := fields["driveRateLimit"]; ok {
 		if err := json.Unmarshal(raw, &c.DriveRateLimit); err != nil {
+			return c, err
+		}
+	}
+	if raw, ok := fields["networkRateLimit"]; ok {
+		if err := json.Unmarshal(raw, &c.NetworkRateLimit); err != nil {
+			return c, err
+		}
+	}
+	if raw, ok := fields["expectedReceipt"]; ok {
+		if err := validateReceiptFields(raw); err != nil {
+			return c, err
+		}
+		if err := json.Unmarshal(raw, &c.ExpectedReceipt); err != nil {
 			return c, err
 		}
 	}

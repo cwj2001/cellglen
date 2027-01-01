@@ -44,7 +44,7 @@ var errDaemonBusy = errors.New("helper daemon busy")
 // unconditionally forbidden over the daemon socket.
 func daemonVerbAllowed(verb string) bool {
 	switch verb {
-	case firecracker.HelperPingVerb, firecracker.HelperStatsVerb, "net-plan", "net-prepared", "net-up", "net-update", "net-inspect", "net-down",
+	case firecracker.HelperPingVerb, firecracker.HelperStatsVerb, "net-plan", "net-prepared", "net-up", "net-claim", "net-update", "net-inspect", "net-down",
 		"net-dns", "net-audit-open", "net-audit-rules", "audit-counters",
 		"spawn", "boot", "claim-resume", "resume", "kill", "clean", "adopt", "vol-attach", "vol-detach",
 		"status", "list":
@@ -482,6 +482,52 @@ func (d *daemonServer) rejectBusyConn(conn *net.UnixConn) {
 	_ = conn.CloseWrite()
 }
 
+// Only the daemon supplies the authenticated net-up peer connection.
+type netUpPeerConnKey struct{}
+
+func checkNetUpPeer(ctx context.Context, out io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	conn, ok := ctx.Value(netUpPeerConnKey{}).(syscall.Conn)
+	if !ok {
+		// In one-shot mode sudo may be our parent. The caller owns the
+		// reader of the reply pipe, not necessarily the process feeding stdin.
+		file, ok := out.(*os.File)
+		if !ok {
+			return nil
+		}
+		info, err := file.Stat()
+		if err != nil || info.Mode()&(os.ModeNamedPipe|os.ModeSocket) == 0 {
+			return err
+		}
+		conn = file
+	}
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return fmt.Errorf("check net-up peer: %w", err)
+	}
+
+	// Poll only for the unconditional hangup and error flags, not read
+	// readiness or POLLRDHUP: a peer may CloseWrite and still await a reply.
+	var revents int16
+	var pollErr error
+	if err := raw.Control(func(fd uintptr) {
+		fds := [1]unix.PollFd{{Fd: int32(fd)}}
+		_, pollErr = unix.Poll(fds[:], 0)
+		revents = fds[0].Revents
+	}); err != nil {
+		return fmt.Errorf("check net-up peer: %w", err)
+	}
+	if pollErr != nil {
+		return fmt.Errorf("check net-up peer: %w", pollErr)
+	}
+	if revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {
+		return errors.New("net-up peer disconnected")
+	}
+	return nil
+}
+
 func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn, cred unix.Ucred) {
 	defer conn.Close()
 	permit := d.readSem
@@ -631,6 +677,8 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn, cred 
 			return json.NewEncoder(&outBuf).Encode(entry.auth.netnsPool.preparedSlots())
 		case "spawn":
 			ctx = context.WithValue(ctx, spawnPeerPIDKey{}, int(cred.Pid))
+		case "net-up":
+			ctx = context.WithValue(ctx, netUpPeerConnKey{}, conn)
 		}
 		return entry.auth.dispatchVerb(ctx, int(cred.Gid), req.Verb, req.Args, func() ([]byte, error) {
 			return input, nil

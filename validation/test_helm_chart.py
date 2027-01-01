@@ -289,6 +289,61 @@ class HelmChartValidationTests(HelmChartTestCase):
                 with self.assertRaises(jsonschema.ValidationError):
                     validator.validate(candidate)
 
+    def test_standby_pool_schema(self) -> None:
+        validator = jsonschema.Draft7Validator(self.values_schema)
+        managed = "tpl-" + "a" * 64
+        valid = {
+            "enabled": True, "maxTotalStandbys": 2, "maxMemoryBytes": 2**63 - 1,
+            "idleTTLSeconds": 9223372036,
+            "templates": [{"templateId": "base.v1", "targetCount": 1}, {"templateId": managed, "targetCount": 1}],
+        }
+
+        def values(pool: object) -> dict:
+            return deep_merge(self.default_values, {"nodeAgent": {"config": {"standbyPool": pool}}})
+
+        for pool in (valid, None, {"enabled": False}, {"enabled": False, "maxMemoryBytes": -1}):
+            validator.validate(values(pool))
+
+        for field in ("maxTotalStandbys", "maxMemoryBytes", "idleTTLSeconds", "templates"):
+            with self.subTest(missing=field), self.assertRaises(jsonschema.ValidationError):
+                validator.validate(values({k: v for k, v in valid.items() if k != field}))
+
+        for patch in (
+            {"enabled": "true"}, {"unknown": 1},
+            {"maxTotalStandbys": 0}, {"maxTotalStandbys": 32768},
+            {"maxMemoryBytes": 0}, {"maxMemoryBytes": 2**63},
+            {"idleTTLSeconds": 0}, {"idleTTLSeconds": 9223372037},
+            {"templates": []}, {"templates": None},
+            {"templates": [{"templateId": "base", "targetCount": 1, "unknown": 1}]},
+            {"templates": [{"templateId": "base"}]}, {"templates": [{"targetCount": 1}]},
+            *({"templates": [{"templateId": bad, "targetCount": 1}]}
+              for bad in ("../base", "base\n", "paaaaaaa-" + "a" * 26, "tpl-" + "A" * 64)),
+            *({"templates": [{"templateId": "base", "targetCount": bad}]}
+              for bad in (0, -1, 1.5, 32768, "1", True)),
+        ):
+            with self.subTest(patch=patch), self.assertRaises(jsonschema.ValidationError):
+                validator.validate(values({**valid, **patch}))
+
+    def test_standby_pool_helm_rejects_invalid_values(self) -> None:
+        def render(pool: dict) -> subprocess.CompletedProcess[str]:
+            return self.helm_template({"nodeAgent": {"config": {"standbyPool": pool}}})
+
+        rejected = render({"enabled": True})
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("standbyPool", rejected.stderr)
+        self.assertIn("maxTotalStandbys", rejected.stderr)
+
+        pool = {"enabled": True, "maxTotalStandbys": 4, "maxMemoryBytes": 1 << 30, "idleTTLSeconds": 30}
+        for second, want in (
+            ({"templateId": "base", "targetCount": 2}, "duplicate templateId"),
+            ({"templateId": "next", "targetCount": 4}, "total targetCount exceeds maxTotalStandbys"),
+        ):
+            with self.subTest(second=second):
+                rejected = render({**pool, "templates": [{"templateId": "base", "targetCount": 1}, second]})
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn("standbyPool", rejected.stderr)
+                self.assertIn(want, rejected.stderr)
+
     def test_remote_template_build_schema_rejects_bad_inputs(self) -> None:
         remote = REMOTE_TEMPLATE_BUILDER
         invalid_builds = [

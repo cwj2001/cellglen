@@ -30,7 +30,7 @@ func TestOpenAuditExposesOnlyBoundedFixedHelperReasonCodes(t *testing.T) {
 			}
 			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 			t.Setenv("AUDIT_HELPER_ERROR", tc.stderr)
-			stream, err := OpenAudit(context.Background(), filepath.Join(bin, "helper"), "owned", 1, policyReceipt(t))
+			stream, err := OpenAudit(context.Background(), filepath.Join(bin, "helper"), "", "owned", 1, policyReceipt(t))
 			if err == nil {
 				stream.Close()
 				t.Fatal("refused helper unexpectedly attached")

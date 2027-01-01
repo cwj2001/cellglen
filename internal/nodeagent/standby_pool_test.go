@@ -3,6 +3,7 @@ package nodeagent
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -312,7 +313,7 @@ func TestStandbyEligibility(t *testing.T) {
 	m := e.catalog[0]
 	i := core.Instance{ID: "create", StorageMode: "none", TemplateID: m.ID, CPUCount: 1, MemoryMB: 64, DiskSizeMB: 256,
 		Ports: []core.PortMapping{{GuestPort: core.EnvdPort}}}
-	if !p.eligible(t.Context(), i, &CreateRequest{}, m.ManifestSHA256) {
+	if !p.eligible(t.Context(), i, core.Storage{}, &CreateRequest{}, m.ManifestSHA256) {
 		t.Fatal("rejected exact geometry and pinned generation")
 	}
 	for _, tc := range []struct {
@@ -331,14 +332,199 @@ func TestStandbyEligibility(t *testing.T) {
 	} {
 		changed, req := i, CreateRequest{}
 		tc.change(&changed, &req)
-		if p.eligible(t.Context(), changed, &req, m.ManifestSHA256) {
+		if p.eligible(t.Context(), changed, core.Storage{}, &req, m.ManifestSHA256) {
 			t.Errorf("eligible after changing %s", tc.name)
 		}
 	}
 	limited := worker.WithEffectiveQoS(t.Context(), qos.WorkloadQoS{NetworkConnLimit: &egress.ConnLimit{MaxConcurrentConns: 1}})
-	if p.eligible(limited, i, &CreateRequest{}, m.ManifestSHA256) || p.eligible(t.Context(), i, &CreateRequest{}, testTemplateDigest("other")) {
+	if p.eligible(limited, i, core.Storage{}, &CreateRequest{}, m.ManifestSHA256) ||
+		p.eligible(t.Context(), i, core.Storage{}, &CreateRequest{}, testTemplateDigest("other")) {
 		t.Fatal("accepted effective connection limit or another generation")
 	}
+	existing := worker.WithVolumeMountMode(t.Context(), worker.MountRequireExisting)
+	if p.eligible(existing, i, core.Storage{}, &CreateRequest{}, m.ManifestSHA256) ||
+		p.eligible(t.Context(), i, core.Storage{Bucket: "data"}, &CreateRequest{}, m.ManifestSHA256) {
+		t.Fatal("accepted an existing mount or actual storage on an air-gapped standby")
+	}
+}
+
+func TestStandbyNetworkEligibility(t *testing.T) {
+	h, e, _ := standbyHarness(t)
+	m := e.catalog[0]
+	e.catalog[0].Manifest.Vsock = false
+	a := &Agent{cfg: h.cfg, resources: h.resources}
+	p := newStandbyPool(a, e)
+	i := core.Instance{ID: "create", StorageMode: "none", TemplateID: m.ID, CPUCount: 1, MemoryMB: 64, DiskSizeMB: 256,
+		Ports:  []core.PortMapping{{GuestPort: core.EnvdPort}},
+		Egress: egress.Captured{Request: egress.Request{Native: &egress.Selection{Mode: egress.Deny}}}}
+	if p.eligible(t.Context(), i, core.Storage{}, &CreateRequest{}, m.ManifestSHA256) {
+		t.Fatal("networked standby eligible without direct peer access")
+	}
+	a.directPeer = admissionPeerEngine{h.engine}
+	if !p.eligible(t.Context(), i, core.Storage{}, &CreateRequest{}, m.ManifestSHA256) {
+		t.Fatal("networked standby rejected default-deny workload eligible for vsock")
+	}
+
+	rule := egress.Rule{CIDR: netip.MustParsePrefix("198.51.100.1/32"), Protocol: egress.TCP, Ports: []egress.PortRange{{443, 443}}}
+	domain := egress.DomainRule{Domain: "api.example.com", Protocol: egress.TCP, Ports: []egress.PortRange{{443, 443}}}
+	for _, tc := range []struct {
+		name      string
+		selection egress.Selection
+	}{
+		{"allow", egress.Selection{Mode: egress.Allow}},
+		{"deny", egress.Selection{Mode: egress.Deny}},
+		{"numeric allowlist", egress.Selection{Mode: egress.Allowlist, Rules: []egress.Rule{rule}}},
+		{"domain allowlist", egress.Selection{Mode: egress.Allowlist, Domains: []egress.DomainRule{domain}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selection := tc.selection
+			published := i
+			published.Ports = []core.PortMapping{{GuestPort: core.EnvdPort}, {GuestPort: 443}}
+			published.Egress = egress.Captured{
+				Request: egress.Request{Native: &selection}, Effective: selection.Rules, Domains: selection.Domains, IPv6: true,
+			}
+			ctx := worker.WithEffectiveQoS(t.Context(), qos.WorkloadQoS{
+				DriveRateLimit:   &qos.TokenBucketLimit{BytesPerSec: 1 << 20},
+				NetworkRateLimit: &qos.NetworkRateLimitConfig{RX: &qos.TokenBucketLimit{BytesPerSec: 1 << 20}},
+				NetworkConnLimit: &egress.ConnLimit{MaxConcurrentConns: 5},
+			})
+			if !p.eligible(ctx, published, core.Storage{}, &CreateRequest{}, m.ManifestSHA256) {
+				t.Fatal("rejected static egress with direct published ports and pacing")
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*core.Instance, *CreateRequest, *core.Storage, *context.Context)
+	}{
+		{"broker hosts", func(i *core.Instance, _ *CreateRequest, _ *core.Storage, _ *context.Context) {
+			i.Egress.BrokerHosts = []string{"broker.example.com"}
+		}},
+		{"captured credential routes", func(i *core.Instance, _ *CreateRequest, _ *core.Storage, _ *context.Context) {
+			i.Egress.CredentialRoutes = []string{"route"}
+		}},
+		{"requested credential routes", func(i *core.Instance, _ *CreateRequest, _ *core.Storage, _ *context.Context) {
+			i.Egress.Request.Native = &egress.Selection{Mode: egress.Allowlist, CredentialRoutes: []string{"route"}}
+		}},
+		{"legacy host port", func(i *core.Instance, _ *CreateRequest, _ *core.Storage, _ *context.Context) {
+			i.Ports = append([]core.PortMapping{{GuestPort: 443, HostPort: 26443}}, i.Ports...)
+		}},
+		{"non-none storage", func(i *core.Instance, _ *CreateRequest, _ *core.Storage, _ *context.Context) {
+			i.StorageMode = "binding"
+		}},
+		{"actual storage", func(_ *core.Instance, _ *CreateRequest, s *core.Storage, _ *context.Context) {
+			s.Bucket = "data"
+		}},
+		{"required existing mount", func(_ *core.Instance, _ *CreateRequest, _ *core.Storage, ctx *context.Context) {
+			*ctx = worker.WithVolumeMountMode(*ctx, worker.MountRequireExisting)
+		}},
+		{"volume attachments", func(_ *core.Instance, r *CreateRequest, _ *core.Storage, _ *context.Context) {
+			r.Volumes = []VolumeAttachmentRequest{{}}
+		}},
+		{"shared dirs", func(_ *core.Instance, r *CreateRequest, _ *core.Storage, _ *context.Context) {
+			r.SharedDirs = []firecracker.SharedDirMountSpec{{}}
+		}},
+		{"deterministic", func(_ *core.Instance, r *CreateRequest, _ *core.Storage, _ *context.Context) {
+			r.Deterministic = &DeterministicRolloutSpec{}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed, req, storage, ctx := i, CreateRequest{}, core.Storage{}, t.Context()
+			tc.change(&changed, &req, &storage, &ctx)
+			if p.eligible(ctx, changed, storage, &req, m.ManifestSHA256) {
+				t.Fatal("ineligible create could pop a networked standby")
+			}
+		})
+	}
+}
+
+func TestStandbyNetworkFillAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		networked, direct    bool
+		fenced, fenceOnSpawn bool
+		wantPrepared, ready  bool
+	}{
+		{name: "legacy networked", networked: true},
+		{name: "fenced networked", networked: true, direct: true, fenced: true},
+		{name: "fenced during prepare", networked: true, direct: true, fenceOnSpawn: true, wantPrepared: true},
+		{name: "direct networked", networked: true, direct: true, wantPrepared: true, ready: true},
+		{name: "fenced legacy vsock", fenced: true, wantPrepared: true, ready: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, e, _ := standbyHarness(t)
+			m := &e.catalog[0]
+			m.Manifest.Vsock = !tc.networked
+			p := manualStandbyPool(t, h, e)
+			if tc.direct {
+				p.agent.directPeer = admissionPeerEngine{h.engine}
+			}
+			fence := func() {
+				p.agent.mu.Lock()
+				p.agent.egressAdmissionFence = "egress_ceiling_changed_requires_drain"
+				p.agent.mu.Unlock()
+			}
+			if tc.fenced {
+				fence()
+			}
+			if tc.fenceOnSpawn {
+				e.afterPrepare = func(context.Context) { fence() }
+			}
+			if got := p.fill(t.Context()); got != tc.ready {
+				t.Fatalf("fill = %v, want %v", got, tc.ready)
+			}
+			if got := len(e.prepared) == 1; got != tc.wantPrepared {
+				t.Fatalf("prepared = %v, want %v", got, tc.wantPrepared)
+			}
+			if !tc.wantPrepared {
+				return
+			}
+			vm := <-e.prepared
+			if got := h.resources.OwnsAnonymousStandby(vm.NativeID); got != tc.ready {
+				t.Fatalf("retained standby = %v, want %v", got, tc.ready)
+			}
+			if tc.ready {
+				mustOK(t, p.drain(t.Context()))
+			} else if len(e.retired) != 1 || <-e.retired != vm.NativeID {
+				t.Fatal("fill that crossed the fence was not retired")
+			}
+		})
+	}
+}
+
+func TestStandbyNetworkClaimAdmission(t *testing.T) {
+	h, e, _ := standbyHarness(t)
+	e.catalog[0].Manifest.Vsock = false
+	p := manualStandbyPool(t, h, e)
+	p.agent.directPeer = admissionPeerEngine{h.engine}
+	if !p.fill(t.Context()) {
+		t.Fatal("failed to fill networked standby")
+	}
+	vm := <-e.prepared
+	p.agent.mu.Lock()
+	p.agent.egressAdmissionFence = "egress_ceiling_changed_requires_drain"
+	p.agent.mu.Unlock()
+	if entry, reservation := p.TryClaim(t.Context(), vm.TemplateID, vm.TemplateIdentity, "fenced"); entry != nil || reservation != nil {
+		if reservation != nil {
+			reservation.Release()
+		}
+		t.Fatal("reserved a networked standby after egress admission closed")
+	}
+	p.agent.mu.Lock()
+	p.agent.egressAdmissionFence = ""
+	p.agent.mu.Unlock()
+	entry, reservation := p.TryClaim(t.Context(), vm.TemplateID, vm.TemplateIdentity, "unfenced")
+	if reservation == nil {
+		t.Fatal("fenced claim consumed the untransferred standby")
+	}
+	reservation.Release()
+	if entry == nil || entry.vm.NativeID != vm.NativeID {
+		t.Fatal("reserved the wrong standby after reopening egress admission")
+	}
+	mustOK(t, e.RetireStandby(t.Context(), entry.vm))
+	p.mu.Lock()
+	p.finishLocked(entry, nil)
+	p.mu.Unlock()
 }
 
 func TestStandbyHandoffPanicReleasesReservation(t *testing.T) {

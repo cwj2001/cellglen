@@ -10,8 +10,16 @@ import (
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
+type fcSlotStatusDriver interface {
+	StatusSlot(context.Context, string, int) (firecracker.Status, error)
+}
+
 type fcDeadSlotCleaner interface {
 	CleanDeadSlot(context.Context, string, int, firecracker.RunIdentity) error
+}
+
+type fcDeadNetworkCleaner interface {
+	DownDeadNetwork(context.Context, string, int, firecracker.RunIdentity) error
 }
 
 // RemoveFenced never kills a VMM. The removal guard excludes claims and other
@@ -110,16 +118,6 @@ func (f *Firecracker) proveFencedRunEnded(ctx context.Context, id, nativeID stri
 	if networkErr != nil && !errors.Is(networkErr, os.ErrNotExist) {
 		return firecracker.Status{}, fcNetwork{}, errors.Join(errIndeterminateCustody, networkErr)
 	}
-	if st.Slot != 0 {
-		f.netMu.RLock()
-		cachedSlot, slotOwner := f.netByID[nativeID], f.netUsed[st.Slot]
-		f.netMu.RUnlock()
-		if (networkErr == nil && (network.Index != st.Slot || network.Vsock != st.AirGapped)) ||
-			(cachedSlot != 0 && cachedSlot != st.Slot) || (slotOwner != "" && slotOwner != nativeID) {
-			return firecracker.Status{}, fcNetwork{}, errIndeterminateCustody
-		}
-	}
-
 	resources := f.w.resources
 	run, tracked, err := resources.residentIdentityContext(ctx, id, f.w.config.Home)
 	if err != nil {
@@ -128,15 +126,51 @@ func (f *Firecracker) proveFencedRunEnded(ctx context.Context, id, nativeID stri
 	if (run.PID == 0) != (run.StartTicks == 0) {
 		return firecracker.Status{}, fcNetwork{}, errIndeterminateCustody
 	}
+	needIntentProof := tracked && resources.runtimeCPU == nil
+	needSlotProbe := st == (firecracker.Status{}) && networkErr == nil && !network.Vsock && network.Index != 0
 	if run.PID != 0 {
 		if acceptedRunState(run) != "run-ended" ||
 			(st.Slot != 0 && st.Run != (firecracker.RunIdentity{PID: int(run.PID), StartTicks: run.StartTicks})) {
 			return firecracker.Status{}, fcNetwork{}, errIndeterminateCustody
 		}
-	} else if tracked && resources.runtimeCPU == nil {
-		// The helper could have launched a plain VMM before recording its
-		// birth. No helper record alone cannot rule out that execution.
-		return firecracker.Status{}, fcNetwork{}, errIndeterminateCustody
+	} else if needIntentProof || needSlotProbe {
+		owner := resources.nativeFor(id)
+		if needIntentProof {
+			// Zero helper and resident births cannot rule out a lost spawn ACK.
+			reason, err := f.fencedStandbyReason(ctx, id)
+			if err != nil || reason != standbyNetworkOnlyReason || owner.State != nativeFilling && owner.State != nativeRetiring ||
+				run != (RunIdentity{}) || network.Vsock || network.Receipt != (firecracker.NetworkReceipt{}) {
+				return firecracker.Status{}, fcNetwork{}, errors.Join(errIndeterminateCustody, err)
+			}
+		}
+		if needSlotProbe {
+			// An empty cgroup proves no VMM is running, not that net-up has
+			// finished. Serialize with the slot before accepting an ID miss.
+			probe, ok := driver.(fcSlotStatusDriver)
+			if !ok {
+				return firecracker.Status{}, fcNetwork{}, errIndeterminateCustody
+			}
+			st, err = probe.StatusSlot(ctx, nativeID, network.Index)
+			if err != nil {
+				return firecracker.Status{}, fcNetwork{}, errors.Join(errIndeterminateCustody, err)
+			}
+		}
+		// Ordinary runtimeCPU removals have no nativeRetiring marker when
+		// net-down succeeds but its ACK is lost. Still require cgroup proof below.
+		allowAbsent := owner.NativeID == "" || owner.State == nativeRetiring || network.Namespace == ""
+		if network.Namespace != "" && network.Namespace != "cgvm-"+strconv.Itoa(network.Index) ||
+			st != (firecracker.Status{Slot: network.Index}) && !(allowAbsent && st == (firecracker.Status{})) {
+			return firecracker.Status{}, fcNetwork{}, errIndeterminateCustody
+		}
+	}
+	if st.Slot != 0 {
+		f.netMu.RLock()
+		cachedSlot, slotOwner := f.netByID[nativeID], f.netUsed[st.Slot]
+		f.netMu.RUnlock()
+		if (networkErr == nil && (network.Index != st.Slot || network.Vsock != st.AirGapped)) ||
+			(cachedSlot != 0 && cachedSlot != st.Slot) || (slotOwner != "" && slotOwner != nativeID) {
+			return firecracker.Status{}, fcNetwork{}, errIndeterminateCustody
+		}
 	}
 	if resources.runtimeCPU != nil {
 		if err := resources.proveRuntimeCPUAbsentOrEmptyGuarded(ctx, id); err != nil {

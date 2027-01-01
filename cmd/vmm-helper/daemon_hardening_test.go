@@ -122,7 +122,7 @@ func TestDaemonReadOverflowReturnsSpawnRejection(t *testing.T) {
 	// Larger than the socket send buffer: replying and closing immediately
 	// after the header would interrupt the third client write.
 	input := bytes.Repeat([]byte{'x'}, firecracker.NetworkInputLimit)
-	for _, verb := range []string{"spawn", "claim-resume", "list"} {
+	for _, verb := range []string{"spawn", "net-claim", "claim-resume", "list"} {
 		conn := dialDaemonAdmissionTest(t, sock)
 		writeDaemonAdmissionTest(t, conn, verb, nil, input)
 		var output string

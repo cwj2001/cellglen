@@ -1,6 +1,7 @@
 package nodeagent
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -24,6 +25,7 @@ type slotDNSListener interface {
 
 type egressDNSBinding struct {
 	id       string
+	helperID string
 	slot     int
 	birth    string
 	helper   string
@@ -518,7 +520,13 @@ func (a *Agent) handleAuthorizedDNSQuery(qctx context.Context, slot int, helper 
 		Query:           wire,
 		TCP:             tcp,
 	}
-	resp, err := d.query(a.cfg.Worker.HelperContext(callCtx), helper, auth.id, slot, req)
+	helperID := auth.id
+	if binding == nil {
+		helperID = a.nativeIDFor(auth.id)
+	} else if binding.id == auth.id && binding.slot == slot {
+		helperID = cmp.Or(binding.helperID, auth.id)
+	}
+	resp, err := d.query(a.cfg.Worker.HelperContext(callCtx), helper, helperID, slot, req)
 	cacheable := active && err == nil && resp.RCode == 0 && !resp.LeaseExpiresAt.IsZero()
 	var completedAt time.Time
 	if cacheable {
@@ -642,11 +650,11 @@ func (a *Agent) attachEgressDNS(ctx context.Context, helper, id string, slot int
 
 	birth := receipt.Birth
 	binding := &egressDNSBinding{
-		id: id, slot: slot, birth: birth, helper: helper,
+		id: id, helperID: a.nativeIDFor(id), slot: slot, birth: birth, helper: helper,
 		audit: a.dnsIdentity(id, instance.Owner.NodeID, slot, receipt),
 	}
 	ln, err := listenFn(slot, func(qctx context.Context, wire []byte, tcp bool) ([]byte, error) {
-		return a.handleEgressDNSQuery(qctx, slot, birth, helper, wire, tcp, binding)
+		return a.handleEgressDNSQuery(qctx, slot, birth, binding.helper, wire, tcp, binding)
 	})
 	if err != nil {
 		return err

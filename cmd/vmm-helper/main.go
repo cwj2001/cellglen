@@ -80,6 +80,7 @@ type netOps struct {
 	setupBlankNS        func(n int, host, peer string, vmUID int) error
 	configureSlotNS     func(n int, warm bool, host, peer string, vmUID int, ipv6 bool, plan egress.RulesetPlan, nat namespaceNATIR) error
 	updateSlotNS        func(n int, update namespaceUpdate) error
+	replaceSlotNS       func(s state, plan egress.RulesetPlan, nat namespaceNATIR, native bool) error
 	slotNFTRevision     func(n int, marker string) (uint32, error)
 	enableRouteLocalnet func(int) error
 	runHostNFT          func(string) error
@@ -88,10 +89,14 @@ type netOps struct {
 }
 
 func (h *authority) listHostAddresses() ([]netip.Addr, error) {
+	return h.listHostAddressesForIPv6(h.config.NetworkIPv6)
+}
+
+func (h *authority) listHostAddressesForIPv6(routed *firecracker.RoutedIPv6) ([]netip.Addr, error) {
 	if h.netOps != nil && h.netOps.hostAddresses != nil {
 		return h.netOps.hostAddresses()
 	}
-	return h.hostAddresses()
+	return h.hostAddressesForIPv6(routed)
 }
 
 // inNetworkNamespace runs setup on one pinned thread. Exec inherits that
@@ -633,6 +638,9 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 		PublishedTCP: published, PublishedTCPRanges: input.PublishedTCPRanges, EgressAudit: new(h.config.AuditSettings()),
 		RequestedConnLimit: input.RequestedConnLimit,
 		Receipt:            firecracker.NetworkReceipt{Version: 1, Birth: rand.Text(), BootID: h.bootID, PolicyDigest: input.Policy.Digest, CompilerVersion: plan.CompilerVersion, Generation: 1}}
+	if input.Policy.IPv6 {
+		s.NetworkIPv6 = new(*h.config.NetworkIPv6)
+	}
 	s.recordNetworkPlan(plan)
 	if useWarm {
 		s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode = warm.nsDev, warm.nsIno
@@ -732,6 +740,9 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 	if s.Policy == nil {
 		return errors.New("slot ownership mismatch")
 	}
+	if s.StandbyState != "" {
+		return errors.New("cannot update a standby network")
+	}
 	if err := receiptBootMatches(s, h.bootID); err != nil {
 		return err
 	}
@@ -826,7 +837,11 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 // Only issuance selects the configured backend. Persist the projection format
 // alongside the digest without changing the public network receipt.
 func (h *authority) issueNetworkReceipt(s *state, out io.Writer, p namespaceProjection) error {
-	native, err := useNFTNetlink(h.config.NFTBackend)
+	return h.issueNetworkReceiptWithConfig(h.config, s, out, p)
+}
+
+func (h *authority) issueNetworkReceiptWithConfig(c firecracker.JailConfig, s *state, out io.Writer, p namespaceProjection) error {
+	native, err := useNFTNetlink(c.NFTBackend)
 	if err != nil {
 		return err
 	}
@@ -847,7 +862,7 @@ func (h *authority) issueNetworkReceipt(s *state, out io.Writer, p namespaceProj
 	}
 	guest := firecracker.GuestNetwork{Slot: s.Index, PolicyDigest: s.Policy.Digest}
 	if s.Policy.IPv6 {
-		address, gateway, _, _ := h.config.SlotIPv6(s.Index)
+		address, gateway, _, _ := c.SlotIPv6(s.Index)
 		guest.IPv6 = &firecracker.GuestIPv6{Address: netip.PrefixFrom(address, 64), Gateway: gateway}
 	}
 	return json.NewEncoder(out).Encode(firecracker.NetworkResult{Namespace: namespace(s.Index), Tap: "tap0", GuestMAC: "06:00:ac:1e:00:02", Guest: guest, Receipt: s.Receipt})

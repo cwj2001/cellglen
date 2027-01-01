@@ -199,6 +199,203 @@ func writeDaemonAdmissionTest(t *testing.T, conn *net.UnixConn, verb string, arg
 	uffdMust(t, firecracker.WriteHelperRPCRequest(conn, firecracker.HelperRPCRequest{Verb: verb, Args: args}, input))
 }
 
+// Hold the cross-process lock until the queued request has opened the same
+// inode. IN_OPEN proves it reached lock acquisition, without a timing sleep.
+func holdNetUpSlot(t *testing.T, h *authority) (unlock, awaitLockOpen func()) {
+	t.Helper()
+	lockPath := filepath.Join(h.slots.Name(), "1.lock")
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	uffdMust(t, err)
+	unlock = sync.OnceFunc(func() { _ = lock.Close() })
+	t.Cleanup(unlock)
+	uffdMust(t, unix.Flock(int(lock.Fd()), unix.LOCK_EX))
+
+	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
+	uffdMust(t, err)
+	events := os.NewFile(uintptr(fd), "slot lock events")
+	t.Cleanup(func() { events.Close() })
+	_, err = unix.InotifyAddWatch(fd, lockPath, unix.IN_OPEN)
+	uffdMust(t, err)
+	return unlock, func() {
+		t.Helper()
+		uffdMust(t, events.SetReadDeadline(time.Now().Add(2*time.Second)))
+		var event [unix.SizeofInotifyEvent]byte
+		_, err := events.Read(event[:])
+		uffdMust(t, err)
+	}
+}
+
+func TestCLIQueuedNetUp(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		pair       func() (*os.File, *os.File, error)
+		disconnect bool
+	}{
+		{"closed-pipe", os.Pipe, true},
+		{"live-pipe", os.Pipe, false},
+		{"closed-socket", requestSocket, true},
+		{"live-socket", requestSocket, false},
+		{"regular-file", func() (*os.File, *os.File, error) {
+			out, err := os.CreateTemp(t.TempDir(), "receipt")
+			uffdMust(t, err)
+			reader, err := os.Open(out.Name())
+			return reader, out, err
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, network := slotNetworkFixture(t)
+			plan, err := json.Marshal(slotPlan(t, h))
+			uffdMust(t, err)
+			reader, out, err := tc.pair()
+			uffdMust(t, err)
+			defer reader.Close()
+			defer out.Close()
+			unlock, awaitLockOpen := holdNetUpSlot(t, h)
+			defer unlock()
+			done := make(chan error, 1)
+			go func() {
+				done <- h.dispatchVerb(t.Context(), h.gid, "net-up", []string{"--id", "tenant", "--slot", "1"},
+					func() ([]byte, error) { return plan, nil }, out)
+			}()
+			awaitLockOpen()
+			if tc.disconnect {
+				uffdMust(t, reader.Close())
+			} else if tc.name == "live-socket" {
+				// Closing the request direction leaves the response reader live.
+				uffdMust(t, unix.Shutdown(int(reader.Fd()), unix.SHUT_WR))
+			}
+			unlock()
+			err = <-done
+			if tc.disconnect {
+				if err == nil {
+					t.Fatal("disconnected CLI net-up succeeded")
+				}
+				network.checkEvents(t)
+				if _, err := h.loadSlot(1, nil); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("disconnected CLI left a slot: %v", err)
+				}
+				return
+			}
+			uffdMust(t, err)
+			uffdMust(t, out.Close())
+			var result firecracker.NetworkResult
+			uffdMust(t, json.NewDecoder(reader).Decode(&result))
+			saved, err := h.loadSlot(1, nil)
+			uffdMust(t, err)
+			if result.Receipt.Birth == "" || saved.ID != "tenant" || saved.Receipt != result.Receipt {
+				t.Fatalf("CLI published %+v, reply receipt = %+v", saved.Receipt, result.Receipt)
+			}
+		})
+	}
+}
+
+func TestDaemonQueuedNetUp(t *testing.T) {
+	for _, fullClose := range []bool{true, false} {
+		name := "write-half-close"
+		if fullClose {
+			name = "full-close"
+		}
+		t.Run(name, func(t *testing.T) {
+			h, network := slotNetworkFixture(t)
+			h.config.NodeUID = testDaemonNodeUID()
+			plan, err := json.Marshal(slotPlan(t, h))
+			uffdMust(t, err)
+
+			unlock, awaitLockOpen := holdNetUpSlot(t, h)
+			defer unlock()
+
+			entered, publish := make(chan struct{}), make(chan struct{})
+			releaseUp := sync.OnceFunc(func() { close(publish) })
+			defer releaseUp()
+			if !fullClose {
+				create := h.netOps.createHostVeth
+				h.netOps.createHostVeth = func(n int, host string) (slotNetCreation, error) {
+					close(entered)
+					<-publish
+					return create(n, host)
+				}
+			}
+			policy := filepath.Join(t.TempDir(), "policy.json")
+			atomicWriteFile(t, policy, []byte(`{}`))
+			startDaemon := func(auth *authority) string {
+				srv := newDaemonServer(filepath.Join(shortSocketDir(t), "net.sock"), policy, nil)
+				srv.lockPolicy = func(path string) (io.Closer, error) { return unprivLockPolicy(path, false) }
+				srv.openAuth = func(*pidfdReaper) (*authority, error) { return auth, nil }
+				return startTestDaemonServer(t, srv)
+			}
+			conn := dialDaemonAdmissionTest(t, startDaemon(h))
+			args := []string{"--id", "tenant", "--slot", "1"}
+			writeDaemonAdmissionTest(t, conn, "net-up", args, plan)
+			// The request has opened the exact lock file and cannot proceed
+			// while the independent flock used by recovery is held.
+			awaitLockOpen()
+
+			if fullClose {
+				uffdMust(t, conn.Close())
+				if _, err := h.loadSlot(1, nil); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("recovery should see no slot under its lock: %v", err)
+				}
+				unlock()
+				// The queued request took h's slot mutex before opening the
+				// lock file. Reacquire it without cancelling the daemon.
+				release, err := h.lockSlot(1)
+				uffdMust(t, err)
+				defer release()
+				network.checkEvents(t)
+				if _, err := h.loadSlot(1, nil); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("disconnected request left a slot record: %v", err)
+				}
+				return
+			}
+
+			uffdMust(t, conn.CloseWrite())
+			unlock()
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("half-closed net-up did not reach network creation")
+			}
+			if _, err := h.loadSlot(1, nil); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("net-up should still be before publication: %v", err)
+			}
+			// Exercise the actual status --slot dispatch through an independent
+			// authority so it must serialize on the flock, not a shared mutex.
+			observer, err := network.open(h.slots.Name())
+			uffdMust(t, err)
+			t.Cleanup(observer.close)
+			observer.config.NodeUID = testDaemonNodeUID()
+			statusConn := dialDaemonAdmissionTest(t, startDaemon(observer))
+			writeDaemonAdmissionTest(t, statusConn, "status", args, nil)
+			awaitLockOpen()
+			releaseUp()
+			readReply := func(conn *net.UnixConn) []byte {
+				resp, out, replyFD, err := firecracker.ReadHelperRPCResponse(conn)
+				if replyFD != nil {
+					_ = replyFD.Close()
+				}
+				uffdMust(t, err)
+				if !resp.OK || resp.HasFD || replyFD != nil {
+					t.Fatalf("RPC response = %+v, output = %q", resp, out)
+				}
+				return out
+			}
+			var status firecracker.Status
+			uffdMust(t, json.Unmarshal(readReply(statusConn), &status))
+			if status != (firecracker.Status{Slot: 1}) {
+				t.Fatalf("status after net-up = %+v, want a reserved slot with no VMM birth", status)
+			}
+
+			var result firecracker.NetworkResult
+			uffdMust(t, json.Unmarshal(readReply(conn), &result))
+			saved, err := h.loadSlot(1, nil)
+			uffdMust(t, err)
+			if result.Receipt.Birth == "" || saved.ID != "tenant" || saved.Receipt != result.Receipt {
+				t.Fatalf("half-closed net-up published %+v, reply receipt = %+v", saved.Receipt, result.Receipt)
+			}
+		})
+	}
+}
+
 func expectDaemonClosed(t *testing.T, conn *net.UnixConn) {
 	t.Helper()
 	defer conn.Close()
@@ -316,7 +513,7 @@ func TestDaemonPingRejectsPayloadsAndRootRejectsOtherVerbs(t *testing.T) {
 
 			if tc.uid == 0 {
 				for _, verb := range []string{
-					firecracker.HelperStatsVerb, "net-plan", "net-prepared", "net-up", "net-update", "net-inspect",
+					firecracker.HelperStatsVerb, "net-plan", "net-prepared", "net-up", "net-claim", "net-update", "net-inspect",
 					"net-down", "net-dns", "net-audit-open", "net-audit-rules", "audit-counters",
 					"spawn", "boot", "resume", "kill", "clean", "adopt", "vol-attach", "vol-detach",
 					"status", "list", "policy-replace",

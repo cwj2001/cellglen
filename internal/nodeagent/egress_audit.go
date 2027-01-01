@@ -1,6 +1,7 @@
 package nodeagent
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -75,6 +76,7 @@ type egressAuditProblem struct {
 
 type egressAuditStream struct {
 	id       string
+	helperID string
 	slot     int
 	birth    string
 	stream   *firecracker.AuditStream
@@ -291,6 +293,13 @@ func (a *Agent) checkEgressAuditPersistence(ctx context.Context) error {
 	}
 }
 
+func (a *Agent) nativeIDFor(id string) string {
+	if engine, ok := a.engine.(interface{ NativeIDFor(string) string }); ok {
+		return cmp.Or(engine.NativeIDFor(id), id)
+	}
+	return id
+}
+
 // AttachEgressAudit finishes attachment before guest execution.
 func (a *Agent) AttachEgressAudit(ctx context.Context, helper, id string, slot int, receipt firecracker.NetworkReceipt) error {
 	r := a.egressAudit
@@ -344,7 +353,8 @@ func (a *Agent) AttachEgressAudit(ctx context.Context, helper, id string, slot i
 	r.mu.Unlock()
 
 	// Attach outside r.mu so concurrent startups can open readers in parallel.
-	stream, err := firecracker.OpenAudit(life, helper, id, slot, receipt)
+	helperID := a.nativeIDFor(id)
+	stream, err := firecracker.OpenAudit(life, helper, helperID, id, slot, receipt)
 	if err != nil {
 		cancel()
 		r.mu.Lock()
@@ -381,16 +391,16 @@ func (a *Agent) AttachEgressAudit(ctx context.Context, helper, id string, slot i
 		}
 		return errors.New("egress audit detached during attach")
 	}
-	a.startEgressAuditStreamLocked(life, cancel, helper, id, slot, receipt, stream)
+	a.startEgressAuditStreamLocked(life, cancel, helper, helperID, id, slot, receipt, stream)
 	r.mu.Unlock()
 	a.mu.Unlock()
 	return nil
 }
 
 // Publish both consumers together so shutdown cannot miss either of them.
-func (a *Agent) startEgressAuditStreamLocked(life context.Context, cancel context.CancelFunc, helper, id string, slot int, receipt firecracker.NetworkReceipt, stream *firecracker.AuditStream) {
+func (a *Agent) startEgressAuditStreamLocked(life context.Context, cancel context.CancelFunc, helper, helperID, id string, slot int, receipt firecracker.NetworkReceipt, stream *firecracker.AuditStream) {
 	r := a.egressAudit
-	entry := &egressAuditStream{id: id, slot: slot, birth: receipt.Birth, stream: stream, cancel: cancel, life: life}
+	entry := &egressAuditStream{id: id, helperID: helperID, slot: slot, birth: receipt.Birth, stream: stream, cancel: cancel, life: life}
 	entry.receipt.Store(&receipt)
 	delete(r.attaching, entry.birth)
 	delete(r.degraded, id)
@@ -399,8 +409,8 @@ func (a *Agent) startEgressAuditStreamLocked(life context.Context, cancel contex
 		entry.activity = make(chan struct{}, 1)
 		entry.polls = make(chan counterRequest)
 		r.wg.Go(func() {
-			r.pollEgressCountersDynamic(entry, helper, func(ctx context.Context, helper, id string, slot int, receipt firecracker.NetworkReceipt) (nflog.CounterSnapshot, error) {
-				return firecracker.ReadAuditCounters(a.cfg.Worker.HelperContext(ctx), helper, id, slot, receipt)
+			r.pollEgressCountersDynamic(entry, helper, func(ctx context.Context, helper, helperID string, slot int, receipt firecracker.NetworkReceipt) (nflog.CounterSnapshot, error) {
+				return firecracker.ReadAuditCounters(a.cfg.Worker.HelperContext(ctx), helper, helperID, slot, receipt)
 			})
 		})
 	}
@@ -444,6 +454,7 @@ func (a *Agent) reattachEgressAudit(ctx context.Context, helper, id string, slot
 	if r == nil || helper == "" || receipt.Validate() != nil {
 		return nil
 	}
+	helperID := a.nativeIDFor(id)
 	key := receipt.Birth
 	a.mu.Lock()
 	if a.closed || a.selfFenced.Load() {
@@ -462,7 +473,7 @@ func (a *Agent) reattachEgressAudit(ctx context.Context, helper, id string, slot
 		// Leave the reader registered while the helper proves the new policy.
 		// Detach and shutdown must still be able to find and stop it.
 		r.mu.Unlock()
-		rules, err := firecracker.RefreshAuditRules(ctx, helper, id, slot, receipt)
+		rules, err := firecracker.RefreshAuditRules(a.cfg.Worker.HelperContext(ctx), helper, helperID, slot, receipt)
 		if errors.Is(err, firecracker.ErrNetworkIntegrity) {
 			return err
 		}
@@ -515,11 +526,11 @@ func (a *Agent) reattachEgressAudit(ctx context.Context, helper, id string, slot
 	var err error
 	if wasInProcess {
 		_ = old.stream.Close()
-		stream, err = firecracker.OpenAudit(life, helper, id, slot, receipt)
+		stream, err = firecracker.OpenAudit(life, helper, helperID, id, slot, receipt)
 	} else {
 		// A cancelled sudo reader can still hold the recorded PID lock.
 		for attempt := range 40 {
-			stream, err = firecracker.OpenAudit(life, helper, id, slot, receipt)
+			stream, err = firecracker.OpenAudit(life, helper, helperID, id, slot, receipt)
 			if err == nil || attempt == 39 || ctx.Err() != nil || life.Err() != nil {
 				break
 			}
@@ -564,7 +575,7 @@ func (a *Agent) reattachEgressAudit(ctx context.Context, helper, id string, slot
 		_ = stream.Close()
 		return errors.New("egress audit detached during reattach")
 	}
-	a.startEgressAuditStreamLocked(life, cancel, helper, id, slot, receipt, stream)
+	a.startEgressAuditStreamLocked(life, cancel, helper, helperID, id, slot, receipt, stream)
 	r.mu.Unlock()
 	a.mu.Unlock()
 	return nil
@@ -748,7 +759,7 @@ func (r *egressAuditRuntime) pollEgressCounterOnce(ctx context.Context, tracker 
 		defer stop()
 	}
 	receipt := s.receipt.Load()
-	snapshot, err := read(call, helper, s.id, s.slot, *receipt)
+	snapshot, err := read(call, helper, cmp.Or(s.helperID, s.id), s.slot, *receipt)
 	cancel()
 	<-r.counterSlots
 	if err != nil {

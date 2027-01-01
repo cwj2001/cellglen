@@ -46,12 +46,13 @@ func standbyClaimArgs(run firecracker.RunIdentity) []string {
 // A real slot, pidfd-observable child and Unix monitor. Even without root,
 // exercise the mode and owner checks, descriptor pinning, and actual handoff.
 type standbyFixture struct {
-	h     *authority
-	s     state
-	api   string
-	vsock string
-	mu    sync.Mutex
-	calls []standbyCall
+	h        *authority
+	s        state
+	api      string
+	vsock    string
+	vmConfig string
+	mu       sync.Mutex
+	calls    []standbyCall
 }
 
 type standbyCall struct {
@@ -94,6 +95,7 @@ func (f *standbyFixture) daemon(t *testing.T) string {
 			return nil, err
 		}
 		h := standbyAuthority(slots, vms, binary)
+		h.config, h.netOps, h.bootID = f.h.config, f.h.netOps, f.h.bootID
 		h.handoffAPI = f.h.handoffAPI
 		return h, nil
 	}
@@ -129,7 +131,8 @@ func newStandbyFixture(t *testing.T) *standbyFixture {
 	if err != nil || !alive {
 		t.Fatalf("standby child unavailable: %v", err)
 	}
-	s := state{ID: "vm", Index: 2, AirGapped: true, ExecutionStarted: true, StandbyState: firecracker.StandbyClaiming, ClaimAttempted: true}
+	s := state{ID: "vm", Index: 2, AirGapped: true, ExecutionStarted: true, StandbyState: firecracker.StandbyClaiming,
+		ClaimAttempted: true, NetworkClaiming: true, NetworkClaimed: true}
 	spec := spawnSpec{ID: s.ID, Index: s.Index, AirGapped: true, Snapshot: "template-" + strings.Repeat("a", 64),
 		Configuration: firecracker.SpawnConfiguration{VolumeSlots: 2, ReadOnlyDrives: []string{"/images/tools"},
 			Vsock: &firecracker.VsockConfig{GuestCID: 3, UDSPath: firecracker.JailVsockSock}}}
@@ -140,7 +143,7 @@ func newStandbyFixture(t *testing.T) *standbyFixture {
 	st, err := statFile(binary)
 	uffdMust(t, err)
 	want := binaryIdentity{st.Dev, st.Ino, st.Size, st.Mtim.Sec, st.Mtim.Nsec, st.Ctim.Sec, st.Ctim.Nsec}
-	if s.BinaryStamp == nil || *s.BinaryStamp != want || s.ExecutionStarted || s.StandbyState != "" || s.ClaimAttempted {
+	if s.BinaryStamp == nil || *s.BinaryStamp != want || s.ExecutionStarted || s.StandbyState != "" || s.ClaimAttempted || s.NetworkClaiming || s.NetworkClaimed {
 		t.Fatalf("spawn did not publish a pristine birth: %+v, stamp=%+v", s, s.BinaryStamp)
 	}
 	return &standbyFixture{h: h, s: s, api: filepath.Join(root, "run/api.sock"), vsock: vsock}
@@ -171,7 +174,11 @@ func (f *standbyFixture) serve(t *testing.T, fault func(standbyCall) int) {
 			}
 		}
 		if r.URL.Path == "/vm/config" {
-			_, _ = io.WriteString(w, `{"network-interfaces":[],"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`)
+			config := f.vmConfig
+			if config == "" {
+				config = `{"network-interfaces":[],"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`
+			}
+			_, _ = io.WriteString(w, config)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)

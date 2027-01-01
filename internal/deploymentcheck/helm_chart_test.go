@@ -129,6 +129,9 @@ func TestHelmProfiles(t *testing.T) {
 			}
 			switch profile {
 			case "default":
+				if n.StandbyPool != nil {
+					t.Fatal("default chart renders a standby pool")
+				}
 				if n.PhaseTrace != nil {
 					t.Fatal("default node phase tracing overrides authenticated request opt-in")
 				}
@@ -300,6 +303,42 @@ func TestHelmNodePolicyOverrides(t *testing.T) {
 		if got := egress.EffectiveAllowsIP(policy.Effective, tc.address, egress.TCP, tc.port); got != tc.allowed {
 			t.Errorf("egress to %s: TCP port %d allowed = %t, want %t", tc.address, tc.port, got, tc.allowed)
 		}
+	}
+}
+
+func TestHelmStandbyPoolConfig(t *testing.T) {
+	const pool = `"maxTotalStandbys":3,"maxMemoryBytes":8589934592,"idleTTLSeconds":30,"templates":[{"templateId":"base.v1","targetCount":2},{"templateId":"base","targetCount":1}]`
+	for _, tc := range []struct {
+		name, enabled string
+		want          bool
+	}{
+		{"disabled", "false", false},
+		{"enabled", "true", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := helmConfigs(t, "default", "--set-json", `nodeAgent.config.standbyPool={"enabled":`+tc.enabled+`,`+pool+`}`)
+			cfg, err := nodeagent.Load(files["node.json"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := nodeagent.NormalizeConfigFields(cfg, false); err != nil {
+				t.Fatal(err)
+			}
+			got := cfg.StandbyPool
+			if !tc.want {
+				if got != nil {
+					t.Fatalf("disabled pool was rendered: %+v", got)
+				}
+				return
+			}
+			wantTemplates := []nodeagent.StandbyTemplateConfig{
+				{TemplateID: "base.v1", TargetCount: 2}, {TemplateID: "base", TargetCount: 1},
+			}
+			if got == nil || !got.Enabled || got.MaxTotalStandbys != 3 || got.MaxMemoryBytes != 8589934592 ||
+				got.IdleTTLSeconds != 30 || !slices.Equal(got.Templates, wantTemplates) {
+				t.Fatalf("rendered wrong standby pool: %+v", got)
+			}
+		})
 	}
 }
 

@@ -407,7 +407,7 @@ func safeStartupStage(stage string) string {
 		}
 	}
 	switch stage {
-	case "validation", "node resources", "native restore", "retired lifecycle hooks", "envd initialization",
+	case "validation", "node resources", "network", "native restore", "retired lifecycle hooks", "envd initialization",
 		"storage bootstrap transaction", "envd health",
 		"application startup", "application readiness", "host listener readiness":
 		return stage

@@ -814,6 +814,13 @@ nodeAgent:
     psi: null
     tieredDemotion: null
     balloonReclaim: null
+    # Optional startup-only pool for resident templates. Set all bounds and targets to enable.
+    standbyPool:
+      enabled: false
+      # maxTotalStandbys: 2
+      # maxMemoryBytes: 1073741824
+      # idleTTLSeconds: 30
+      # templates: [{templateId: base, targetCount: 1}]
     conditions: null
     eventSink: null
     autoPauseRetentionSeconds: 0

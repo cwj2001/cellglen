@@ -697,7 +697,7 @@ func (f *Firecracker) SetEgressAuditObserver(attach func(context.Context, string
 			continue
 		}
 		if network.Receipt.Birth == "" {
-			continue // A durable reservation has not installed a namespace yet.
+			continue // An unpublished reservation or anonymous standby has no tenant audit binding.
 		}
 		live = append(live, liveSlot{f.resourceSID(id), network.Index, network.Receipt})
 	}
@@ -2188,7 +2188,18 @@ func (f *Firecracker) teardownVM(ctx context.Context, i core.Instance, nativeID 
 			if stopped.Slot == 0 {
 				return nil // The helper proved no slot was created.
 			}
-			return f.driver.(fcDeadSlotCleaner).CleanDeadSlot(ctx, nativeID, stopped.Slot, stopped.Run)
+			if stopped.AirGapped {
+				cleaner, ok := f.driver.(fcDeadSlotCleaner)
+				if !ok {
+					return errIndeterminateCustody
+				}
+				return cleaner.CleanDeadSlot(ctx, nativeID, stopped.Slot, stopped.Run)
+			}
+			cleaner, ok := f.driver.(fcDeadNetworkCleaner)
+			if !ok {
+				return errIndeterminateCustody
+			}
+			return cleaner.DownDeadNetwork(ctx, nativeID, stopped.Slot, stopped.Run)
 		}
 		if d, ok := f.driver.(fcRewindStopper); retained != nil && ok {
 			return d.StopForRewind(ctx, nativeID, n.Index)
