@@ -1,0 +1,33 @@
+deploy/helm/cellglen/values.yaml
+  s_964b8060c25a49::t_ea0925baaa1dc6 270-271,283-285
+docs/operations/console.md
+  s_964b8060c25a49::t_6e4e7dcf154137 7,10,101-106
+internal/server/fleet_auth.go
+  s_964b8060c25a49::t_a753dd6068f260 515
+internal/server/fleet_egress.go
+  s_964b8060c25a49::t_e2fea8b25771f0 123
+internal/server/fleet_egress_test.go
+  s_964b8060c25a49::t_03290380bb7276 67-98
+internal/server/fleet_execution.go
+  s_964b8060c25a49::t_5a33926b0981c0 76,86-88
+internal/server/fleet_template_api_test.go
+  s_964b8060c25a49::t_96692994f7523c 432-455
+internal/server/fleet_template_logs.go
+  s_964b8060c25a49::t_1b8e11d263d82d 118,122,139-141,143,147,149,154-156
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1ac80655d668c30e3b382d49a0d28fa23f5bf233",
+  "prompts": {},
+  "sessions": {
+    "s_964b8060c25a49": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "1bd00e2b-bd14-468f-9067-af12b4786dbb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
