@@ -1,0 +1,185 @@
+cmd/cellglen/data_test.go
+  s_261dd8967ad929::t_d769ccc33da2ff 69-72,187-192
+cmd/cellglen/lifecycle_test.go
+  s_261dd8967ad929::t_d132854d32865e 54-57,90-91,93,163-166
+docs/reference/api.md
+  s_964b8060c25a49::t_0e05c7b9648f43 60,63,88,94,226,322,333-335,343-344,350,471,491-492
+docs/reference/compatibility.md
+  s_964b8060c25a49::t_c26609698938b2 30-33,36-37
+internal/cli/help.go
+  s_261dd8967ad929::t_d3862912b42f60 594,627
+internal/cli/lifecycle.go
+  s_261dd8967ad929::t_52e4ac381b007d 164,365-367,369-370,372,385-387
+internal/cli/output.go
+  s_261dd8967ad929::t_cda2b48b53c5b7 345-355
+internal/cli/ux_ergonomics_test.go
+  s_261dd8967ad929::t_b21a132327d949 558-559,564-575,597-611
+internal/core/model.go
+  s_261dd8967ad929::t_23bd6cdc5bea82 63-92,106-107
+internal/core/model_test.go
+  s_bef0fdf2e5da82::t_89d7ac89d2409a 7,39-60
+internal/datagateway/handler.go
+  s_261dd8967ad929::t_3dbf4414fc2911 305-310,601,608,616
+internal/datagateway/port_cookie.go
+  s_261dd8967ad929::t_4794690eded4e9 4,59-70
+internal/diagnostics/logs.go
+  s_261dd8967ad929::t_7766687cc32ea9 7-8,13
+internal/guestproxy/policy.go
+  s_261dd8967ad929::t_b845ca9fbb4518 102,109,126,130-132,137-152,282,298,303,347,350,356,377,398,403,500-510,522,532-534
+internal/guestproxy/port_cookie.go
+  s_261dd8967ad929::t_e2eebd0dde75b7 70,75
+internal/guestproxy/refusal.go
+  s_964b8060c25a49::t_790e36718c280d 4,9-43
+internal/guestproxy/signed_url.go
+  s_261dd8967ad929::t_10a12ea651edef 84,113
+internal/guestproxy/tcp_binding.go
+  s_261dd8967ad929::t_867c00856b40b8 41
+internal/guestproxy/tcp_tunnel.go
+  s_261dd8967ad929::t_c435816ed00adc 95,99,106,109,115,148,242,270,276,288,305,315
+internal/nodeagent/agent.go
+  s_261dd8967ad929::t_8dc5a10967fcd2 806-813,880,895,900-903,907-915,952,968-970,977,989,1031-1035
+internal/nodeagent/async.go
+  s_964b8060c25a49::t_bb33009ff9ec36 65,475-480,700-717,719,723,726
+internal/nodeagent/async_test.go
+  s_bef0fdf2e5da82::t_1f058c65b54166 18,82-84,109,529-641
+internal/nodeagent/autopause_test.go
+  s_261dd8967ad929::t_075b427d82383e 54-58
+internal/nodeagent/catalog.go
+  s_964b8060c25a49::t_eeddd8cbeafc1e 16,130-131,134-139,145-157,165,274-276,320-427,434-441
+internal/nodeagent/client.go
+  s_261dd8967ad929::t_bacf5fc31936ab 265-270
+internal/nodeagent/custody.go
+  s_261dd8967ad929::t_ee6d5e103046f0 305-306
+internal/nodeagent/data.go
+  s_bef0fdf2e5da82::t_d57745054a4e52 69-71,152,154-168,226-237,251-253,272,285,300-303,305-307,311-317,320,416,423-425,455,537
+internal/nodeagent/data_test.go
+  s_261dd8967ad929::t_997a4d94fee7c2 72-77,125-135
+internal/nodeagent/diagnostic_validation.go
+  s_964b8060c25a49::t_f17e11c887daf9 24
+internal/nodeagent/diagnostics.go
+  s_261dd8967ad929::t_27904d07b1bfa5 180-185,256-267
+internal/nodeagent/exit_reconciler_test.go
+  s_261dd8967ad929::t_26cfd05e79d744 286-311,469,489,491,493,504,554,712-713,961,970,1003,1031
+internal/nodeagent/exit_summary.go
+  s_964b8060c25a49::t_59cfee2020dbf7 14,16,20,28-179
+internal/nodeagent/exit_summary_diagnostics_test.go
+  s_261dd8967ad929::t_a539229a32d748 26-27,37-40,52-53,78
+internal/nodeagent/gc.go
+  s_261dd8967ad929::t_e91aa06e7352a1 409-410,413,552
+internal/nodeagent/journal.go
+  s_261dd8967ad929::t_6e265d5565fdda 598-602,608
+internal/nodeagent/journal_cache_test.go
+  s_261dd8967ad929::t_621156acdc425a 348
+internal/nodeagent/lifetime.go
+  s_964b8060c25a49::t_8d1ac7e165a161 102-113
+internal/nodeagent/methods.go
+  s_261dd8967ad929::t_0585747a31bdf4 200-206,208-210
+internal/nodeagent/rewind_http.go
+  s_261dd8967ad929::t_eeffb1d6337709 94-104,106-117,178
+internal/nodeagent/rewind_wiring.go
+  s_964b8060c25a49::t_c82e3b14529dd9 95,102-111,134,136-138,152-155,361,363-365
+internal/nodeagent/service.go
+  s_bef0fdf2e5da82::t_107262b69c3f5a 239-242
+internal/nodeagent/suspension.go
+  s_964b8060c25a49::t_4071c909634869 138,140,155-172
+internal/nodeagent/terminal_catalog_test.go
+  s_964b8060c25a49::t_002f626d245dc5 1-213
+internal/nodeagent/update_network.go
+  s_964b8060c25a49::t_b66ec08e991511 68,81,83-88
+internal/nodeagent/volumes_lifecycle.go
+  s_964b8060c25a49::t_9bd6045153e2f6 781,792-808,810
+internal/nodeagent/volumes_rpc.go
+  s_261dd8967ad929::t_80f0b7da7b1827 63-64,72-74,257-259
+internal/nodeagent/wire.go
+  s_bef0fdf2e5da82::t_81f6591ac2e99a 35-37,59-61,70,73,370,379
+internal/server/autopause_test.go
+  s_261dd8967ad929::t_f0b0594bf4a843 643,660,746-774,783,812,816-819
+internal/server/autopause_wake.go
+  s_261dd8967ad929::t_d22ecd34f0ec25 50,79,91-100
+internal/server/batch_api.go
+  s_261dd8967ad929::t_10c9cc6e4fe06d 13,240-241,243-245,334-335
+internal/server/controller_http_test.go
+  s_261dd8967ad929::t_9a2aa241ec132d 594
+internal/server/diagnostics_test.go
+  s_261dd8967ad929::t_0fdc4c26a1639a 8,200-335
+internal/server/execution.go
+  s_261dd8967ad929::t_dbd08d569d1f20 947,996
+internal/server/lifetime.go
+  s_261dd8967ad929::t_251823a1411ab9 169,213-215,257-267,269
+internal/server/lifetime_test.go
+  s_261dd8967ad929::t_230d04373905da 49-88,162
+internal/server/list.go
+  s_261dd8967ad929::t_4381b423ec7cc4 32,59-62,66-74,78-81,139
+internal/server/metrics_batch.go
+  s_261dd8967ad929::t_18ed6182e205e0 176,197-199
+internal/server/node_drain_evict.go
+  s_261dd8967ad929::t_2b8d6e58a25b17 150
+internal/server/port_token_api.go
+  s_261dd8967ad929::t_b03520616c3d80 40-42
+internal/server/prewarm.go
+  s_261dd8967ad929::t_73ab4528c6081a 132-141
+internal/server/prewarm_test.go
+  s_261dd8967ad929::t_67f341a191686f 47-49,299-322
+internal/server/rewind_api.go
+  s_261dd8967ad929::t_5c07144aaea67f 12,83-86,120-123
+internal/server/routing_hardening_test.go
+  s_261dd8967ad929::t_d4f5b05f919e9e 513,591,595,621
+internal/server/spawn_capability_http.go
+  s_261dd8967ad929::t_52e311cebd56d7 98,174-176
+internal/server/spawn_capability_test.go
+  s_261dd8967ad929::t_e7845aecc3b310 176-183,359-375
+internal/server/tcp_sni_api.go
+  s_261dd8967ad929::t_97e153cb1f1031 43-45
+internal/server/template_import_replay_test.go
+  s_bef0fdf2e5da82::t_c9998bd33bca2a 5,10,46-106
+internal/server/volumes_api.go
+  s_261dd8967ad929::t_eda5bf7ae958ba 19,182-185
+sdk/python/src/cellglen/__init__.py
+  s_261dd8967ad929::t_5c004bd4aaa564 8,44
+sdk/python/src/cellglen/_http.py
+  s_261dd8967ad929::t_35fed3059886ce 62-65,88
+sdk/python/src/cellglen/async_client.py
+  s_261dd8967ad929::t_6a635d7db76a43 65-67,71-72
+sdk/python/src/cellglen/client.py
+  s_261dd8967ad929::t_1ef295675bd06e 65-67,71-72
+sdk/python/src/cellglen/models.py
+  s_261dd8967ad929::t_7efca43b989de9 76
+sdk/python/tests/test_contract.py
+  s_261dd8967ad929::t_b6cabe966641ea 31-33,66-70,73-82
+sdk/python/tests/test_primitives.py
+  s_261dd8967ad929::t_c7e596ac2b6413 11,16,204-229
+validation/qualification/test_terminal_failure.py
+  s_261dd8967ad929::t_44f038d051e034 1-146
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9c4d81e9b0a0832070d1b76f5df2df7fd4c7e2f0",
+  "prompts": {},
+  "sessions": {
+    "s_261dd8967ad929": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "0338415a-ac51-44e8-9d27-04477dac9c4f",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_964b8060c25a49": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "1bd00e2b-bd14-468f-9067-af12b4786dbb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_bef0fdf2e5da82": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "1d417286-58f3-4b26-a8b3-11791483c8fa",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
