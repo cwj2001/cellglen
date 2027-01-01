@@ -482,11 +482,16 @@ func (d *daemonServer) rejectBusyConn(conn *net.UnixConn) {
 	_ = conn.CloseWrite()
 }
 
-func pollImmediateWith(fds []unix.PollFd, poll func([]unix.PollFd, int) (int, error)) (int, error) {
-	for {
+const maxImmediatePollInterruptions = 1000
+
+func pollImmediateWith(ctx context.Context, fds []unix.PollFd, poll func([]unix.PollFd, int) (int, error)) (int, error) {
+	for attempt := 1; ; attempt++ {
 		n, err := poll(fds, 0)
-		if err != unix.EINTR {
+		if err != unix.EINTR || attempt >= maxImmediatePollInterruptions {
 			return n, err
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, err
 		}
 		for i := range fds {
 			fds[i].Revents = 0
@@ -530,10 +535,13 @@ func checkNetUpPeerWith(ctx context.Context, out io.Writer, poll func([]unix.Pol
 	var pollErr error
 	if err := raw.Control(func(fd uintptr) {
 		fds := [1]unix.PollFd{{Fd: int32(fd)}}
-		_, pollErr = pollImmediateWith(fds[:], poll)
+		_, pollErr = pollImmediateWith(ctx, fds[:], poll)
 		revents = fds[0].Revents
 	}); err != nil {
 		return fmt.Errorf("check net-up peer: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if pollErr != nil {
 		return fmt.Errorf("check net-up peer: %w", pollErr)

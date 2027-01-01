@@ -422,6 +422,7 @@ func TestRuntimeCPUModuleRetirementRequiresBothEmptySignals(t *testing.T) {
 		{procs: "", events: "populated 0\npopulated 1\n"},
 		{procs: "0\n", events: "populated 0\n", busy: true},
 		{procs: "0\n", events: "populated 0\npopulated 1\n"},
+		{procs: "0\n", events: "populated 0\nfrozen 2\n"},
 		{procs: "00\n", events: "populated 0\n"},
 		{procs: "+0\n", events: "populated 0\n"},
 		{procs: "+123\n", events: "populated 0\n"},

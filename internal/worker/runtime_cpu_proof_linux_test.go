@@ -55,6 +55,8 @@ func TestRuntimeCPUProofIgnoresWeightButRequiresBothEmptySignals(t *testing.T) {
 		{"populated subtree", "", "populated 1\n", true},
 		{"malformed procs", "+123\n", "populated 0\n", false},
 		{"malformed events", "", "populated 0\npopulated 1\n", false},
+		{"invalid frozen on empty child", "", "populated 0\nfrozen 2\n", false},
+		{"invalid frozen with zero PID", "0\n", "populated 0\nfrozen 2\n", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runtimeCPUTestWrite(t, child, "cgroup.procs", tc.procs)

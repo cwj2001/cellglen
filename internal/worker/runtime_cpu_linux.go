@@ -743,6 +743,9 @@ func (r *RuntimeCPURun) retirementPopulated() (bool, error) {
 	if err != nil || !ok || populated > 1 {
 		return false, errRuntimeCPURetirePopulated
 	}
+	if frozen, hasFrozen := flags["frozen"]; hasFrozen && frozen > 1 {
+		return false, errRuntimeCPURetirePopulated
+	}
 	return populated == 1, nil
 }
 
@@ -1025,8 +1028,8 @@ func runtimeCPUProcessCount(value string) (int, error) {
 	fields := strings.Fields(value)
 	for _, field := range fields {
 		pid, err := runtimeCPUUint(field)
-		// from_kpid_munged can report 0 between release_task and cgroup_exit
-		// or for an unmapped PID namespace. That entry still counts as occupied.
+		// task_pid_vnr/pid_nr_ns can return 0 during exit or for a task
+		// outside the reader's PID namespace. The entry still counts as occupied.
 		if err != nil || (pid == 0 && field != "0") || pid > math.MaxInt32 {
 			return 0, errors.New("invalid runtime CPU cgroup.procs")
 		}

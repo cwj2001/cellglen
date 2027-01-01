@@ -138,7 +138,7 @@ func pinVolumeNamespace(run firecracker.RunIdentity, jail *os.File) (ns, root *o
 	actual, e1 := root.Stat()
 	expected, e2 := jail.Stat()
 	alive, e3 := live(run)
-	n, e4 := pollImmediateWith([]unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}, unix.Poll)
+	n, e4 := pollImmediateWith(context.Background(), []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}, unix.Poll)
 	if e1 != nil || e2 != nil || !os.SameFile(actual, expected) || !alive || e3 != nil || n != 0 || e4 != nil {
 		ns.Close()
 		root.Close()
