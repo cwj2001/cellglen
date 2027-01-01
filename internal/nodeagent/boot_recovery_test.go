@@ -369,10 +369,12 @@ func TestBootIDChangeSettlesAdmittedUnexpectedExit(t *testing.T) {
 			if _, err := catalog.GetAttachment(ctx, "work", i.ID); !errors.Is(err, volumes.ErrAttachmentNotFound) || objects.puts.Load() != puts {
 				t.Fatalf("reboot did not abort and detach dirty volume: %v, puts=%d", err, objects.puts.Load()-puts)
 			}
-			if _, err := s.Instance(ctx, i.ID); !errors.Is(err, ErrNotFound) {
-				t.Fatalf("reboot retained the removed sandbox: %v", err)
+			if got := requireTerminalOOM(t, s, i.ID); !got.Exit.Timestamp.Equal(obs.ObservedAt) {
+				t.Fatal("reboot changed the original OOM timestamp")
 			}
 			mustOK(t, s.Remove(ctx, i.ID))
+			requireFailureDismissed(t, s, i.ID)
+			checkCustodyProjection(t, h.agent, i.ID, "cancelled", false, false)
 			checkAgentMetrics(t, h.agent.REDMetrics(), `cellglen_sandbox_unexpected_exits_total{reason="oom_killed"} 1`)
 			h.stop()
 
@@ -417,6 +419,87 @@ func TestBootIDChangeSettlesAdmittedUnexpectedExit(t *testing.T) {
 				t.Fatalf("expected one terminal observation across reboot and replay, got %d", terminated)
 			}
 		})
+	}
+}
+
+func TestBootIDChangeSettlesAsyncStartupRemoval(t *testing.T) {
+	ctx := t.Context()
+	h, base := fenceTestHarness(t)
+	e := &bootRecoveryEngine{volumeEngine: base, resources: h.resources}
+	bootID := "abcdef00-1234-4123-8123-123456789abc"
+	h.cfg.BootIDReader = func() (string, error) { return bootID, nil }
+
+	// Simulate a launch with incomplete native cleanup. Let the real startup
+	// worker admit its canonical removal, but leave it pending at reboot.
+	e.removeErr = true
+	s := startRemoteSuspensionHarness(t, h, &startupProbe{Engine: e, err: disposition{}}, true)
+	waitBalloonCapacity(t, h.agent)
+	req := h.request()
+	req.Async = true
+	disk := filepath.Join(e.cfg.Home, "vms", req.ID)
+	mustOK(t, os.MkdirAll(disk, 0700))
+	i, err := s.Create(ctx, req)
+	mustOK(t, err)
+	waitIdlePhase(t, h.agent, i.ID, "removing", time.Now().Add(2*time.Second))
+
+	remove := command{Operation: "remove", Key: "remove:" + i.ID, ID: i.ID}
+	readOperation := func(key string) (string, []byte) {
+		t.Helper()
+		var phase, dg string
+		var result, intent []byte
+		mustOK(t, h.agent.journal.reader().QueryRowContext(ctx, `SELECT o.phase,o.result,o.digest,n.payload
+			FROM operations o JOIN intents n ON n.key=o.key WHERE o.key=? AND o.sid=?`,
+			key, i.ID).Scan(&phase, &result, &dg, &intent))
+		if key == remove.Key {
+			if _, ok := acceptedCommand(intent, dg, remove); !ok {
+				t.Fatal("invalid canonical removal intent")
+			}
+		}
+		return phase, result
+	}
+	if phase, _ := readOperation(remove.Key); phase != "pending" {
+		t.Fatalf("fixture left removal in %q, want pending", phase)
+	}
+	requireFailed := func() {
+		t.Helper()
+		got, err := s.Instance(ctx, i.ID)
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Code != "execution_failed" || got.ID != i.ID ||
+			got.State != "failed" || got.ErrorCode != "execution_failed" || got.AccessToken != "" || got.Exit != nil {
+			t.Fatalf("startup failure: state=%q code=%q exit=%+v err=%v", got.State, got.ErrorCode, got.Exit, err)
+		}
+	}
+	requireFailed()
+	h.stop()
+
+	e.removeErr = false
+	bootID = "abcdef01-1234-4123-8123-123456789abc"
+	s = startRemoteSuspensionHarness(t, h, e, true)
+
+	if _, err := os.Stat(disk); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("reboot retained startup artifacts: %v", err)
+	}
+	checkCustodyProjection(t, h.agent, i.ID, "removed", false, false)
+	phase, raw := readOperation(remove.Key)
+	success, err := json.Marshal(response{})
+	mustOK(t, err)
+	if phase != "done" || string(raw) != string(success) {
+		t.Fatalf("reboot did not settle removal separately: phase=%q response=%s", phase, raw)
+	}
+	phase, raw = readOperation("create:" + i.ID)
+	var failed response
+	mustOK(t, json.Unmarshal(raw, &failed))
+	if phase != "done" || failed.Code != "execution_failed" || failed.Pending || !failed.CleanupConfirmed {
+		t.Fatalf("reboot did not retain launch failure: phase=%q response=%s", phase, raw)
+	}
+	requireFailed()
+	mustOK(t, s.Remove(WithInternalRemove(ctx), i.ID))
+	requireFailed()
+	mustOK(t, s.Remove(ctx, i.ID))
+	requireFailureDismissed(t, s, i.ID)
+	mustOK(t, s.Remove(ctx, i.ID))
+	if calls := e.removed.Load(); calls != 1 {
+		t.Fatalf("remove replay repeated native cleanup: %d", calls)
 	}
 }
 

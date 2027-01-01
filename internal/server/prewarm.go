@@ -129,6 +129,16 @@ func (s *sandboxGateway) prewarm(w http.ResponseWriter, r *http.Request) {
 		lookupCtx = observability.WithUnsampledTrace(lookupCtx)
 	}
 	i, err := node.service.Instance(lookupCtx, id)
+	if apiKey {
+		if s.rejectIfFailed(w, i, err) {
+			return
+		}
+	} else if sandboxFailureCode(i, err) != "" {
+		// A terminal lookup cannot authenticate a traffic token. Do not
+		// disclose the failure cause even to callers with a former token.
+		reject(w, http.StatusUnauthorized, "invalid API key or sandbox credentials")
+		return
+	}
 	if err != nil {
 		// An autoPause lease past its deadline, or a settling suspension,
 		// is reported with an authenticated observation. Anything else is

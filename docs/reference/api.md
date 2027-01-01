@@ -57,10 +57,10 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 | `403` | Internal mTLS role denied or data-plane port/path policy denied |
 | `404` | Resource, template, or diagnostic identity not found (does not rule out earlier execution) |
 | `409` | Operation in progress, suspended state, owner/binding/egress/port conflict, or `runtime_version_unavailable` |
-| `410` | Expired/gone create intent or expired sandbox data grant |
+| `410` | Failed sandbox, expired/gone create intent, or expired sandbox data grant |
 | `429` | Typed create-intent capacity refusal |
 | `501` | Explicitly unsupported capability (for example unconfigured `checkpointStore`) |
-| `502` | Execution or transport outcome unknown—do **not** replay ordinary create |
+| `502` | Guest unavailable on E2B data routes, or execution or transport outcome unknown—do **not** replay ordinary create |
 | `503` | Required service, policy, or observation temporarily unavailable, or confirmed pre-acceptance capacity refusal |
 
 ## Sandbox management routes
@@ -85,13 +85,13 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 | `POST /sandboxes/{id}/timeout` | `{"timeout": seconds}` | `204` (extend-only; never shortens or revives) |
 | `POST /v1/sandboxes/{id}/suspend` | `{"level":"resident\|hibernate\|remote","operationID":"..."}` | `200` token-free details in `paused`, `hibernated`, or `remote-hibernated` |
 | `POST /v1/sandboxes/{id}/resume` | `{"operationID":"..."}` | `200` running details + original `envdAccessToken` |
-| `GET /sandboxes/{id}` | No body | `200` token-free sandbox details |
+| `GET /v2/sandboxes/{id}` or `GET /sandboxes/{id}` | No body | `200` token-free sandbox details; see [failure visibility](#details-and-list) |
 | `GET /v2/sandboxes` | [List filters](#details-and-list) | `200` JSON array; `X-Next-Token` when another page exists, `X-Total-Running` only when the state selection includes `running` |
 | `DELETE /sandboxes/{id}` | No body | `204` after owned removal |
 | `POST /v1/sandboxes/{id}/storage/refresh` | Empty or `{}` | `204` (`409` if mount busy or `storageMode: "none"`) |
 | `PUT /sandboxes/{id}/network` | [Replacement network policy](#update-a-running-sandbox) | `204` for a running sandbox |
 
-- Create, list, details, timeout and delete also accept the corresponding `/sandboxes` or `/v2/sandboxes` path. The unversioned `/fork` captures a temporary full snapshot and creates new IDs on the source node; the step fork uses an existing named checkpoint.
+- Create, list, timeout and delete also accept the corresponding `/sandboxes` or `/v2/sandboxes` path. The unversioned `/fork` captures a temporary full snapshot and creates new IDs on the source node; the step fork uses an existing named checkpoint.
 - Metrics samples return `timestamp` (RFC3339), `timestampUnix`, `cpuCount`, `cpuUsedPct`, `memTotal`, `memUsed`, `memCache`, `diskTotal`, and `diskUsed`.
 
 ### Scoped orchestrators
@@ -223,7 +223,7 @@ Use `network.rules` on `POST /v2/sandboxes` or top-level `rules` on `PUT /sandbo
 
 - **Replace semantics**: `PUT /sandboxes/{id}/network` **replaces** the policy (`allow_internet_access`, `allowOut`, `denyOut`, and `rules` at top level, or native `egress`); omitted fields are cleared, and `{}` resets egress to deny and removes broker grants (storage access is separate).
 - **CellGlen Python SDK**: `box.update_network(allow_out=["api.example.org"])` or `cg.update_network(box.id, ...)`. Live updates do not accept `allowPublicTraffic` or `maskRequestHost`.
-- **Status & vault updates**: returns `204` on success, `400` on invalid/empty intersection or disallowed route, `404` if missing/expired, `409` if suspended, and `501` if unsupported. An air-gapped `vsock` guest has no NIC: updates return `409` (`immutable_network_mode`). Create a networked sandbox instead. Reapply the complete network policy after updating `/secrets`.
+- **Status & vault updates**: returns `204` on success, `400` on invalid/empty intersection or disallowed route, `404` if missing/expired, `409` if suspended, `410` if failed, and `501` if unsupported. An air-gapped `vsock` guest has no NIC: updates return `409` (`immutable_network_mode`). Create a networked sandbox instead. Reapply the complete network policy after updating `/secrets`.
 
 ### Creation and connect response
 
@@ -319,7 +319,7 @@ Names, capture order, generation and the active step survive a node-agent restar
 
 ### Details and list
 
-`GET /sandboxes/{id}` and items in `GET /v2/sandboxes` return:
+Sandbox details and ordinary list items return:
 
 ```text
 clientID, sandboxID, templateID, envdVersion, domain (when sandboxDomain set),
@@ -330,7 +330,9 @@ autoPause, metadata, allowInternetAccess, egress, network, volumeMounts
 
 `network` is the E2B view of the effective policy, not a copy of the request. It has `allowPublicTraffic: false`, may include `allowOut` or `denyOut`, and shows only broker rule hosts with empty header maps. `volumeMounts` is `[]` or one `{name, path}` entry for a `/dataset` binding. Suspended details can omit `envdVersion` when it is unavailable.
 
-Direct details can also return `queued`, `starting`, or `failed` for asynchronous creates. These states are not included in the list.
+Direct details can also return `queued` or `starting` for asynchronous creates. For a retained failure, native `GET /v2/sandboxes/{id}` returns `200` with `state: "failed"` and `errorCode`, `failureReason`, and `exit` when available. The legacy `GET /sandboxes/{id}` returns `404` after abnormal runtime termination so E2B 2.55.0 clients do not receive an unsupported `failed` state. Asynchronous startup failure is the exception: both detail routes return `200` with `state: "failed"` for readiness polling.
+
+Fresh connect, pause, suspend, resume, timeout, network update, sandbox volume, rewind, and fork requests against a failed sandbox return `410 Gone` with `error_code: "sandbox_oom_killed"` for OOM kills or `"sandbox_failed"` for other runtime or startup failures. These operations return `404` after explicit deletion or normal expiry. A `204` from `DELETE /sandboxes/{id}` (or its `/v2` equivalent) dismisses the failure: native details return `404`, but [`/logs` exit evidence](#diagnostics) remains available until garbage collection. These status rules do not change recorded operation replay.
 
 List query parameters (`GET /v2/sandboxes`):
 
@@ -338,13 +340,14 @@ List query parameters (`GET /v2/sandboxes`):
 | --- | --- |
 | `limit` | Integer `1..1000` (default `100`) |
 | `order` | `desc` (default) or `asc` |
-| `state` | Comma-separated `running`, `paused`, `hibernated`, `remote-hibernated` (default: all four). For upgrade checks, request `state=queued,starting` separately. This returns only `sandboxID` and `state`, supports order and pagination, and returns `503` if a worker cannot be inspected. |
+| `state` | Comma-separated `running`, `paused`, `hibernated`, `remote-hibernated`, `failed` (default: the four nonterminal states). Use `?state=failed` to select failures only. For upgrade checks, request `state=queued,starting` separately. This returns only `sandboxID` and `state`, supports order and pagination, and returns `503` if a worker cannot be inspected. |
+| `includeTerminal` | `true` adds retained `failed` sandboxes to the state selection (default `false`). Not supported with the startup-only selection. |
 | `metadata` | URL-query-encoded `k=v&...` filter inside the parameter value |
 | `startedAfter` | RFC3339Nano timestamp |
 | `template` | Exact template ID |
 | `nextToken` | Opaque `X-Next-Token` from the previous page (keep same filters/order) |
 
-`X-Next-Token` is present when another page exists. `X-Total-Running` is returned only when the state selection includes `running` (including the default selection) and counts observed matching running sandboxes before pagination. A row missing `envdVersion` carries a `warning` instead of failing the page. Pending, unknown, and terminal records are omitted.
+`X-Next-Token` is present when another page exists. `X-Total-Running` is returned only when the state selection includes `running` (including the default selection) and counts observed matching running sandboxes before pagination. A row missing `envdVersion` carries a `warning` instead of failing the page. The default list excludes startup, unknown, and terminal records.
 
 A partial inventory still returns `200` with `X-CellGlen-Partial: true` and a sorted, comma-separated `X-CellGlen-Unreachable-Nodes` list. Workers missing any page, including those not reached before the deadline, contribute no rows. `X-Total-Running` is then partial; absence is not confirmation of deletion. Startup-only inventory fails closed instead.
 
@@ -465,7 +468,7 @@ All diagnostic routes require `X-API-KEY` and are strictly read-only (never reco
 | `/v1/diagnostics/sandboxes/{sandboxID}/egress` | `limit` (`0..100`; omitted or `0` uses `25`), `cursor` | Bounded NFLOG and non-secret `broker_request` (`broker:<route>`) egress audit records, drop/gap/suppression counters, `persistenceAvailable` |
 | `/v1/diagnostics/sandboxes/{sandboxID}/egress/metrics` | Same query parser as audit: `limit` (`0..100`; omitted or `0` uses `25`), `cursor` | Node-wide egress audit Prometheus gauges, not paginated event records (no sandbox/destination labels) |
 
-After removal, `/logs` prefers the node's in-memory tail (up to 15 minutes, 256 entries), then a compact summary that can survive an agent restart. Each node retains up to 512 summaries, newest first, with at most 32 lines and 4 KiB per summary. A summary expires with its sandbox record. Saving is asynchronous: a crash, overload or storage failure can leave no summary.
+After removal, `/logs` prefers the node's in-memory tail (up to 15 minutes, 256 entries), then a compact summary that can survive an agent restart. Each node retains up to 512 summaries, newest first, with at most 32 lines and 4 KiB per summary. A summary expires with its sandbox record. Saving is asynchronous: a crash, overload or storage failure can leave no summary. For abnormal runtime exits, the `exit` evidence survives summary eviction and explicit dismissal until the sandbox record is collected.
 
 Scrape `GET /v1/diagnostics/red/metrics` with `X-API-KEY`, not a node certificate. Use `sandbox_operation_duration_seconds_count` for operation rates, `sandbox_operation_errors_total` for failures, and `sandbox_operation_duration_seconds_bucket` for latency distributions by `operation`.
 
@@ -484,6 +487,8 @@ X-Access-Token: <envdAccessToken>
 ```
 
 Or via `Host` authority `<port>-<sandboxID>.<sandboxDomain>` (returned as `domain` in sandbox descriptors). Set the target port to `49983` for `envd` or to an operator-declared guest `httpPort` (canonical decimal integer only). Explicit headers or a matching `sandboxDomain` `Host` dispatch directly to data routing before management or health probes.
+
+For a failed sandbox, authenticated native `envd` requests (`/exec`, `/pty` and `/pty/...`) and authorized application HTTP requests return `410 Gone` with `code`, `error_code` (`"sandbox_oom_killed"` or `"sandbox_failed"`), `message`, and `hint`. E2B-compatible `envd` routes, including `/health`, `/files`, `/process.Process/*`, and `/filesystem.Filesystem/*`, return `502` instead. Authentication and port/path policy still apply.
 
 ### `envd` target (port `49983`)
 

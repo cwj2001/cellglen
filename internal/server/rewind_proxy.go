@@ -60,21 +60,33 @@ func (p *rewindProxy) AuthorizeSandbox(r *http.Request, id string) (nodeagent.Sa
 }
 
 func (p *rewindProxy) authorizeSandbox(r *http.Request, id, op string) (nodeagent.SandboxIdentity, error) {
-	i, err := p.gateway.owned(r.Context(), id)
+	n, err := p.gateway.router.resolve(id)
+	if err != nil {
+		return nodeagent.SandboxIdentity{}, ErrRewindSandboxNotFound
+	}
+	i, err := n.service.Instance(r.Context(), id)
+	failureCode := sandboxFailureCode(i, err)
 	var execution *nodeagent.Error
 	retry := i.State == "rewind-pending" && op == "rewind" && errors.As(err, &execution) && execution.Pending
-	if err != nil && !retry {
+	if err != nil && !retry && failureCode == "" {
 		if errors.Is(err, nodeagent.ErrNotFound) || errors.Is(err, nodeagent.ErrDenied) || errors.As(err, &execution) && execution.Code == "expired" {
 			err = ErrRewindSandboxNotFound
 		}
 		return nodeagent.SandboxIdentity{}, err
 	}
-	n, err := p.gateway.router.resolve(id)
-	if err != nil || i.ID != id || i.Owner != n.info.Owner || !i.ExpiresAt.After(time.Now()) {
+	if i.ID != id || i.Owner != n.info.Owner || (n.routeCtx != nil && n.routeCtx.Err() != nil) {
 		return nodeagent.SandboxIdentity{}, ErrRewindSandboxNotFound
 	}
-	// Deletion also applies to suspended sandboxes and needs no rewind manager.
+	if failureCode != "" && (op != "delete" || i.State != "failed") {
+		return nodeagent.SandboxIdentity{}, &nodeagent.Error{Code: failureCode}
+	}
+	if failureCode == "" && !i.ExpiresAt.After(time.Now()) {
+		return nodeagent.SandboxIdentity{}, ErrRewindSandboxNotFound
+	}
+	// Deletion needs no rewind manager and also applies to suspended
+	// sandboxes and to retained failures past their original lease.
 	if op == "delete" {
+		p.node = n
 		return nodeagent.SandboxIdentity{SandboxID: id}, nil
 	}
 	if i.State != "running" && !retry {
@@ -219,6 +231,18 @@ func (p *rewindProxy) call(ctx context.Context, id, action string, body any, wan
 		return 0, nodeagent.ErrInvalidStepName
 	case 404:
 		return 0, nodeagent.ErrStepNotFound
+	case http.StatusGone:
+		var problem struct {
+			Code      int    `json:"code"`
+			ErrorCode string `json:"error_code"`
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, rewindBodyLimit+1))
+		if err == nil && len(data) <= rewindBodyLimit && json.Unmarshal(data, &problem) == nil && problem.Code == http.StatusGone {
+			switch problem.ErrorCode {
+			case "sandbox_oom_killed", "sandbox_failed":
+				return 0, &nodeagent.Error{Code: problem.ErrorCode}
+			}
+		}
 	case 409:
 		var problem struct {
 			Error string `json:"error"`

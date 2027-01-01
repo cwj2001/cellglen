@@ -27,7 +27,13 @@ The repository pins **E2B JavaScript and Python `2.55.0`**. Use Node.js **22+** 
 | Guest metrics | `getMetrics()` | `get_metrics()` | `GET /sandboxes/{id}/metrics` returns one current guest sample or an empty array while suspended; `GET /sandboxes/metrics` aggregates current samples across the cluster. |
 | Template discovery | `Template.exists()` | `Template.exists()` | `GET /v2/templates` and `GET /v3/templates` list templates. Alias lookup checks an observed template ID, managed alias or ready snapshot ID. Builds use the CellGlen-native `POST /v3/templates` API (`501` when disabled) or `cellglen template build`, not the E2B `Template.build()` workflow. |
 
+After abnormal runtime termination, legacy `GET /sandboxes/{id}` returns `404`, so E2B 2.55.0 `getInfo()` / `get_info()` do not encounter an unsupported `failed` state. Both details routes still return `200` with `state: "failed"` for asynchronous startup failures. Use native `GET /v2/sandboxes/{id}` for retained failure details. Lists exclude failures by default; opt in with `GET /v2/sandboxes?state=failed` or `GET /v2/sandboxes?includeTerminal=true`.
+
+Shared lifecycle operations now return `410 Gone` (`sandbox_oom_killed` or `sandbox_failed`) for retained failures, versus `404` after deletion or normal expiry. E2B clients should handle a sandbox error rather than a not-found error for these `410` responses. See [details and list](api.md#details-and-list).
+
 ### Commands, processes, and PTY
+
+After abnormal runtime termination, authorized E2B guest routes (`/health`, `/files`, `/process.Process/*`, `/filesystem.Filesystem/*`, and other E2B-compatible `envd` routes) return `502`. Authenticated native `/exec` and `/pty` routes and authorized application HTTP instead return `410 Gone`. See [fixed sandbox data plane](api.md#fixed-sandbox-data-plane).
 
 | Capability | JavaScript | Python | CellGlen behavior |
 | --- | --- | --- | --- |

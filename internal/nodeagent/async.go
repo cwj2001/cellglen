@@ -62,6 +62,7 @@ type startupVolumeHolds struct {
 
 type sandboxStartup struct {
 	readyCh     chan struct{}
+	failedCh    chan struct{} // Lazy readiness notification; never releases teardown waiters.
 	expiresAt   time.Time
 	cancel      context.CancelFunc
 	fenceCancel context.CancelFunc // Synchronous starts are cancellable only by a node fence.
@@ -471,6 +472,12 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxSt
 	if !a.closed && !a.custodyUnknown[job.id] && (out.Pending || start.cancelled) {
 		_, phase, err := a.journal.instance(job.id)
 		remove = err == nil && phase == "cancelling"
+		// An interrupted launch can already have a public failure while
+		// native cleanup is still pending. Wake readers to recheck the
+		// journal, but keep readyCh open for DELETE and node fencing.
+		if remove && start.failedCh != nil && publicAsyncFailure(out.Code) != "" {
+			close(start.failedCh)
+		}
 	}
 	a.mu.Unlock()
 	if remove {
@@ -690,19 +697,33 @@ func settleQueued(tx *sql.Tx, i core.Instance, code string) error {
 	return settleStart(tx, i, code, false)
 }
 
+func asyncFailureCode(ctx context.Context, db failureReader, id string) (string, error) {
+	var code sql.NullString
+	err := db.QueryRowContext(ctx, `SELECT json_extract(CAST(result AS TEXT),'$.code') FROM operations
+		WHERE sid=? AND (key GLOB 'create:*' OR key GLOB 'restore:*')`, id).Scan(&code)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return publicAsyncFailure(code.String), err
+}
+
+func publicAsyncFailure(code string) string {
+	switch code {
+	case "execution_failed", templateBuildFailed, "node_capacity", "storage_busy", "expired":
+		return code
+	}
+	return ""
+}
+
 func (a *Agent) asyncFailureLocked(ctx context.Context, i core.Instance) response {
-	var code string
-	err := a.journal.reader().QueryRowContext(ctx, `SELECT json_extract(CAST(result AS TEXT),'$.code') FROM operations
-		WHERE sid=? AND (key GLOB 'create:*' OR key GLOB 'restore:*')`, i.ID).Scan(&code)
+	code, err := asyncFailureCode(ctx, a.journal.reader(), i.ID)
 	if err != nil {
 		return pending()
 	}
-	switch code {
-	case "execution_failed", templateBuildFailed, "node_capacity", "storage_busy", "expired":
-	default:
+	if code == "" {
 		return refused("not_found")
 	}
-	i.State, i.AccessToken = "failed", ""
+	i.State, i.AccessToken, i.ErrorCode = "failed", "", code
 	d := instanceWire(i)
 	return response{Code: code, Instance: &d}
 }

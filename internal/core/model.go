@@ -60,6 +60,36 @@ type Credentials struct {
 	SecretKey string `json:"secretKey"`
 }
 
+// A missing code or signal means the wait status was not observed, not that
+// the VM exited cleanly. OOMKilled requires host cgroup evidence.
+type VMExit struct {
+	Timestamp time.Time `json:"timestamp"`
+	Reason    string    `json:"reason"`
+	ExitCode  *int      `json:"exitCode,omitempty"`
+	Signal    int       `json:"signal,omitempty"`
+	OOMKilled bool      `json:"oomKilled"`
+}
+
+// Valid checks exit evidence independently of the caller's time filter.
+func (e VMExit) Valid() bool {
+	if e.Timestamp.IsZero() || e.Signal < 0 || e.Signal > 64 ||
+		(e.ExitCode != nil && (e.Signal != 0 || *e.ExitCode < 0 || *e.ExitCode > 255)) {
+		return false
+	}
+	switch e.Reason {
+	case "oom_killed":
+		return e.OOMKilled
+	case "exited":
+		return !e.OOMKilled && e.ExitCode != nil
+	case "signaled":
+		return !e.OOMKilled && e.Signal != 0
+	case "stopped":
+		return !e.OOMKilled && e.ExitCode == nil && e.Signal == 0
+	default:
+		return false
+	}
+}
+
 type Instance struct {
 	Placement        Placement        `json:"-"`
 	QoS              *qos.WorkloadQoS `json:"-"` // Original caller intent, never the launch-time budget.
@@ -73,6 +103,8 @@ type Instance struct {
 	StorageMode      string            `json:"-"`
 	TemplateID       string            `json:"templateId"`
 	State            string            `json:"state"`
+	ErrorCode        string            `json:"errorCode,omitempty"` // Failed read projections only.
+	Exit             *VMExit           `json:"exit,omitempty"`
 	Ports            []PortMapping     `json:"-"`
 	AccessToken      string            `json:"-"`
 	CPUCount         int               `json:"cpuCount"`

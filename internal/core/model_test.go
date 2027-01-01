@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/qos"
 )
@@ -32,6 +33,28 @@ func TestPublicRecordsNeverSerializeExecutionOwner(t *testing.T) {
 	}
 	if decoded != owner {
 		t.Fatalf("explicit internal owner DTO lost fence: %+v", decoded)
+	}
+}
+
+func TestTerminalExitEvidence(t *testing.T) {
+	at := time.Unix(1, 0).UTC()
+	for _, tc := range []struct {
+		exit  VMExit
+		valid bool
+	}{
+		{VMExit{Timestamp: at, Reason: "oom_killed", OOMKilled: true, Signal: 9}, true},
+		{VMExit{Timestamp: at, Reason: "oom_killed", Signal: 9}, false},
+		{VMExit{Timestamp: at, Reason: "exited", ExitCode: new(0)}, true},
+		{VMExit{Timestamp: at, Reason: "exited", ExitCode: new(256)}, false},
+		{VMExit{Timestamp: at, Reason: "signaled", Signal: 9, ExitCode: new(0)}, false},
+		{VMExit{Timestamp: at, Reason: "signaled", Signal: 64}, true},
+		{VMExit{Timestamp: at, Reason: "stopped"}, true},
+		{VMExit{Timestamp: at, Reason: "process_missing"}, false},
+		{VMExit{Reason: "stopped"}, false},
+	} {
+		if tc.exit.Valid() != tc.valid {
+			t.Errorf("exit %+v: want valid=%t", tc.exit, tc.valid)
+		}
 	}
 }
 

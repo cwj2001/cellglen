@@ -67,12 +67,12 @@ func bootstrapFormToken(r *http.Request) (string, *Error) {
 			err = r.ParseForm()
 		}
 		if err != nil {
-			return "", &Error{http.StatusBadRequest, "invalid sandbox authentication form"}
+			return "", &Error{Status: http.StatusBadRequest, Message: "invalid sandbox authentication form"}
 		}
 		return singleHeader(r.PostForm["token"]), nil
 	}
 	if err := r.ParseForm(); err != nil {
-		return "", &Error{http.StatusBadRequest, "invalid sandbox authentication query"}
+		return "", &Error{Status: http.StatusBadRequest, Message: "invalid sandbox authentication query"}
 	}
 	return singleHeader(r.Form["token"]), nil
 }

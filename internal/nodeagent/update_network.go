@@ -65,7 +65,7 @@ func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) (result res
 		a.mu.Unlock()
 		return refused("closed")
 	}
-	i, phase, err := a.journal.instance(q.ID)
+	i, phase, payload, err := a.journal.instanceWithPayload(ctx, q.ID)
 	if err != nil {
 		a.mu.Unlock()
 		if errors.Is(err, sql.ErrNoRows) {
@@ -78,7 +78,14 @@ func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) (result res
 		return refused("owner_mismatch")
 	}
 	if bindingTerminal(phase) || phase == "removing" || phase == "cancelling" {
+		code, failed, err := a.terminalFailureRefusalCode(ctx, a.journal.reader(), i.ID, phase, i, payload)
 		a.mu.Unlock()
+		if err != nil {
+			return pending()
+		}
+		if failed {
+			return refused(code)
+		}
 		return refused("not_found")
 	}
 	if a.instanceExpired(i) {

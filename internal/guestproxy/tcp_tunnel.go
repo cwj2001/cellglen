@@ -92,27 +92,27 @@ func ValidateTCPTunnelRequest(r *http.Request, policy TCPTunnelPolicy) (TCPTunne
 			return TCPTunnelRequest{}, invalidCredentials()
 		}
 		if policy.Instance != nil && !TCPPortExposed(policy.Instance, req.TCPPort) {
-			return TCPTunnelRequest{}, &Error{http.StatusForbidden, "sandbox TCP port is not exposed"}
+			return TCPTunnelRequest{}, &Error{Status: http.StatusForbidden, Message: "sandbox TCP port is not exposed"}
 		}
 	}
 	if !policy.AllowsPort(req.TCPPort) {
-		return TCPTunnelRequest{}, &Error{http.StatusForbidden, "sandbox TCP port is not exposed"}
+		return TCPTunnelRequest{}, &Error{Status: http.StatusForbidden, Message: "sandbox TCP port is not exposed"}
 	}
 	return req, nil
 }
 
 func selectTCPTunnel(r *http.Request, policy TCPTunnelPolicy) (TCPTunnelRequest, *Error) {
 	if r == nil {
-		return TCPTunnelRequest{}, &Error{http.StatusForbidden, "missing sandbox TCP upgrade request"}
+		return TCPTunnelRequest{}, &Error{Status: http.StatusForbidden, Message: "missing sandbox TCP upgrade request"}
 	}
 	if r.ProtoMajor != 1 || r.ProtoMinor != 1 {
-		return TCPTunnelRequest{}, &Error{http.StatusUpgradeRequired, "sandbox TCP tunnels require HTTP/1.1"}
+		return TCPTunnelRequest{}, &Error{Status: http.StatusUpgradeRequired, Message: "sandbox TCP tunnels require HTTP/1.1"}
 	}
 	version, _ := strictHeader(r.Header, tcpTunnelVersionKey)
 	if r.Method != http.MethodGet && r.Method != http.MethodPost || !IsTCPTunnelUpgrade(r) ||
 		version != TCPTunnelProtocolVersion || r.ContentLength > 0 || len(r.TransferEncoding) != 0 ||
 		r.ContentLength < 0 && r.Body != nil && r.Body != http.NoBody {
-		return TCPTunnelRequest{}, &Error{http.StatusForbidden, "invalid sandbox TCP upgrade"}
+		return TCPTunnelRequest{}, &Error{Status: http.StatusForbidden, Message: "invalid sandbox TCP upgrade"}
 	}
 
 	id, hasID := strictHeader(r.Header, "E2b-Sandbox-Id")
@@ -145,7 +145,7 @@ func selectTCPTunnel(r *http.Request, policy TCPTunnelPolicy) (TCPTunnelRequest,
 		return TCPTunnelRequest{}, invalidCredentials()
 	}
 	if port == 0 || port == core.EnvdPort {
-		return TCPTunnelRequest{}, &Error{http.StatusForbidden, "sandbox TCP port is not exposed"}
+		return TCPTunnelRequest{}, &Error{Status: http.StatusForbidden, Message: "sandbox TCP port is not exposed"}
 	}
 	return TCPTunnelRequest{ID: id, Token: token, TCPPort: uint16(port), Method: r.Method}, nil
 }
@@ -239,7 +239,7 @@ func ServeTCPTunnel(ctx context.Context, w http.ResponseWriter, r *http.Request,
 	refuse := func(reason TCPTunnelCloseReason, problem *Error) (TCPTunnelStats, error) {
 		var cause error = problem
 		if timedOut() {
-			problem = &Error{http.StatusGatewayTimeout, ErrUpgradeSetupTimeout.Error()}
+			problem = &Error{Status: http.StatusGatewayTimeout, Message: ErrUpgradeSetupTimeout.Error()}
 			reason, cause = TCPTunnelCloseDialError, ErrUpgradeSetupTimeout
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -267,13 +267,13 @@ func ServeTCPTunnel(ctx context.Context, w http.ResponseWriter, r *http.Request,
 	}
 	peer, err := netip.ParseAddr(opts.PeerIP)
 	if err != nil || peer.Zone() != "" {
-		return refuse(TCPTunnelCloseDialError, &Error{http.StatusBadGateway, "invalid sandbox peer address"})
+		return refuse(TCPTunnelCloseDialError, &Error{Status: http.StatusBadGateway, Message: "invalid sandbox peer address"})
 	}
 	StripTCPTunnelHeaders(r.Header)
 	caller := r.Context()
 	revoked := func() bool { return ctx.Err() != nil || caller.Err() != nil }
 	unavailable := func() (TCPTunnelStats, error) {
-		return refuse(TCPTunnelCloseRevoked, &Error{http.StatusServiceUnavailable, "sandbox tunnel revoked"})
+		return refuse(TCPTunnelCloseRevoked, &Error{Status: http.StatusServiceUnavailable, Message: "sandbox tunnel revoked"})
 	}
 	if timedOut() || revoked() {
 		return unavailable()
@@ -285,7 +285,7 @@ func ServeTCPTunnel(ctx context.Context, w http.ResponseWriter, r *http.Request,
 	if acquire != nil {
 		release, ok := acquire()
 		if !ok || release == nil {
-			return refuse(TCPTunnelCloseRejected, &Error{http.StatusServiceUnavailable, "sandbox tunnel capacity exhausted"})
+			return refuse(TCPTunnelCloseRejected, &Error{Status: http.StatusServiceUnavailable, Message: "sandbox tunnel capacity exhausted"})
 		}
 		defer sync.OnceFunc(release)()
 		if timedOut() || revoked() {
@@ -302,7 +302,7 @@ func ServeTCPTunnel(ctx context.Context, w http.ResponseWriter, r *http.Request,
 		return unavailable()
 	}
 	if err != nil {
-		return refuse(TCPTunnelCloseDialError, &Error{http.StatusBadGateway, "sandbox tunnel dial failed"})
+		return refuse(TCPTunnelCloseDialError, &Error{Status: http.StatusBadGateway, Message: "sandbox tunnel dial failed"})
 	}
 	client, rw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
@@ -312,7 +312,7 @@ func ServeTCPTunnel(ctx context.Context, w http.ResponseWriter, r *http.Request,
 			return TCPTunnelStats{CloseReason: TCPTunnelCloseRevoked}, ErrLocalTCPTunnelHandled
 		}
 		interruptConn(guest, false)
-		return refuse(TCPTunnelCloseClientError, &Error{http.StatusBadGateway, "sandbox tunnel hijack failed"})
+		return refuse(TCPTunnelCloseClientError, &Error{Status: http.StatusBadGateway, Message: "sandbox tunnel hijack failed"})
 	}
 	// From here on, even failures belong to the sockets, never to w.
 	if setup.onEstablished != nil && !setup.onEstablished() {

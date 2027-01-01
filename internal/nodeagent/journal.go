@@ -595,12 +595,17 @@ func (j *journal) instance(id string) (core.Instance, string, error) {
 	return j.instanceContext(context.Background(), id)
 }
 func (j *journal) instanceContext(ctx context.Context, id string) (core.Instance, string, error) {
+	i, phase, _, err := j.instanceWithPayload(ctx, id)
+	return i, phase, err
+}
+
+func (j *journal) instanceWithPayload(ctx context.Context, id string) (core.Instance, string, []byte, error) {
 	b, p, e := j.binding(ctx, id, "instance")
 	var i instanceDTO
 	if e == nil {
 		e = json.Unmarshal(b, &i)
 	}
-	return i.core(), p, e
+	return i.core(), p, b, e
 }
 
 // cachedInstance returns a read-only instance. Callers must not mutate its

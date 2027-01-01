@@ -69,6 +69,12 @@ func TestLocalAndRemoteShareCurrentTokenPathAndStreamingGate(t *testing.T) {
 					http.Error(w, "invalid target", 500)
 					return
 				}
+				if r.URL.RawQuery == "guest-gone" {
+					w.Header().Set("Content-Type", "application/problem+json")
+					w.WriteHeader(http.StatusGone)
+					io.WriteString(w, `{"code":410,"error_code":"guest_gone"}`)
+					return
+				}
 				io.WriteString(w, "first\n")
 				w.(http.Flusher).Flush()
 				select {
@@ -115,6 +121,17 @@ func TestLocalAndRemoteShareCurrentTokenPathAndStreamingGate(t *testing.T) {
 			mustOK(t, e)
 			if string(rest) != "last\n" {
 				t.Fatal("stream suffix lost")
+			}
+			request, e = http.NewRequest(http.MethodGet, target.String()+"?guest-gone", nil)
+			mustOK(t, e)
+			response, e = transport.RoundTrip(request)
+			mustOK(t, e)
+			gone, e := io.ReadAll(response.Body)
+			response.Body.Close()
+			mustOK(t, e)
+			if response.StatusCode != http.StatusGone || response.Header.Get("Content-Type") != "application/problem+json" ||
+				string(gone) != `{"code":410,"error_code":"guest_gone"}` {
+				t.Fatalf("guest Gone response was changed: status=%d headers=%v body=%q", response.StatusCode, response.Header, gone)
 			}
 			badTarget := target
 			badTarget.Path = target.Path[:len(target.Path)-len("/files")] + "/freeze"

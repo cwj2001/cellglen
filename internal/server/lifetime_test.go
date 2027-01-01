@@ -46,6 +46,46 @@ func lifetimeHTTP(t *testing.T, f *controllerHTTPFixture, path, body string, ids
 	return response.Header
 }
 
+type connectRefreshFailureService struct {
+	*spawnNodeFixture
+}
+
+func (s *connectRefreshFailureService) SetTimeout(ctx context.Context, q nodeagent.TimeoutRequest) (core.Instance, error) {
+	i, err := s.spawnNodeFixture.SetTimeout(ctx, q)
+	if err != nil {
+		return i, err
+	}
+	failed := i
+	failed.State, failed.ErrorCode, failed.AccessToken = "failed", "oom_killed", ""
+	s.mu.Lock()
+	s.instances[q.ID] = failed
+	s.mu.Unlock()
+	return i, nil
+}
+
+func TestConnectRefusesFailureAfterLifetimeUpdate(t *testing.T) {
+	for _, state := range []string{"running", "paused"} {
+		t.Run(state, func(t *testing.T) {
+			s, svc := newSpawnFixture(t)
+			id := spawnAdminCreate(t, s, `{}`)
+			guest := svc.instances[id]
+			guest.State = state
+			svc.instances[id] = guest
+			s.router.nodes()[0].service = &connectRefreshFailureService{spawnNodeFixture: svc}
+
+			w := spawnRequest(t, s, "POST", "/v2/sandboxes/"+id+"/connect", `{"timeout":20}`, http.StatusGone, "X-API-KEY", spawnTestAPIKey)
+			var body struct {
+				ErrorCode string `json:"error_code"`
+				Token     string `json:"envdAccessToken"`
+			}
+			if w.Header().Get(lifetimeOutcomeHeader) != "succeeded" || json.Unmarshal(w.Body.Bytes(), &body) != nil ||
+				body.ErrorCode != "sandbox_oom_killed" || body.Token != "" {
+				t.Fatalf("connect lost the lifetime outcome or returned a stale descriptor: %v %s", w.Header(), w.Body)
+			}
+		})
+	}
+}
+
 func TestLifetimeHTTPSValidatesLeaseUpdates(t *testing.T) {
 	f := newControllerHTTPFixture(t)
 	created := f.create(201)
@@ -119,7 +159,7 @@ func TestLifetimeHTTPSExtendConnectAndReplay(t *testing.T) {
 	if err != nil || !unchanged.ExpiresAt.Equal(extended.ExpiresAt) {
 		t.Fatal("short/omitted connect changed expiry")
 	}
-	active, err := f.app.router.catalogWithStatus(context.Background(), false)
+	active, err := f.app.router.catalogWithStatus(context.Background(), false, false)
 	if err != nil || len(active.Instances) != 1 {
 		t.Fatal("lifetime changes allocated or hid the running SID")
 	}

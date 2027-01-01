@@ -2,10 +2,12 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -39,6 +41,67 @@ func (r *tagResolver) ResolveManifestDigest(_ context.Context, image, arch strin
 type lostImportReply struct {
 	*lostCreateReply
 	nodeagent.TemplateSyncService
+}
+
+type retiredImportLookup struct {
+	nodeagent.Service
+	instance core.Instance
+	cause    string
+}
+
+func (n *retiredImportLookup) Instance(_ context.Context, id string) (core.Instance, error) {
+	if id != n.instance.ID {
+		return core.Instance{}, nodeagent.ErrNotFound
+	}
+	return n.instance, &nodeagent.Error{Code: n.cause}
+}
+
+func TestRetiredAutoImportFailureReplay(t *testing.T) {
+	for _, tc := range []struct {
+		cause, code string
+		foreign     bool
+	}{
+		{"oom_killed", "sandbox_oom_killed", false},
+		{"unexpected_exit", "sandbox_failed", false},
+		{"template_build_failed", "sandbox_failed", false},
+		{"oom_killed", "", true},
+	} {
+		t.Run(tc.cause+"/"+tc.code, func(t *testing.T) {
+			s, _ := keyedCreateServer(t)
+			node := s.router.nodes()[0]
+			const body = `{"image":"python:stable","autoImport":true}`
+			e := &createEntry{key: "retired", fingerprint: sha256.Sum256([]byte(body))}
+			ctx := context.WithValue(t.Context(), createEntryKey{}, e)
+			r := httptest.NewRequestWithContext(ctx, "POST", "/v2/sandboxes", strings.NewReader(body))
+			q, err := s.createRequestFor(r, node, "test", 30, "old-build")
+			if err != nil {
+				t.Fatal(err)
+			}
+			failed := core.Instance{ID: q.ID, Owner: node.info.Owner, State: "failed", ErrorCode: tc.cause}
+			if tc.foreign {
+				failed.Owner.Generation++
+			}
+			// The generation has no remaining publication. Replay must use
+			// only the bound owner's instance, not dispatch another create.
+			node.service = &retiredImportLookup{Service: node.service, instance: failed, cause: tc.cause}
+			e.capture(r, s.managementInput(s.create))
+			if tc.foreign {
+				if e.status != http.StatusConflict || e.completed() || strings.Contains(string(e.body), tc.cause) {
+					t.Fatalf("foreign failure disclosed: %d %s", e.status, e.body)
+				}
+				return
+			}
+			var problem struct {
+				ErrorCode     string `json:"error_code"`
+				Message, Hint string
+			}
+			if e.status != http.StatusGone || !e.completed() || json.Unmarshal(e.body, &problem) != nil ||
+				problem.ErrorCode != tc.code || problem.Message == "" || problem.Hint == "" ||
+				strings.Contains(string(e.body), "envdAccessToken") || strings.Contains(string(e.body), "outcome unknown") {
+				t.Fatalf("retired import replay: %d %s", e.status, e.body)
+			}
+		})
+	}
 }
 
 func TestBoundAutoImportReplayAfterPublicationChange(t *testing.T) {

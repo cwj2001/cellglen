@@ -306,6 +306,15 @@ func (d *executionRouter) boundCreateNode(e *createEntry, requiresPlaceholderSub
 	return n, complete, err
 }
 
+// A failed instance settles the original async dispatch, even when the
+// accompanying error is a raw exit cause rather than a mutation refusal.
+func (s *sandboxGateway) rejectFailedCreate(w http.ResponseWriter, entry *createEntry, instance core.Instance, err error) {
+	if entry != nil {
+		entry.terminal = true
+	}
+	s.rejectIfFailed(w, instance, err)
+}
+
 // A refusal of a later attempt (for example, a closed node) does not prove
 // that the original, ambiguous dispatch never executed.
 func (e *createEntry) recordRefusal(err error) {
@@ -373,11 +382,14 @@ func (s *sandboxGateway) boundImport(w http.ResponseWriter, r *http.Request, e *
 		return templatebuild.BuildRecord{}, false
 	}
 	instance, err := node.service.Instance(r.Context(), id)
-	if err != nil {
+	switch {
+	case err != nil && instance.State != "failed":
 		s.creationError(w, err)
-	} else if instance.ID != id || instance.Owner != node.info.Owner {
+	case instance.ID != id || instance.Owner != node.info.Owner:
 		reject(w, http.StatusConflict, "bound import owner changed")
-	} else {
+	case instance.State == "failed":
+		s.rejectFailedCreate(w, e, instance, err)
+	default:
 		s.writeCreateResponse(w, r, instance, "create:"+e.operationID, build)
 	}
 	return templatebuild.BuildRecord{}, false

@@ -555,13 +555,24 @@ func TestFlexibleGlobalFlagsDefaultRawAndAutoHandleCache(t *testing.T) {
 }
 
 func TestAlignedHumanTablesAndUntouchedJSON(t *testing.T) {
+	const running = `{"sandboxID":"sbx-1","templateID":"base","state":"running","cpuCount":2,"memoryMB":1024,"diskSizeMB":2048,"startedAt":"2026-12-06T10:00:00Z","endAt":"2026-12-06T11:00:00Z"}`
+	const oom = `{"sandboxID":"sbx-oom","state":"failed","errorCode":"oom_killed","failureReason":"Sandbox ran out of memory","exit":{"timestamp":"2026-12-06T10:05:00Z","reason":"oom_killed","oomKilled":true}}`
 	h := newOpsHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v2/sandboxes":
-			_, _ = w.Write([]byte(`[{"sandboxID":"sbx-1","templateID":"base","state":"running","startedAt":"2026-12-06T10:00:00Z","endAt":"2026-12-06T11:00:00Z"}]`))
-		case "/sandboxes/sbx-1":
-			_, _ = w.Write([]byte(`{"sandboxID":"sbx-1","templateID":"base","state":"running","cpuCount":2,"memoryMB":1024,"diskSizeMB":2048,"startedAt":"2026-12-06T10:00:00Z","endAt":"2026-12-06T11:00:00Z"}`))
+			switch r.URL.RawQuery {
+			case "":
+				_, _ = io.WriteString(w, "["+running+"]")
+			case "includeTerminal=true&state=running":
+				_, _ = io.WriteString(w, "["+running+","+oom+"]")
+			default:
+				http.NotFound(w, r)
+			}
+		case "/v2/sandboxes/sbx-1":
+			_, _ = io.WriteString(w, running)
+		case "/v2/sandboxes/sbx-oom":
+			_, _ = io.WriteString(w, oom)
 		case "/v1/templates":
 			_, _ = w.Write([]byte(`{"templates":[{"templateID":"base","cpuCount":1,"memoryMB":512,"diskSizeMB":1024,"readyNodes":2,"default":true}]}`))
 		case "/internal/nodes":
@@ -582,6 +593,21 @@ func TestAlignedHumanTablesAndUntouchedJSON(t *testing.T) {
 			args:        []string{"sandbox", "list"},
 			wantColumns: []string{"ID", "TEMPLATE", "STATE", "STARTED", "END"},
 			wantValues:  []string{"sbx-1", "base", "running"},
+		},
+		{
+			args:        []string{"sandbox", "list", "--include-terminal=false"},
+			wantColumns: []string{"ID", "STATE"},
+			wantValues:  []string{"sbx-1", "running"},
+		},
+		{
+			args:        []string{"sandbox", "list", "--state", "running", "--include-terminal"},
+			wantColumns: []string{"ID", "STATE"},
+			wantValues:  []string{"sbx-1", "running", "sbx-oom", "failed"},
+		},
+		{
+			args:        []string{"sandbox", "get", "sbx-oom"},
+			wantColumns: []string{"State:", "Error code:", "Failure reason:", "Exit:"},
+			wantValues:  []string{"failed", "oom_killed", "Sandbox ran out of memory", `"oomKilled":true`},
 		},
 		{
 			args:        []string{"sandbox", "get", "sbx-1"},

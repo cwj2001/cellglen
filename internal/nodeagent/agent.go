@@ -803,7 +803,14 @@ func (a *Agent) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	a.wg.Add(1)
 	a.mu.Unlock()
 	defer a.wg.Done()
-	out := a.dispatch(r.Context(), q, &owner)
+	ctx := r.Context()
+	if q.Operation == "remove" && one(r, headerDismissFailure) == "1" {
+		ctx = context.WithValue(ctx, dismissFailureKey{}, true)
+	}
+	if q.Operation == "instances" && q.Catalog != nil {
+		q.Catalog.IncludeFailed = one(r, headerIncludeFailed) == "1"
+	}
+	out := a.dispatch(ctx, q, &owner)
 	out.Owner = owner
 	if one(r, headerPlacementHint) != "1" {
 		out.PlacementHint = nil
@@ -870,7 +877,7 @@ func (a *Agent) dispatch(ctx context.Context, q command, o *core.ExecutionOwner)
 		a.sharedFSMu.RLock()
 		defer a.sharedFSMu.RUnlock()
 	}
-	out = a.execute(run, q)
+	out = a.executeCommand(run, q, executionOptions{userRemove: q.Operation == "remove" && ctx.Value(dismissFailureKey{}) == true})
 	// Only the delivery copy carries feedback, never a journaled result.
 	if q.Operation == "create" || q.Operation == "restore" || q.Operation == "remove" ||
 		out.Code == "node_capacity" || out.Code == "node_draining" {
@@ -885,12 +892,25 @@ func (a *Agent) dispatch(ctx context.Context, q command, o *core.ExecutionOwner)
 // Before forwarding, the whole upload is still unread. Prevent reuse and
 // bound net/http's final Body.Close without forcing an early response flush:
 // the gateway uses the exact length of the relay's suspension refusal.
-func refuseRelay(w http.ResponseWriter, r *http.Request, message string, status int) {
+func guardUnreadRelayBody(w http.ResponseWriter, r *http.Request) {
 	if r.ProtoMajor == 1 && r.Body != nil && r.Body != http.NoBody {
 		w.Header().Set("Connection", "close")
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
 	}
+}
+
+func refuseRelay(w http.ResponseWriter, r *http.Request, message string, status int) {
+	guardUnreadRelayBody(w, r)
 	http.Error(w, message, status)
+}
+
+func refuseRelayProblem(w http.ResponseWriter, r *http.Request, problem *guestproxy.Error) {
+	if problem.IsTerminalFailure() {
+		guardUnreadRelayBody(w, r)
+		problem.WriteJSON(w)
+	} else {
+		refuseRelay(w, r, problem.Message, problem.Status)
+	}
 }
 
 func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
@@ -929,7 +949,7 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 		}
 		_, problem := a.guestTarget(r.Context(), selection, owner, false)
 		if problem != nil {
-			refuseRelay(w, r, problem.Message, problem.Status)
+			refuseRelayProblem(w, r, problem)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -945,13 +965,16 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 	}
 	envdHealth := r.Method == http.MethodGet && selection.GuestPort == core.EnvdPort && selection.Path == "/health"
 	waitCtx := r.Context()
+	if selection.GuestPort == core.EnvdPort && guestproxy.IsNativeEnvdPath(selection.Path) {
+		waitCtx = guestproxy.WithNativeEnvdRoute(waitCtx)
+	}
 	if r.ProtoMajor == 1 && r.Body != nil && r.Body != http.NoBody {
 		if conn := waitCtx.Value(relayConnKey{}); conn != nil {
 			waitCtx = context.WithValue(waitCtx, uploadConnKey{}, conn)
 		}
 	}
 	transport, problem := a.guestTarget(waitCtx, selection, owner, envdHealth)
-	if problem != nil && problem.Status != http.StatusUnauthorized && problem.Status != http.StatusForbidden && problem.Status != http.StatusServiceUnavailable {
+	if problem != nil && !problem.IsTerminalFailure() && problem.Status != http.StatusUnauthorized && problem.Status != http.StatusForbidden && problem.Status != http.StatusServiceUnavailable {
 		if woke, wakeErr := a.MaybeWakeForTraffic(r.Context(), selection, owner); wakeErr != nil {
 			problem = wakeErr
 		} else if woke {
@@ -963,7 +986,7 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 		if problem.Status == http.StatusServiceUnavailable {
 			w.Header().Set("Retry-After", "1")
 		}
-		refuseRelay(w, r, problem.Message, problem.Status)
+		refuseRelayProblem(w, r, problem)
 		return
 	}
 	if !selection.PublicApp {
@@ -1005,6 +1028,11 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 			panic(http.ErrAbortHandler)
 		}
 		guestproxy.PrepareStreamResponse(r.Context(), w, nil)
+		var problem *guestproxy.Error
+		if errors.As(e, &problem) {
+			refuseRelayProblem(w, r, problem)
+			return
+		}
 		http.Error(w, "execution relay unavailable", 502)
 	}}
 	if exporter := a.runtimePolicy.otlp.Load(); exporter != nil && selection.GuestPort == core.EnvdPort && (selection.Path == "/exec" || selection.Path == "/process.Process/Start") {

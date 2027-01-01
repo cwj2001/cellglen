@@ -135,9 +135,9 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		a.mu.Unlock()
 		return refused(reason)
 	}
-	i, phase, err := a.journal.instance(q.ID)
+	i, phase, payload, err := a.journal.instanceWithPayload(ctx, q.ID)
 	autoPause := q.expiry && (q.Operation == "hibernate" || q.Operation == "pause")
-	if errors.Is(err, sql.ErrNoRows) || phase == "removed" || phase == "cancelled" {
+	if errors.Is(err, sql.ErrNoRows) || err == nil && autoPause && bindingTerminal(phase) {
 		a.mu.Unlock()
 		if autoPause {
 			return response{}
@@ -148,13 +148,28 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		a.mu.Unlock()
 		return pending()
 	}
-	backend, supported := a.suspensionBackend(i)
-	remoteBackend, portableCapable := backend.(worker.RemoteSuspensionEngine)
-	portableEnabled := portableCapable && a.checkpoints != nil
 	if i.Owner != a.owner(i.Owner.Generation) || i.Owner.Generation == 0 {
 		a.mu.Unlock()
 		return refused("owner_mismatch")
 	}
+	if !autoPause {
+		code, failed, err := a.terminalFailureRefusalCode(ctx, a.journal.reader(), i.ID, phase, i, payload)
+		if err != nil {
+			a.mu.Unlock()
+			return pending()
+		}
+		if failed {
+			a.mu.Unlock()
+			return refused(code)
+		}
+	}
+	if bindingTerminal(phase) {
+		a.mu.Unlock()
+		return refused("not_found")
+	}
+	backend, supported := a.suspensionBackend(i)
+	remoteBackend, portableCapable := backend.(worker.RemoteSuspensionEngine)
+	portableEnabled := portableCapable && a.checkpoints != nil
 	storage, storageOK := a.selectedStorage(i.StorageMode, i.StorageBindingID)
 	if !storageOK {
 		a.mu.Unlock()

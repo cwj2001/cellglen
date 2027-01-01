@@ -5,7 +5,6 @@ package datagateway
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -303,8 +302,12 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		targetCtx = guestproxy.WithSignedFileAuth(targetCtx, *selection.SignedFile)
 	} else if selection.PublicApp {
 		targetCtx = guestproxy.WithPublicAppAccess(targetCtx)
-	} else if r.Method == http.MethodGet && selection.GuestPort == core.EnvdPort && selection.Path == "/health" {
-		targetCtx = guestproxy.WithEnvdHealthProbe(targetCtx)
+	} else if selection.GuestPort == core.EnvdPort {
+		if guestproxy.IsNativeEnvdPath(selection.Path) {
+			targetCtx = guestproxy.WithNativeEnvdRoute(targetCtx)
+		} else if selection.Path == "/health" {
+			targetCtx = guestproxy.WithEnvdHealthProbe(targetCtx)
+		}
 	}
 	var forwardErrors *atomic.Uint64
 	if h.metrics != nil {
@@ -595,17 +598,14 @@ func proxyErrorHandler(w http.ResponseWriter, request *http.Request, err error) 
 	}
 	var policy *guestproxy.Error
 	if errors.As(err, &policy) {
-		reject(w, policy.Status, policy.Message)
+		policy.WriteJSON(w)
 		return
 	}
 	reject(w, http.StatusBadGateway, "sandbox transport unavailable; outcome unknown")
 }
 
 func reject(w http.ResponseWriter, status int, message string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(map[string]any{"code": status, "message": message})
+	(guestproxy.Error{Status: status, Message: message}).WriteJSON(w)
 }
 
 func targetError(w http.ResponseWriter, err error, guestPort int) {
@@ -613,7 +613,7 @@ func targetError(w http.ResponseWriter, err error, guestPort int) {
 	var execution *nodeagent.Error
 	switch {
 	case errors.As(err, &policy):
-		reject(w, policy.Status, policy.Message)
+		policy.WriteJSON(w)
 	case errors.Is(err, nodeagent.ErrDenied):
 		reject(w, 401, "invalid sandbox credentials")
 	case errors.Is(err, nodeagent.ErrNotFound) || errors.As(err, &execution) && execution.Code == "expired":

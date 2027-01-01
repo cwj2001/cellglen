@@ -92,14 +92,23 @@ func (a *Agent) LocalStepForker(ctx context.Context, i core.Instance) (*StepFork
 	return a.stepForker, done, nil
 }
 
-func (a *Agent) rewindInstanceLocked(id string, restore bool) (core.Instance, error) {
+func (a *Agent) rewindInstanceLocked(ctx context.Context, id string, restore bool) (core.Instance, error) {
 	if a.closed {
 		return core.Instance{}, ErrClosed
 	}
 	if a.selfFenced.Load() {
 		return core.Instance{}, errControllerNodeFenced
 	}
-	i, phase, err := a.journal.instance(id)
+	i, phase, payload, err := a.journal.instanceWithPayload(ctx, id)
+	if err == nil {
+		code, failed, err := a.terminalFailureRefusalCode(ctx, a.journal.reader(), id, phase, i, payload)
+		if err != nil {
+			return i, remoteError(pending())
+		}
+		if failed {
+			return i, remoteError(refused(code))
+		}
+	}
 	if a.active[id] {
 		return i, ErrRewindInProgress
 	}
@@ -122,13 +131,13 @@ func (a *Agent) rewindInstanceLocked(id string, restore bool) (core.Instance, er
 
 func (b agentRewindBackend) VerifySandboxState(ctx context.Context, id SandboxIdentity) error {
 	b.mu.Lock()
-	i, err := b.rewindInstanceLocked(id.SandboxID, false)
+	i, err := b.rewindInstanceLocked(ctx, id.SandboxID, false)
 	b.mu.Unlock()
+	if (err == nil || errors.Is(err, ErrFailed)) && !rewindIdentity(i).rewindSameSandbox(id) {
+		return ErrRewindIdentityMismatch
+	}
 	if err != nil {
 		return err
-	}
-	if !rewindIdentity(i).rewindSameSandbox(id) {
-		return ErrRewindIdentityMismatch
 	}
 	running, err := b.engine.IsRunning(ctx, i)
 	if err == nil && !running {
@@ -140,12 +149,12 @@ func (b agentRewindBackend) VerifySandboxState(ctx context.Context, id SandboxId
 func (b agentRewindBackend) begin(ctx context.Context, id SandboxIdentity, restore bool) (core.Instance, context.Context, *fencedOp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	i, err := b.rewindInstanceLocked(id.SandboxID, restore)
+	i, err := b.rewindInstanceLocked(ctx, id.SandboxID, restore)
+	if (err == nil || errors.Is(err, ErrFailed)) && !rewindIdentity(i).Equal(id) {
+		return i, ctx, nil, ErrRewindIdentityMismatch
+	}
 	if err != nil {
 		return i, ctx, nil, err
-	}
-	if !rewindIdentity(i).Equal(id) {
-		return i, ctx, nil, ErrRewindIdentityMismatch
 	}
 	ctx, op := b.beginFencedOpLocked(ctx, i.ID)
 	if op == nil {
@@ -349,13 +358,13 @@ func (b agentRewindBackend) SpawnFromStep(ctx context.Context, spec ForkSpawnSpe
 	// The manager pins the step across all siblings. Do not take the source's
 	// exclusive active bit: each restore reserves only its own child.
 	b.mu.Lock()
-	src, err := b.rewindInstanceLocked(spec.Source.SandboxID, false)
+	src, err := b.rewindInstanceLocked(ctx, spec.Source.SandboxID, false)
 	b.mu.Unlock()
+	if (err == nil || errors.Is(err, ErrFailed)) && !rewindIdentity(src).rewindSameSandbox(spec.Source) {
+		return SandboxIdentity{}, ErrRewindIdentityMismatch
+	}
 	if err != nil {
 		return SandboxIdentity{}, err
-	}
-	if !rewindIdentity(src).rewindSameSandbox(spec.Source) {
-		return SandboxIdentity{}, ErrRewindIdentityMismatch
 	}
 	snapID, ref := spec.Artifact.Meta["snapshotID"], spec.Artifact.Meta["engineRef"]
 	if !b.ownsCapturedStep(ctx, src.ID, snapID, ref) {

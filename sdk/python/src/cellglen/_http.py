@@ -59,6 +59,10 @@ class ConflictError(HTTPError):
     pass
 
 
+class GoneError(HTTPError):
+    pass
+
+
 class RateLimitError(HTTPError):
     pass
 
@@ -81,7 +85,7 @@ class PendingOperation(CellGlenError):
 
 _ERRORS = {
     400: BadRequestError, 401: AuthenticationError, 403: AuthenticationError,
-    404: NotFoundError, 409: ConflictError, 429: RateLimitError,
+    404: NotFoundError, 409: ConflictError, 410: GoneError, 429: RateLimitError,
     501: UnsupportedError, 503: UnavailableError,
 }
 

@@ -640,6 +640,7 @@ type wakeProbeService struct {
 	started, release           chan struct{}
 	waiters                    chan struct{}
 	status                     int
+	errorCode                  string
 	relay                      func(*http.Request) (*http.Response, error)
 }
 
@@ -656,7 +657,7 @@ func (p *wakeProbeService) DataTarget(context.Context, string, string, int) (url
 	if p.instance.State == "running" {
 		return url.URL{Scheme: "http", Host: "guest"}, http.DefaultTransport, nil
 	}
-	return url.URL{}, nil, &guestproxy.Error{Status: p.status}
+	return url.URL{}, nil, &guestproxy.Error{Status: p.status, ErrorCode: p.errorCode}
 }
 
 func (p *wakeProbeService) Instance(context.Context, string) (core.Instance, error) {
@@ -742,6 +743,35 @@ func TestRemoteAutoPauseUsesObservedPortPolicy(t *testing.T) {
 	}
 }
 
+func TestAutoPauseAppGoneRefusalOnlyWakesSuspendedSandbox(t *testing.T) {
+	owner := core.ExecutionOwner{NodeID: "node", Incarnation: "birth", Generation: 1}
+	for _, code := range []string{"sandbox_oom_killed", "sandbox_failed", ""} {
+		name := code
+		if name == "" {
+			name = "suspended"
+		}
+		t.Run(name, func(t *testing.T) {
+			i := core.Instance{ID: "sandbox", AccessToken: "valid-private-traffic-token", Owner: owner,
+				State: "paused", AutoPause: true, AutoPauseTimeoutSeconds: 30, Ports: []core.PortMapping{{GuestPort: 8080, HostPort: 20101}}}
+			p := &wakeProbeService{instance: i, status: http.StatusGone, errorCode: code, started: make(chan struct{}), release: make(chan struct{})}
+			close(p.release)
+			node := &executionNode{service: p, info: nodeagent.NodeInfo{Owner: owner, RouteTag: core.ExecutionRouteTag(owner.NodeID, owner.Incarnation, "cluster")}}
+			target := (&sandboxGateway{wakeBaseCtx: t.Context()}).wakeableDataTarget(node)
+			u, _, err := target.DataTarget(t.Context(), i.ID, i.AccessToken, 8080)
+			if code == "" {
+				if err != nil || u.Host != "guest" || p.resumes != 1 {
+					t.Fatalf("suspension refusal did not wake: target = %v, resumes = %d, err = %v", u, p.resumes, err)
+				}
+				return
+			}
+			var problem *guestproxy.Error
+			if !errors.As(err, &problem) || problem.Status != http.StatusGone || problem.ErrorCode != code || p.reads != 0 || p.resumes != 0 {
+				t.Fatalf("terminal refusal entered wake path: reads = %d, resumes = %d, err = %#v", p.reads, p.resumes, err)
+			}
+		})
+	}
+}
+
 func TestAutoPauseTCPRelay(t *testing.T) {
 	owner := core.ExecutionOwner{NodeID: "node", Incarnation: "birth", Generation: 1}
 	const id, token = "sandbox", "valid-private-traffic-token"
@@ -750,6 +780,7 @@ func TestAutoPauseTCPRelay(t *testing.T) {
 		status, retry, wantErr int
 	}{
 		{"gone", 410, 101, 0},
+		{"terminal failure", 410, 0, 0},
 		{"conflict", 409, 101, 0},
 		{"still suspended", 410, 409, 0},
 		{"disabled", 410, 0, 0},
@@ -778,11 +809,14 @@ func TestAutoPauseTCPRelay(t *testing.T) {
 			case "streaming body":
 				req.Body = io.NopCloser(strings.NewReader("not replayable"))
 			case "ordinary HTTP":
-				req = httptest.NewRequest("GET", "/", nil)
+				req = httptest.NewRequest("GET", "/", nil).WithContext(req.Context())
 			}
 			p := &wakeProbeService{instance: i, started: make(chan struct{}), release: make(chan struct{})}
 			close(p.release)
-			const message = "sandbox suspended\n"
+			message := "sandbox suspended\n"
+			if tc.name == "terminal failure" {
+				message = "{\"code\":410,\"error_code\":\"sandbox_oom_killed\",\"message\":\"sandbox failed\"}\n"
+			}
 			refusal := &http.Response{StatusCode: tc.status, Header: http.Header{"X-Relay": {"node"}}, Body: io.NopCloser(strings.NewReader(message))}
 			calls := 0
 			p.relay = func(r *http.Request) (*http.Response, error) {

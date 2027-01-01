@@ -51,6 +51,40 @@ func TestRewindEmbedded(t *testing.T) {
 	}
 }
 
+func TestRewindAuthorizationWithOptionalRouteContext(t *testing.T) {
+	f, _ := autoPauseHTTPFixture(t, false)
+	created := f.request(f.public, "POST", "/v2/sandboxes", `{"templateID":"base"}`, nil, http.StatusCreated)
+	id := created["sandboxID"].(string)
+	path := "/v2/sandboxes/" + id + "/checkpoints/"
+	f.request(f.public, "POST", path+"step", `{"step":"before"}`, nil, http.StatusCreated)
+	node, err := f.app.router.resolve(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := func() *httptest.ResponseRecorder {
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path+"steps", nil)
+		r.Header.Set("X-API-KEY", f.key)
+		w := httptest.NewRecorder()
+		f.app.ServeHTTP(w, r)
+		return w
+	}
+
+	route := node.routeCtx
+	node.routeCtx = nil
+	w := list()
+	var checkpoints struct{ Steps []struct{ Name string } }
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &checkpoints) != nil ||
+		len(checkpoints.Steps) != 1 || checkpoints.Steps[0].Name != "before" {
+		t.Fatalf("list without route context: %d %s", w.Code, w.Body)
+	}
+
+	node.routeCtx = route
+	node.revokeRoute()
+	if w := list(); w.Code != http.StatusNotFound || strings.Contains(w.Body.String(), `"before"`) {
+		t.Fatalf("list on revoked route: %d %s", w.Code, w.Body)
+	}
+}
+
 func TestRewindProxy(t *testing.T) {
 	const cluster, key = "step-cluster", "step-key"
 	svc := newE2BCompatMockService(t, "step-node", cluster)
@@ -111,6 +145,16 @@ func TestRewindProxy(t *testing.T) {
 				t.Errorf("rewind body: %s", b)
 			}
 			name := req["step"]
+			if name == "oom-race" || name == "malformed-gone" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusGone)
+				if name == "oom-race" {
+					io.WriteString(w, `{"code":410,"error_code":"sandbox_oom_killed","message":"private"}`)
+				} else {
+					io.WriteString(w, `{"code":410,"error_code":"unknown","message":"private"}`)
+				}
+				return
+			}
 			if name == "legacy" {
 				w.WriteHeader(http.StatusConflict)
 				io.WriteString(w, `{"error":"retired_lifecycle_hooks"}`)
@@ -209,7 +253,11 @@ func TestRewindProxy(t *testing.T) {
 	rewindAPITestJSON(t, call(key, "POST", "batch", batch, 200), `{"results":[
 		{"index":0,"op":"rewind","status":409,"error":"step volume identity does not match or cannot be verified"}
 	],"succeeded":0,"failed":1}`)
-	for name, status := range map[string]int{"bad": 400, "missing": 404, "outage": 503, "changed": 503} {
+	gone := call(key, "POST", id+"/rewind", `{"step":"oom-race"}`, http.StatusGone)
+	if !strings.Contains(gone, `"error_code":"sandbox_oom_killed"`) || !strings.Contains(gone, `"hint":`) {
+		t.Fatalf("terminalization between authorization and the peer operation lost typed refusal: %s", gone)
+	}
+	for name, status := range map[string]int{"bad": 400, "missing": 404, "outage": 503, "changed": 503, "malformed-gone": 503} {
 		call(key, "POST", id+"/rewind", fmt.Sprintf(`{"step":%q}`, name), status)
 	}
 	// A valid route tag alone cannot authorize another incarnation's sandbox.
@@ -267,6 +315,28 @@ func TestRewindProxy(t *testing.T) {
 	call(key, "GET", id+"/checkpoints/steps", "", 503)
 	call(key, "POST", id+"/checkpoints/step/fork", `{"step":"build","count":1}`, 503)
 	checkStepForkEvents(t, app, backend, inst, "fork-a", "fork-survivor")
+
+	// The failure outlives the original lease; only deletion may bypass it.
+	for _, failed := range []core.Instance{inst, foreign} {
+		failed.State, failed.ErrorCode = "failed", "oom_killed"
+		failed.ExpiresAt = time.Now().Add(-time.Hour)
+		svc.mu.Lock()
+		svc.instances[failed.ID] = failed
+		svc.mu.Unlock()
+	}
+	batch = fmt.Sprintf(`{"items":[{"op":"rewind","sandboxID":%q,"step":"build"},{"op":"delete","sandboxID":%q}]}`, id, foreign.ID)
+	got = call(key, "POST", "batch", batch, 200)
+	var refused batchResponse
+	if json.Unmarshal([]byte(got), &refused) != nil || refused.Failed != 2 || len(refused.Results) != 2 ||
+		refused.Results[0].Status != http.StatusGone || refused.Results[0].ErrorCode != "sandbox_oom_killed" || refused.Results[0].Hint == "" ||
+		refused.Results[1].Status != http.StatusNotFound || refused.Results[1].ErrorCode != "" {
+		t.Fatalf("batch confused failed and unowned sandboxes: %s", got)
+	}
+	batch = fmt.Sprintf(`{"items":[{"op":"delete","sandboxID":%q}]}`, id)
+	rewindAPITestJSON(t, call(key, "POST", "batch", batch, 200), fmt.Sprintf(`{"results":[
+		{"index":0,"op":"delete","status":204,"sandboxID":%q}
+	],"succeeded":1,"failed":0}`, id))
+	call(key, "GET", id, "", 404)
 }
 
 func TestRewindProxyPropagatesTraceparent(t *testing.T) {

@@ -1,6 +1,7 @@
 package datagateway
 
 import (
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -55,7 +56,18 @@ func (h Handler) servePortCookieBootstrap(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if resp.Body != nil {
-		resp.Body.Close()
+		defer resp.Body.Close()
+		// The pinned owner answers this authorization probe; the guest
+		// never sees it. Preserve the same terminal refusal as local lookup.
+		if resp.StatusCode == http.StatusGone {
+			body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			if err == nil {
+				if problem := guestproxy.ParseTerminalRefusal(resp.StatusCode, body); problem != nil {
+					problem.WriteJSON(w)
+					return
+				}
+			}
+		}
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
 		if resp.StatusCode >= 400 && resp.StatusCode < 600 {

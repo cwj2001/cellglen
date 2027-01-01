@@ -66,8 +66,9 @@ const EnvdNotFoundMessage = "sandbox was not found"
 const asyncReadyWaitTimeout = 30 * time.Second
 
 var (
-	errEnvdNotFound     = &guestproxy.Error{Status: http.StatusBadGateway, Message: EnvdNotFoundMessage}
-	errTrafficCancelled = &guestproxy.Error{Status: http.StatusServiceUnavailable, Message: "sandbox request cancelled"}
+	errEnvdNotFound       = &guestproxy.Error{Status: http.StatusBadGateway, Message: EnvdNotFoundMessage}
+	errTrafficCancelled   = &guestproxy.Error{Status: http.StatusServiceUnavailable, Message: "sandbox request cancelled"}
+	errStartupWaitTimeout = &guestproxy.Error{Status: http.StatusServiceUnavailable, Message: "sandbox readiness wait timed out"}
 	// The private relay uses Conflict for a suspended execution.
 	errEnvdSuspended = &guestproxy.Error{Status: http.StatusConflict, Message: EnvdNotFoundMessage}
 )
@@ -148,9 +149,23 @@ func (a *Agent) lockTrafficInstance(ctx context.Context, selected guestproxy.Req
 }
 
 // The phase check and any subsequent registration share the admission lock.
-func (a *Agent) gateLocked(i *core.Instance, phase string, guestPort int, envdHealth bool) *guestproxy.Error {
+func (a *Agent) gateLocked(ctx context.Context, i *core.Instance, phase string, guestPort int, envdHealth, nativeEnvd bool) *guestproxy.Error {
 	id := i.ID
-	if bindingTerminal(phase) || i.State == "queued" && (phase == "cancelling" || phase == "removing") || !i.ExpiresAt.IsZero() && a.instanceExpired(*i) {
+	terminal := bindingTerminal(phase) || i.State == "queued" && (phase == "cancelling" || phase == "removing")
+	if terminal || !i.ExpiresAt.IsZero() && a.instanceExpired(*i) {
+		if terminal && (guestPort != core.EnvdPort || nativeEnvd) {
+			code, failed, err := a.terminalFailureRefusalCode(ctx, a.journal.reader(), id, phase, *i, nil)
+			if err != nil {
+				return errTrafficCancelled
+			}
+			if failed {
+				message := "sandbox failed"
+				if code == "sandbox_oom_killed" {
+					message = "sandbox was killed after running out of memory"
+				}
+				return &guestproxy.Error{Status: http.StatusGone, ErrorCode: code, Message: message}
+			}
+		}
 		if guestPort == core.EnvdPort {
 			return errEnvdNotFound
 		}
@@ -208,6 +223,18 @@ func uploadDisconnected(conn syscall.RawConn) bool {
 	return err != nil || closed
 }
 
+// A failed start may still own its startup reservation while removal runs.
+// Only these phases can publish a ready descriptor.
+func startupWaitPhase(phase string) bool {
+	return phase == "queued" || phase == "starting" || phase == "ready"
+}
+
+// A timer can win the select after the journal commits but before the
+// broadcast. Cancelled or overloaded callers must not re-enter admission.
+func recheckStartup(problem *guestproxy.Error) bool {
+	return problem == nil || problem == errDataStreamExpired || problem == errStartupWaitTimeout
+}
+
 // Consumes a.mu. A broadcast is a reason to repeat the gate, never a grant.
 // A cancelled setup must not wait for admission again to release its slot.
 func (a *Agent) waitStartup(ctx context.Context, start *sandboxStartup) *guestproxy.Error {
@@ -220,6 +247,9 @@ func (a *Agent) waitStartup(ctx context.Context, start *sandboxStartup) *guestpr
 	if remaining <= 0 {
 		a.mu.Unlock()
 		return errDataStreamExpired
+	}
+	if start.failedCh == nil {
+		start.failedCh = make(chan struct{})
 	}
 	s.waiters.Add(1)
 	timeout := s.waitTimeout
@@ -239,6 +269,7 @@ func (a *Agent) waitStartup(ctx context.Context, start *sandboxStartup) *guestpr
 	for {
 		select {
 		case <-start.readyCh:
+		case <-start.failedCh:
 		case <-a.lifeCtx.Done():
 		case <-ctx.Done():
 			problem = &guestproxy.Error{Status: http.StatusServiceUnavailable, Message: "sandbox readiness wait cancelled"}
@@ -251,7 +282,7 @@ func (a *Agent) waitStartup(ctx context.Context, start *sandboxStartup) *guestpr
 			if remaining <= timeout {
 				problem = errDataStreamExpired
 			} else {
-				problem = &guestproxy.Error{Status: http.StatusServiceUnavailable, Message: "sandbox readiness wait timed out"}
+				problem = errStartupWaitTimeout
 			}
 		}
 		break
@@ -266,21 +297,27 @@ func (a *Agent) guestTarget(ctx context.Context, selected guestproxy.Request, ow
 	if problem != nil {
 		return nil, problem
 	}
-	if start := a.starts.byID[selected.ID]; start != nil && !selected.BootstrapPortCookie && !envdHealth &&
-		(phase == "queued" || phase == "starting" || phase == "ready") {
-		problem = a.waitStartup(ctx, start)
-		if problem == errDataStreamExpired && selected.GuestPort == core.EnvdPort {
-			return nil, errEnvdNotFound
+	if start := a.starts.byID[selected.ID]; start != nil && !selected.BootstrapPortCookie && !envdHealth && startupWaitPhase(phase) {
+		wait := a.waitStartup(ctx, start)
+		if !recheckStartup(wait) {
+			return nil, wait
 		}
-		if problem == nil {
-			i, phase, problem = a.lockTrafficInstance(ctx, selected, owner)
-		}
+		// Re-authenticate against the current binding before reporting a
+		// failure, including when the startup deadline expired.
+		i, phase, problem = a.lockTrafficInstance(ctx, selected, owner)
 		if problem != nil {
 			return nil, problem
 		}
+		if wait != nil && startupWaitPhase(phase) {
+			a.mu.Unlock()
+			if wait == errDataStreamExpired && selected.GuestPort == core.EnvdPort {
+				return nil, errEnvdNotFound
+			}
+			return nil, wait
+		}
 	}
 	defer a.mu.Unlock()
-	if problem := a.gateLocked(&i, phase, selected.GuestPort, envdHealth); problem != nil {
+	if problem := a.gateLocked(ctx, &i, phase, selected.GuestPort, envdHealth, guestproxy.IsNativeEnvdRoute(ctx)); problem != nil {
 		return nil, problem
 	}
 	t := &localDataTransport{
@@ -376,15 +413,15 @@ type localDataTransport struct {
 	relay         bool
 }
 
-func (t *localDataTransport) validateTargetLocked(selected guestproxy.Request, i *core.Instance, phase string, envdHealth bool) error {
-	if e := t.agent.gateLocked(i, phase, selected.GuestPort, envdHealth); e != nil {
-		return e
-	}
+func (t *localDataTransport) validateTargetLocked(ctx context.Context, selected guestproxy.Request, i *core.Instance, phase string, envdHealth bool) error {
 	if i.Owner != t.owner {
 		return &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
 	}
 	if selected.ID != t.id || selected.GuestPort != t.guestPort || t.target.Scheme != "http" {
 		return errors.New("execution target changed")
+	}
+	if e := t.agent.gateLocked(ctx, i, phase, selected.GuestPort, envdHealth, guestproxy.IsNativeEnvdPath(selected.Path)); e != nil {
+		return e
 	}
 	if selected.BootstrapPortCookie {
 		return nil
@@ -415,7 +452,7 @@ func (t *localDataTransport) registerStream(ctx context.Context, selected guestp
 			}
 			return nil, "", nil, problem
 		}
-		err := t.validateTargetLocked(selected, &i, phase, envdHealth)
+		err := t.validateTargetLocked(lookupCtx, selected, &i, phase, envdHealth)
 		var grant dataStreamGrant
 		if err == nil {
 			grant, err = a.dataStreamGrantLocked(lookupCtx, i)
@@ -497,7 +534,7 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 		if problem != nil {
 			return nil, problem
 		}
-		err := t.validateTargetLocked(selected, &i, phase, false)
+		err := t.validateTargetLocked(r.Context(), selected, &i, phase, false)
 		t.agent.mu.Unlock()
 		if err != nil {
 			return nil, err

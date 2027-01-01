@@ -29,7 +29,7 @@ func (s *sandboxGateway) list(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	for key := range query {
 		switch key {
-		case "limit", "state", "metadata", "startedAfter", "template", "order", "nextToken":
+		case "limit", "state", "metadata", "startedAfter", "template", "order", "nextToken", "includeTerminal":
 		default:
 			reject(w, 400, "unsupported list filter")
 			return
@@ -56,14 +56,29 @@ func (s *sandboxGateway) list(w http.ResponseWriter, r *http.Request) {
 	if text := query.Get("state"); text != "" {
 		states = make(map[string]bool, 4)
 		for _, state := range strings.Split(text, ",") {
-			if state != "running" && state != "paused" && state != "hibernated" && state != "remote-hibernated" && state != "queued" && state != "starting" {
+			switch state {
+			case "running", "paused", "hibernated", "remote-hibernated", "queued", "starting", "failed":
+				states[state] = true
+			default:
 				reject(w, 400, "invalid state filter")
 				return
 			}
-			states[state] = true
+		}
+	}
+	if values, ok := query["includeTerminal"]; ok {
+		if len(values) != 1 || values[0] != "true" && values[0] != "false" {
+			reject(w, 400, "includeTerminal must be true or false")
+			return
+		}
+		if values[0] == "true" {
+			states["failed"] = true
 		}
 	}
 	startsOnly := states["queued"] || states["starting"]
+	if startsOnly && states["failed"] {
+		reject(w, 400, "startup inventory cannot include failed sandboxes")
+		return
+	}
 	principal := spawnPrincipal(r.Context())
 	if principal != nil && startsOnly {
 		reject(w, http.StatusForbidden, "startup inventory requires an API key")
@@ -121,7 +136,7 @@ func (s *sandboxGateway) list(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	catalog, err := s.router.catalogWithStatus(r.Context(), startsOnly)
+	catalog, err := s.router.catalogWithStatus(r.Context(), startsOnly, states["failed"])
 	if err != nil {
 		if startsOnly {
 			reject(w, http.StatusServiceUnavailable, "incomplete startup inventory")

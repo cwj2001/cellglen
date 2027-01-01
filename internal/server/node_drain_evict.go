@@ -147,7 +147,7 @@ func (b NodeAgentDrainBackend) Terminate(ctx context.Context, nodeID, sandboxID 
 	if err != nil {
 		return err
 	}
-	err = svc.Remove(ctx, sandboxID)
+	err = svc.Remove(nodeagent.WithInternalRemove(ctx), sandboxID)
 	if errors.Is(err, nodeagent.ErrNotFound) {
 		return ErrDrainSandboxGone
 	}

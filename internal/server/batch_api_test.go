@@ -437,6 +437,45 @@ func TestBatchRoute(t *testing.T) {
 	],"succeeded":1,"failed":3}`, created.ID))
 }
 
+func TestBatchDeleteWithOptionalRouteContext(t *testing.T) {
+	s, service := keyedCreateServer(t)
+	id := requireKeyedCreate(t, keyedCreate(t.Context(), s, "/v2/sandboxes", "delete-active", `{}`))
+	node, err := s.router.resolve(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := node.routeCtx
+	node.routeCtx = nil
+	r := batchPost(fmt.Sprintf(`{"items":[{"op":"delete","sandboxID":%q}]}`, id))
+	r.Header.Set("X-API-KEY", "test-key")
+	w := &createDeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+	s.ServeHTTP(w, r)
+	got := batchBody(t, w.ResponseRecorder, http.StatusOK)
+	rewindAPITestJSON(t, got, fmt.Sprintf(`{"results":[
+		{"index":0,"op":"delete","status":204,"sandboxID":%q}
+	],"succeeded":1,"failed":0}`, id))
+	if _, err := service.Instance(t.Context(), id); !errors.Is(err, nodeagent.ErrNotFound) {
+		t.Fatalf("batch did not remove sandbox through route without context: %v", err)
+	}
+
+	node.routeCtx = route
+	id = requireKeyedCreate(t, keyedCreate(t.Context(), s, "/v2/sandboxes", "delete-revoked", `{}`))
+	r = batchPost(fmt.Sprintf(`{"items":[{"op":"delete","sandboxID":%q}]}`, id))
+	batch := &batchSandboxService{rewindProxy: rewindProxy{gateway: s.sandboxGateway}, op: "delete"}
+	authorized, err := batch.AuthorizeSandbox(r, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Authorization pins the old route. Revocation must fence the later delete.
+	node.revokeRoute()
+	if err := batch.DeleteSandbox(r, authorized); !errors.Is(err, ErrRewindSandboxNotFound) {
+		t.Fatalf("batch delete on revoked route: %v", err)
+	}
+	if _, err := service.Instance(t.Context(), id); err != nil {
+		t.Fatalf("revoked route removed sandbox: %v", err)
+	}
+}
+
 func TestDeterministicCreateAndBatch(t *testing.T) {
 	cfg, engine := newJournalHTTPNode(t, "base", 5)
 	cfg.MaxInstances, cfg.PortMin, cfg.PortMax = 2, 14000, 14003

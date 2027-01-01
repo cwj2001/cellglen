@@ -91,7 +91,30 @@ func writeStepJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func sandboxFailureCode(err error) string {
+	if !errors.Is(err, ErrFailed) {
+		return ""
+	}
+	var execution *Error
+	if errors.As(err, &execution) && execution.Code == "sandbox_oom_killed" {
+		return execution.Code
+	}
+	return "sandbox_failed"
+}
+
 func writeStepError(w http.ResponseWriter, err error) {
+	if code := sandboxFailureCode(err); code != "" {
+		message := "Sandbox failed; inspect its details or logs, or delete it to dismiss the failure."
+		if code == "sandbox_oom_killed" {
+			message = "Sandbox was killed after exceeding its memory limit; inspect its logs or delete it to dismiss the failure."
+		}
+		writeStepJSON(w, http.StatusGone, struct {
+			Code      int    `json:"code"`
+			ErrorCode string `json:"error_code"`
+			Message   string `json:"message"`
+		}{Code: http.StatusGone, ErrorCode: code, Message: message})
+		return
+	}
 	status := http.StatusServiceUnavailable
 	switch {
 	case errors.Is(err, ErrForkRolledBack):
@@ -152,7 +175,7 @@ func (a *Agent) serveRewind(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.mu.Lock()
-	i, err := a.rewindInstanceLocked(sid, op == "rewind")
+	i, err := a.rewindInstanceLocked(r.Context(), sid, op == "rewind")
 	if err == nil {
 		a.wg.Add(1)
 	}

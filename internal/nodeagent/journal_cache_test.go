@@ -345,7 +345,7 @@ func BenchmarkGateLockedCached(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		err = a.gateLocked(&inst, phase, selected.GuestPort, false)
+		err = a.gateLocked(b.Context(), &inst, phase, selected.GuestPort, false, false)
 		a.mu.Unlock()
 		if err != nil {
 			b.Fatal(err)

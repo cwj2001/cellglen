@@ -8,10 +8,12 @@ from test_async import client as async_client
 from test_contract import API, DATA, DESCRIPTOR, EXEC, SID, V2, client
 from test_pull import Body
 
+import cellglen
 from cellglen import (
     CellGlenError,
     ConflictError,
     ForkStepResult,
+    GoneError,
     HTTPError,
     NotFoundError,
     PolicyRevision,
@@ -197,6 +199,32 @@ def test_wait_rejects_terminal_or_suspended_states_immediately(invoke, clock, de
     with pytest.raises(CellGlenError, match=message) as exc:
         invoke(handler, lambda cg: cg.wait_ready(SID))
     assert exc.value.error_code == details.get("errorCode") and not clock
+
+
+def test_gone_error_is_exported():
+    assert "GoneError" in cellglen.__all__
+
+
+@pytest.mark.parametrize("status,error,code,message,hint", [
+    (410, GoneError, "sandbox_oom_killed", "Sandbox ran out of memory", "Inspect the sandbox or dismiss it"),
+    (410, GoneError, "sandbox_failed", "Sandbox terminated", "Inspect the sandbox or dismiss it"),
+    (404, NotFoundError, None, "Sandbox not found", None),
+])
+def test_connect_distinguishes_gone_from_not_found(invoke, status, error, code, message, hint):
+    body = {"code": status, "message": message}
+    if code is not None:
+        body.update(error_code=code, hint=hint)
+
+    def handler(req):
+        assert (req.method, str(req.url)) == ("POST", API + V2 + "/connect")
+        return httpx.Response(status, json=body)
+
+    with pytest.raises(error, match=message) as exc:
+        invoke(handler, lambda cg: cg.connect(SID))
+    assert isinstance(exc.value, HTTPError)
+    assert (exc.value.status_code, exc.value.error_code, exc.value.hint) == (status, code, hint)
+    assert exc.value.body == body
+    assert exc.value.response is not None and exc.value.response.status_code == status
 
 
 def test_deleted_during_startup(invoke, clock):

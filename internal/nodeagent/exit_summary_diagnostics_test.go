@@ -23,7 +23,8 @@ func TestExitSummaryPruneWhileWriteQueued(t *testing.T) {
 	a := &Agent{journal: j, cfg: Config{StateDir: t.TempDir()}, terminalRetention: time.Minute}
 	setWallTime(a, now)
 	_, err := j.db.Exec(`INSERT INTO bindings VALUES('gone','instance','{}','removed'),('live','instance','{}','ready');
-		INSERT INTO authority VALUES('exitSummary:gone','{}'),('exitSummary:missing','{}'),('exitSummary:live','{}'),('unexpectedExit:gone','{}')`)
+		INSERT INTO authority VALUES('exitSummary:gone','{}'),('exitSummary:missing','{}'),('exitSummary:live','{}'),('unexpectedExit:gone','{}'),
+			('terminalFailure:gone','{}'),('terminalFailure:missing','{}'),('terminalFailure:live','{}')`)
 	mustOK(t, err)
 	if n := a.pruneTerminalEntities(); n != 0 {
 		t.Fatalf("GC skipped retention: %d", n)
@@ -32,6 +33,10 @@ func TestExitSummaryPruneWhileWriteQueued(t *testing.T) {
 	mustOK(t, j.db.QueryRow(`SELECT count(*) FROM authority WHERE key GLOB 'exitSummary:*'`).Scan(&count))
 	if count != 1 {
 		t.Fatalf("orphan sweep left %d summaries", count)
+	}
+	mustOK(t, j.db.QueryRow(`SELECT count(*) FROM authority WHERE key GLOB 'terminalFailure:*'`).Scan(&count))
+	if count != 1 {
+		t.Fatalf("orphan sweep left %d terminal failures", count)
 	}
 	// Abort one deletion to prove the summary and other authority were not
 	// independently retired ahead of the binding commit.
@@ -44,8 +49,8 @@ func TestExitSummaryPruneWhileWriteQueued(t *testing.T) {
 	if n := a.pruneTerminalEntities(); n != 0 {
 		t.Fatalf("reported aborted prune: %d", n)
 	}
-	mustOK(t, j.db.QueryRow(`SELECT count(*) FROM authority WHERE key IN ('exitSummary:gone','unexpectedExit:gone')`).Scan(&count))
-	if count != 2 {
+	mustOK(t, j.db.QueryRow(`SELECT count(*) FROM authority WHERE key IN ('exitSummary:gone','unexpectedExit:gone','terminalFailure:gone')`).Scan(&count))
+	if count != 3 {
 		t.Fatal("rollback lost retained terminal evidence")
 	}
 	a.terminalCursor = "first"
@@ -70,7 +75,7 @@ func TestExitSummaryPruneWhileWriteQueued(t *testing.T) {
 	}
 	mustOK(t, <-late)
 	mustOK(t, j.reader().QueryRow(`SELECT (SELECT count(*) FROM bindings WHERE id='gone') +
-		(SELECT count(*) FROM authority WHERE key GLOB 'exitSummary:*' OR key='unexpectedExit:gone')`).Scan(&count))
+		(SELECT count(*) FROM authority WHERE key GLOB 'exitSummary:*' OR key GLOB 'terminalFailure:*' OR key='unexpectedExit:gone')`).Scan(&count))
 	if count != 0 {
 		t.Fatal("delayed summary resurrected pruned authority")
 	}

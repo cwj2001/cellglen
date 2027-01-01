@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"time"
 )
 
 func (a *Agent) describe(ctx context.Context, prove bool) response {
@@ -126,18 +127,34 @@ func (a *Agent) describeResponsibility() (bool, error) {
 func (a *Agent) readLocked(ctx context.Context, q command) response {
 	switch q.Operation {
 	case "instance":
-		if start := a.starts.byID[q.ID]; q.WaitReady && start != nil {
+		i, p, payload, e := a.journal.instanceWithPayload(ctx, q.ID)
+		if start := a.starts.byID[q.ID]; q.WaitReady && start != nil && e == nil && startupWaitPhase(p) {
 			problem := a.waitStartup(ctx, start)
 			a.mu.Lock()
-			if a.closed || problem != nil {
-				if !a.closed && problem == errDataStreamExpired {
+			if a.closed || !recheckStartup(problem) {
+				return refused("startup_wait_unavailable")
+			}
+			i, p, payload, e = a.journal.instanceWithPayload(ctx, q.ID)
+			if problem != nil && startupWaitPhase(p) {
+				if problem == errDataStreamExpired {
 					return refused("expired")
 				}
 				return refused("startup_wait_unavailable")
 			}
 		}
-		i, p, e := a.journal.instanceContext(ctx, q.ID)
-		if e == nil && i.State == "queued" && !a.custodyUnknown[q.ID] && !a.egressIntegrityFencedLocked(q.ID) {
+		if errors.Is(e, sql.ErrNoRows) || p == "cancelled" {
+			return refused("not_found")
+		}
+		if e != nil {
+			return pending()
+		}
+		if p == "removed" {
+			if i.State == "queued" {
+				return a.asyncFailureLocked(ctx, i)
+			}
+			return a.terminalFailureLocked(ctx, i, payload)
+		}
+		if i.State == "queued" && !a.custodyUnknown[q.ID] && !a.egressIntegrityFencedLocked(q.ID) {
 			// The admission payload is provisional until the ready publication.
 			// The binding phase, not the original response, tracks the handoff.
 			if (p == "queued" || p == "starting") && a.starts.byID[q.ID] != nil {
@@ -145,15 +162,9 @@ func (a *Agent) readLocked(ctx context.Context, q command) response {
 				d := instanceWire(i)
 				return response{Instance: &d}
 			}
-			if p == "removed" || p == "cancelling" || p == "removing" {
+			if p == "cancelling" || p == "removing" {
 				return a.asyncFailureLocked(ctx, i)
 			}
-		}
-		if errors.Is(e, sql.ErrNoRows) || p == "removed" || p == "cancelled" {
-			return refused("not_found")
-		}
-		if e != nil {
-			return pending()
 		}
 
 		now := a.wallTime()
@@ -260,6 +271,9 @@ func (a *Agent) readLocked(ctx context.Context, q command) response {
 	if req.Drain {
 		return a.drainInventoryLocked(ctx, req)
 	}
+	if req.IncludeFailed {
+		return a.catalogIncludingFailed(ctx, req, now, out)
+	}
 	entries, err := a.journal.cachedCatalogInstances(ctx)
 	if err != nil {
 		return pending()
@@ -303,12 +317,128 @@ func (a *Agent) readLocked(ctx context.Context, q command) response {
 	if err := a.journal.loadCatalogBindings(ctx, page); err != nil {
 		return pending()
 	}
+	return a.projectCatalogPage(ctx, page, now, out)
+}
+
+// Keep the hot active-only index unchanged. For opt-in reads SQLite merges
+// the two sets in binding key order on one snapshot. Filter stale evidence
+// before charging the page or advancing the cursor.
+func (a *Agent) catalogIncludingFailed(ctx context.Context, req CatalogRequest, now time.Time, out response) response {
+	tx, err := a.journal.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return pending()
+	}
+	defer tx.Rollback()
+	// Finalization commits without mu. Count the entire live set on this
+	// snapshot, not the cached index and not just the requested page.
+	out.Running, err = a.catalogRunningLocked(ctx, tx, now.UnixNano())
+	if err != nil {
+		return pending()
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT b.id,b.phase,b.payload,CASE WHEN length(f.value)<=? THEN f.value END,
+			CASE WHEN b.phase='removed' AND json_extract(CAST(b.payload AS TEXT),'$.state')='queued'
+				THEN (SELECT json_extract(CAST(o.result AS TEXT),'$.code') FROM operations o
+					WHERE o.sid=b.id AND (o.key GLOB 'create:*' OR o.key GLOB 'restore:*')) END
+		FROM bindings b LEFT JOIN deadlines d ON d.id=b.id
+		LEFT JOIN authority f ON b.phase='removed' AND f.key=?||b.id
+		WHERE b.id>? AND ((`+catalogInstanceFilter+` AND (d.expires>? OR EXISTS
+			(SELECT 1 FROM operations o WHERE o.sid=b.id AND o.key GLOB 'lifetimeSet:*')))
+			OR (b.kind='instance' AND b.phase='removed' AND
+				(f.key IS NOT NULL OR json_extract(CAST(b.payload AS TEXT),'$.state')='queued')))
+		ORDER BY b.id`, exitSummaryBytes, terminalFailureKey, req.Cursor, now.UnixNano())
+	if err != nil {
+		return pending()
+	}
+	defer rows.Close()
+	var page []catalogItem
+	bytesUsed := 0
+	for rows.Next() {
+		var entry catalogInstance
+		var b catalogBinding
+		var failure sql.RawBytes
+		var startup sql.NullString
+		if rows.Scan(&entry.id, &entry.phase, &b.raw, &failure, &startup) != nil || json.Unmarshal(b.raw, &b.dto) != nil {
+			return pending()
+		}
+		size := len(b.raw)
+		if entry.phase == "removed" {
+			if b.dto.State == "queued" {
+				b.dto.ErrorCode = publicAsyncFailure(startup.String)
+				if b.dto.ErrorCode == "" {
+					continue
+				}
+				size += len(b.dto.ErrorCode)
+			} else {
+				rec := decodeTerminalFailure(failure, digestPayload(b.raw))
+				if rec == nil {
+					continue
+				}
+				b.dto.ErrorCode, b.dto.Exit = rec.ErrorCode, rec.Exit
+				size += len(failure)
+			}
+		} else if !now.Before(b.dto.ExpiresAt) {
+			continue
+		}
+		if len(page) == req.Limit || bytesUsed+size > 1<<20 {
+			if len(page) == 0 {
+				return refused("catalog_record_too_large")
+			}
+			out.NextCursor, out.Complete = req.Cursor, false
+			break
+		}
+		req.Cursor = entry.id
+		bytesUsed += size
+		page = append(page, catalogItem{catalogInstance: &entry, binding: &b})
+	}
+	// Release the reader before observation proofs can need another connection.
+	if errors.Join(rows.Err(), rows.Close()) != nil || tx.Commit() != nil {
+		return pending()
+	}
+	return a.projectCatalogPage(ctx, page, now, out)
+}
+
+func (a *Agent) catalogRunningLocked(ctx context.Context, tx *sql.Tx, nowNano int64) (int, error) {
+	const live = ` FROM bindings b JOIN deadlines d ON d.id=b.id
+		WHERE b.kind='instance' AND b.phase='ready' AND d.expires>?`
+	var count int
+	if len(a.custodyUnknown) == 0 {
+		err := tx.QueryRowContext(ctx, "SELECT count(*)"+live, nowNano).Scan(&count)
+		return count, err
+	}
+	// A native custody fence can precede its durable projection.
+	rows, err := tx.QueryContext(ctx, "SELECT b.id"+live, nowNano)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var id sql.RawBytes
+	for rows.Next() {
+		if err := rows.Scan(&id); err != nil {
+			return 0, err
+		}
+		if !a.custodyUnknown[string(id)] {
+			count++
+		}
+	}
+	return count, rows.Err()
+}
+
+func (a *Agent) projectCatalogPage(ctx context.Context, page []catalogItem, now time.Time, out response) response {
 	out.Instances = make([]instanceDTO, 0, len(page))
 	for _, entry := range page {
 		if ctx.Err() != nil {
 			return refused("request_cancelled")
 		}
 		binding := entry.binding
+		if entry.phase == "removed" {
+			// This page owns the decoded failure; it never enters a binding cache.
+			dto := binding.dto
+			dto.State, dto.AccessToken, dto.EnvVars = "failed", "", nil
+			dto.EnvdObservation = core.EnvdObservation{}
+			out.Instances = append(out.Instances, dto)
+			continue
+		}
 		i := binding.dto.core()
 		if a.instanceExpiredAt(i, now) {
 			continue

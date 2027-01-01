@@ -99,14 +99,14 @@ func (r *Request) checkAccess(i *core.Instance, publicAppPorts []int, direct, al
 		allowed = i.HasGuestPort(r.GuestPort)
 	}
 	if !allowed {
-		return &Error{http.StatusForbidden, "sandbox port is not exposed"}
+		return &Error{Status: http.StatusForbidden, Message: "sandbox port is not exposed"}
 	}
 	if r.tcp != nil {
 		// The execution mapping establishes a route, not a TCP grant.
 		return r.tcp.authorize(i, r.GuestPort)
 	}
 	if validSandboxHTTPPort(r.GuestPort) && !allowsSandboxHTTPPort(i, r.GuestPort, direct) {
-		return &Error{http.StatusForbidden, "sandbox port is not exposed"}
+		return &Error{Status: http.StatusForbidden, Message: "sandbox port is not exposed"}
 	}
 	return nil
 }
@@ -123,15 +123,32 @@ type InspectOptions struct {
 }
 
 func invalidCredentials() *Error {
-	return &Error{http.StatusUnauthorized, "invalid sandbox credentials"}
+	return &Error{Status: http.StatusUnauthorized, Message: "invalid sandbox credentials"}
 }
 
 type Error struct {
-	Status  int
-	Message string
+	Status    int
+	Message   string
+	ErrorCode string
 }
 
 func (e *Error) Error() string { return e.Message }
+
+func (e *Error) IsTerminalFailure() bool {
+	return e.Status == http.StatusGone && e.ErrorCode != ""
+}
+
+type nativeEnvdRouteKey struct{}
+
+// WithNativeEnvdRoute marks a validated native envd route for target lookup.
+func WithNativeEnvdRoute(ctx context.Context) context.Context {
+	return context.WithValue(ctx, nativeEnvdRouteKey{}, true)
+}
+
+func IsNativeEnvdRoute(ctx context.Context) bool {
+	v, _ := ctx.Value(nativeEnvdRouteKey{}).(bool)
+	return v
+}
 
 type envdHealthProbeKey struct{}
 
@@ -262,7 +279,7 @@ func inspectValidated(r *http.Request, escapedPath string, opts InspectOptions, 
 		req.BootstrapPortCookie = escapedPath == PortCookieBootstrapPath
 		if req.BootstrapPortCookie {
 			if r.Method != http.MethodGet && r.Method != http.MethodPost {
-				return ValidatedRequest{}, &Error{http.StatusMethodNotAllowed, "method not allowed for sandbox authentication"}
+				return ValidatedRequest{}, &Error{Status: http.StatusMethodNotAllowed, Message: "method not allowed for sandbox authentication"}
 			}
 			if !hasToken {
 				var problem *Error
@@ -278,12 +295,12 @@ func inspectValidated(r *http.Request, escapedPath string, opts InspectOptions, 
 		}
 	}
 	if !relay && req.CookieToken && !allowPortCookieOrigin(r) {
-		return ValidatedRequest{}, &Error{http.StatusForbidden, "sandbox authentication cookie requires a same-origin request"}
+		return ValidatedRequest{}, &Error{Status: http.StatusForbidden, Message: "sandbox authentication cookie requires a same-origin request"}
 	}
 	req, err := inspect(r, req, escapedPath, opts, hasToken, relay)
 	if err == nil && (req.BootstrapPortCookie || req.CookieToken) &&
 		opts.ScopedPortCookieSameSite == "none" && (opts.ScopedPortCookieInsecure || r.TLS == nil) {
-		return ValidatedRequest{}, &Error{http.StatusForbidden, "sandbox authentication cookie requires secure TLS"}
+		return ValidatedRequest{}, &Error{Status: http.StatusForbidden, Message: "sandbox authentication cookie requires secure TLS"}
 	}
 	return ValidatedRequest{req: req, verified: err == nil}, err
 }
@@ -327,16 +344,16 @@ func inspect(r *http.Request, req Request, escapedPath string, opts InspectOptio
 	}
 	if req.BootstrapPortCookie && (escapedPath != PortCookieBootstrapPath || req.WebSocket ||
 		r.Method != http.MethodGet && r.Method != http.MethodPost) {
-		return Request{}, &Error{http.StatusForbidden, "invalid sandbox authentication request"}
+		return Request{}, &Error{Status: http.StatusForbidden, Message: "invalid sandbox authentication request"}
 	}
 	if r.Method == http.MethodConnect || req.WebSocket && (req.GuestPort == core.EnvdPort || !inspectWebSocketUpgrade(r, &req, opts, relay)) {
-		return Request{}, &Error{http.StatusForbidden, "sandbox tunnels and upgrades are not exposed"}
+		return Request{}, &Error{Status: http.StatusForbidden, Message: "sandbox tunnels and upgrades are not exposed"}
 	}
 	if !isValidIdentifier(req.ID) {
 		return Request{}, invalidCredentials()
 	}
 	if req.GuestPort != core.EnvdPort && !validSandboxHTTPPort(req.GuestPort) {
-		return Request{}, &Error{http.StatusForbidden, "sandbox port is not exposed"}
+		return Request{}, &Error{Status: http.StatusForbidden, Message: "sandbox port is not exposed"}
 	}
 	if req.Token == "" {
 		// Presence pins token authentication, even for empty or repeated
@@ -357,7 +374,7 @@ func inspect(r *http.Request, req Request, escapedPath string, opts InspectOptio
 	if req.GuestPort != core.EnvdPort {
 		pathname, err := url.PathUnescape(escapedPath)
 		if err != nil || !strings.HasPrefix(pathname, "/") {
-			return Request{}, &Error{http.StatusBadRequest, "invalid application path"}
+			return Request{}, &Error{Status: http.StatusBadRequest, Message: "invalid application path"}
 		}
 		req.Path, req.RawPath = pathname, escapedPath
 		return req, nil
@@ -378,12 +395,12 @@ func inspect(r *http.Request, req Request, escapedPath string, opts InspectOptio
 		req.SignedFile = &auth
 	}
 	if err != nil || !dataRoute(r.Method, pathname) {
-		return Request{}, &Error{http.StatusForbidden, "route is not exposed by the sandbox data plane"}
+		return Request{}, &Error{Status: http.StatusForbidden, Message: "route is not exposed by the sandbox data plane"}
 	}
 	if values := r.Header["Authorization"]; len(values) > 0 {
 		username, password, valid := r.BasicAuth()
 		if len(values) != 1 || !valid || password != "" || username == "" || len(username) > 128 || strings.ContainsAny(username, "\r\n\x00") {
-			return Request{}, &Error{http.StatusBadRequest, "invalid guest user selection"}
+			return Request{}, &Error{Status: http.StatusBadRequest, Message: "invalid guest user selection"}
 		}
 		// envd uses Basic auth as a fallback when the URL omits username.
 		// Do not allow an unsigned header to select another filesystem user.
@@ -480,6 +497,17 @@ func normalizedPath(value string) (string, error) {
 	return "", errors.New("excessively encoded path")
 }
 
+// IsNativeEnvdPath distinguishes the native contract from the E2B routes.
+// Call only with a validated envd path.
+func IsNativeEnvdPath(pathname string) bool {
+	switch pathname {
+	case "/exec", "/pty", "/pty/attach", "/pty/input", "/pty/resize":
+		return true
+	default:
+		return false
+	}
+}
+
 func dataRoute(method, pathname string) bool {
 	// Host-only credential broker CA management endpoints are never exposed on
 	// the public sandbox data plane.
@@ -491,7 +519,7 @@ func dataRoute(method, pathname string) bool {
 		return method == http.MethodGet
 	case "/files":
 		return method == http.MethodGet || method == http.MethodPost
-	case "/files/compose", "/exec", "/pty/input", "/pty/resize":
+	case "/files/compose":
 		return method == http.MethodPost
 	case "/pty":
 		return method == http.MethodGet || method == http.MethodPost || method == http.MethodDelete
@@ -500,6 +528,9 @@ func dataRoute(method, pathname string) bool {
 	}
 	if method != http.MethodPost {
 		return false
+	}
+	if IsNativeEnvdPath(pathname) {
+		return true
 	}
 	methodName, ok := strings.CutPrefix(pathname, "/process.Process/")
 	if !ok {

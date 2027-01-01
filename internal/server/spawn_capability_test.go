@@ -173,6 +173,14 @@ func (n *spawnNodeFixture) Create(ctx context.Context, q nodeagent.CreateRequest
 	return i, err
 }
 
+func (n *spawnNodeFixture) Instance(ctx context.Context, id string) (core.Instance, error) {
+	i, err := n.e2bCompatMockService.Instance(ctx, id)
+	if err == nil && i.State == "failed" {
+		return i, &nodeagent.Error{Code: i.ErrorCode}
+	}
+	return i, err
+}
+
 func (n *spawnNodeFixture) Remove(ctx context.Context, id string) error {
 	n.removedIDs = append(n.removedIDs, id)
 	return n.e2bCompatMockService.Remove(ctx, id)
@@ -346,6 +354,23 @@ func TestSpawnCapabilityChildScopeAndRoutes(t *testing.T) {
 	}
 	delete(node.instances, parent)
 	spawnRequest(t, s, "GET", "/v2/sandboxes", "", 401, spawnTokenHeader, token)
+}
+
+func TestSpawnCapabilityDismissesOnlyItsFailedChild(t *testing.T) {
+	s, node := newSpawnFixture(t)
+	parent := spawnAdminCreate(t, s, `{}`)
+	unrelated := spawnAdminCreate(t, s, `{}`)
+	token := spawnMint(t, s, parent, spawnTestOptions)
+	child, _ := spawnResponse(t, spawnRequest(t, s, "POST", "/v2/sandboxes", `{}`, 201, spawnTokenHeader, token))
+	for _, id := range []string{child, unrelated} {
+		i := node.instances[id]
+		i.State, i.ErrorCode, i.AccessToken = "failed", "oom_killed", ""
+		node.instances[id] = i
+	}
+	spawnRequest(t, s, "DELETE", "/v2/sandboxes/"+unrelated, "", 404, spawnTokenHeader, token)
+	spawnRequest(t, s, "DELETE", "/v2/sandboxes/"+child, "", 204, spawnTokenHeader, token)
+	spawnRequest(t, s, "GET", "/v2/sandboxes/"+child, "", 404, "X-API-KEY", spawnTestAPIKey)
+	spawnRequest(t, s, "GET", "/v2/sandboxes/"+unrelated, "", 200, "X-API-KEY", spawnTestAPIKey)
 }
 
 func TestAnonymousCreateOrphanReclaimRespectsCustody(t *testing.T) {

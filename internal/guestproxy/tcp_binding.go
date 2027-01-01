@@ -38,7 +38,7 @@ func (b *tcpBinding) authorize(i *core.Instance, port int) *Error {
 	id, raw, _ := strings.Cut(i.Metadata[TCPPortsMetadata], ":")
 	policy := TCPTunnelPolicy{SandboxID: i.ID, AccessToken: i.AccessToken}
 	if id != i.ID || json.Unmarshal([]byte(raw), &policy.TCPPorts) != nil || !policy.AllowsPort(uint16(port)) {
-		return &Error{http.StatusForbidden, "sandbox TCP port is not exposed"}
+		return &Error{Status: http.StatusForbidden, Message: "sandbox TCP port is not exposed"}
 	}
 	b.policy = policy
 	return nil

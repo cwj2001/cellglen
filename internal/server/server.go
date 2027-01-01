@@ -503,6 +503,8 @@ func rejectionAdvice(status int) (string, string) {
 		return "forbidden", "Check the caller's role and access policy."
 	case http.StatusNotFound:
 		return "not_found", "Verify the resource ID and selected cluster."
+	case http.StatusGone:
+		return "sandbox_failed", guestproxy.TerminalFailureHint
 	case http.StatusConflict:
 		return "conflict", "Inspect the current resource state before retrying."
 	case http.StatusRequestEntityTooLarge:
@@ -525,6 +527,43 @@ func rejectionAdvice(status int) (string, string) {
 func rejectWithHint(w http.ResponseWriter, status int, code, message, hint string) {
 	retryAfterUnavailable(w, status)
 	writeJSON(w, status, map[string]any{"code": status, "message": message, "error_code": code, "hint": hint})
+}
+
+// A lookup returns a failed projection with the specific cause; mutation RPCs
+// may return only a typed failure refusal, with no instance payload.
+func sandboxFailureCode(instance core.Instance, err error) string {
+	if instance.State != "failed" && !errors.Is(err, nodeagent.ErrFailed) {
+		return ""
+	}
+	if instance.ErrorCode == "oom_killed" || instance.Exit != nil && instance.Exit.OOMKilled {
+		return "sandbox_oom_killed"
+	}
+	var failure *nodeagent.Error
+	if errors.As(err, &failure) && (failure.Code == "oom_killed" || failure.Code == "sandbox_oom_killed") {
+		return "sandbox_oom_killed"
+	}
+	return "sandbox_failed"
+}
+
+func sandboxFailureMessage(code string) string {
+	if code == "sandbox_oom_killed" {
+		return "sandbox was terminated because it ran out of memory"
+	}
+	return "sandbox failed and is no longer available"
+}
+
+func (s *sandboxGateway) rejectIfFailed(w http.ResponseWriter, instance core.Instance, err error) bool {
+	code := sandboxFailureCode(instance, err)
+	if code == "" {
+		return false
+	}
+	rejectSandboxFailure(w, code)
+	return true
+}
+
+func rejectSandboxFailure(w http.ResponseWriter, code string) {
+	_, hint := rejectionAdvice(http.StatusGone)
+	rejectWithHint(w, http.StatusGone, code, sandboxFailureMessage(code), hint)
 }
 func decode(w http.ResponseWriter, r *http.Request, value any) error {
 	return managementjson.Decode(w, r, value, 64<<10)
@@ -829,8 +868,41 @@ func e2bState(result map[string]any, state string) map[string]any {
 	return result
 }
 
+func sandboxFailureReason(instance core.Instance) string {
+	switch instance.ErrorCode {
+	case "oom_killed":
+		return sandboxFailureMessage("sandbox_oom_killed")
+	case "unexpected_exit":
+		if exit := instance.Exit; exit != nil {
+			if exit.Signal != 0 {
+				return "sandbox process was terminated by signal " + strconv.Itoa(exit.Signal)
+			}
+			if exit.ExitCode != nil {
+				return "sandbox process exited unexpectedly with code " + strconv.Itoa(*exit.ExitCode)
+			}
+		}
+		return "sandbox process exited unexpectedly"
+	case "template_build_failed":
+		return "sandbox template build failed"
+	case "node_capacity":
+		return "execution node had insufficient capacity to start the sandbox"
+	case "storage_busy":
+		return "sandbox storage was busy during startup"
+	case "expired":
+		return "sandbox expired before startup completed"
+	default:
+		return "sandbox startup failed"
+	}
+}
+
 func (s *sandboxGateway) sandboxDetails(instance core.Instance, version string) map[string]any {
 	result := map[string]any{"clientID": s.cfg.ClusterID, "sandboxID": instance.ID, "templateID": instance.TemplateID, "cpuCount": instance.CPUCount, "memoryMB": instance.MemoryMB, "diskSizeMB": instance.DiskSizeMB, "startedAt": instance.CreatedAt, "endAt": instance.ExpiresAt, "state": instance.State, "metadata": publicMetadata(instance.Metadata)}
+	if instance.State == "failed" {
+		result["errorCode"], result["failureReason"] = instance.ErrorCode, sandboxFailureReason(instance)
+		if instance.Exit != nil {
+			result["exit"] = instance.Exit
+		}
+	}
 	if domain := s.liveConfig().SandboxDomain; domain != "" {
 		result["domain"] = domain
 	}
@@ -848,7 +920,7 @@ func (s *sandboxGateway) sandboxDetails(instance core.Instance, version string) 
 	} else {
 		result["volumeMounts"] = []volumeMount{}
 	}
-	if version != "" {
+	if version != "" && instance.State != "failed" {
 		result["envdVersion"] = version
 	}
 	return result
@@ -887,6 +959,9 @@ func (s *sandboxGateway) creationError(w http.ResponseWriter, err error) {
 }
 
 func (s *sandboxGateway) operationError(w http.ResponseWriter, err error, message string) {
+	if s.rejectIfFailed(w, core.Instance{}, err) {
+		return
+	}
 	var policy *guestproxy.Error
 	var execution *nodeagent.Error
 	switch {
@@ -1275,6 +1350,11 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 			release()
 		}
 		call.End()
+		if async && instance.State == "failed" {
+			complete()
+			s.rejectFailedCreate(w, entry, instance, err)
+			return
+		}
 		if err == nil && placement.asyncToken != 0 {
 			s.router.completeSelection(placement.asyncToken, true)
 		} else {
@@ -1373,11 +1453,17 @@ func (s *sandboxGateway) info(w http.ResponseWriter, r *http.Request) {
 		reject(w, http.StatusNotFound, "sandbox not found")
 		return
 	}
-	var failure *nodeagent.Error
-	if instance.State == "failed" && errors.As(err, &failure) {
-		result := s.e2bDetails(instance)
-		result["errorCode"] = failure.Code
-		writeJSON(w, http.StatusOK, result)
+	if instance.State == "failed" {
+		// Older nodes report async failure causes only in the response code.
+		var failure *nodeagent.Error
+		if instance.ErrorCode == "" && errors.As(err, &failure) {
+			instance.ErrorCode = failure.Code
+		}
+		if !strings.HasPrefix(r.URL.Path, "/v2/") && (instance.Exit != nil || instance.ErrorCode == "oom_killed" || instance.ErrorCode == "unexpected_exit") {
+			s.instanceError(w, nodeagent.ErrNotFound)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.e2bDetails(instance))
 		return
 	}
 	if err != nil {
@@ -1398,18 +1484,24 @@ func (s *sandboxGateway) kill(w http.ResponseWriter, r *http.Request) {
 	if principal := spawnPrincipal(r.Context()); principal != nil && !s.checkSpawnChild(w, r, principal) {
 		return
 	}
-	node, err := s.router.resolve(r.PathValue("id"))
-	if err == nil {
-		err = node.service.Remove(r.Context(), r.PathValue("id"))
-	}
+	id := r.PathValue("id")
+	node, err := s.router.resolve(id)
 	if err != nil {
 		s.instanceError(w, err)
 		return
 	}
-	if sink := s.currentSink(); sink != nil && !s.sharesEventSink(node) {
-		sink.Emit(observability.RuntimeEvent{Type: observability.EventSandboxDeleted, SandboxID: r.PathValue("id"), NodeID: node.config.ID})
+	s.deleteOnNode(w, r.Context(), node, id)
+}
+
+func (s *sandboxGateway) deleteOnNode(w http.ResponseWriter, ctx context.Context, node *executionNode, id string) {
+	if err := node.service.Remove(ctx, id); err != nil {
+		s.instanceError(w, err)
+		return
 	}
-	w.WriteHeader(204)
+	if sink := s.currentSink(); sink != nil && !s.sharesEventSink(node) {
+		sink.Emit(observability.RuntimeEvent{Type: observability.EventSandboxDeleted, SandboxID: id, NodeID: node.config.ID})
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *sandboxGateway) capture(w http.ResponseWriter, r *http.Request) {
@@ -1578,7 +1670,7 @@ func (s *sandboxGateway) reclaimOrphanedExecution(node *executionNode, id string
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_ = node.service.Remove(cleanupCtx, id)
+	_ = node.service.Remove(nodeagent.WithInternalRemove(cleanupCtx), id)
 }
 
 func (s *sandboxGateway) reclaimOrphanedSnapshot(node *executionNode, id string) {

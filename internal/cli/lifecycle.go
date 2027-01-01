@@ -161,6 +161,7 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 	cursor := f.String("cursor", "", "")
 	order := f.String("order", "", "")
 	state := f.String("state", "", "")
+	includeTerminal := f.Bool("include-terminal", false, "")
 	filterTemplate := f.String("filter-template", "", "")
 	sandboxFilter := f.String("sandbox", "", "")
 	descriptor := f.String("descriptor", "", "")
@@ -361,14 +362,14 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 		if len(q) != 0 {
 			r.path += "?" + q.Encode()
 		}
-	case "sandbox get", "sandbox delete":
+	case "sandbox get":
+		r.path = "/v2/sandboxes/" + id
+	case "sandbox delete":
 		r.path = "/sandboxes/" + id
-		if verb == "delete" {
-			r.method = "DELETE"
-			r.effect = true
-		}
+		r.method = "DELETE"
+		r.effect = true
 	case "sandbox list":
-		allow("limit", "next-token", "order", "state", "filter-template")
+		allow("limit", "next-token", "order", "state", "filter-template", "include-terminal")
 		q := url.Values{}
 		if *limit < 0 || *limit > 1000 || len(*next) > 4096 || (*order != "" && *order != "asc" && *order != "desc") {
 			return r, hintErr("--limit must be 1..1000, --order asc|desc, and --next-token at most 4096 bytes")
@@ -380,6 +381,9 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 		}
 		if *limit > 0 {
 			q.Set("limit", strconv.Itoa(*limit))
+		}
+		if *includeTerminal {
+			q.Set("includeTerminal", "true")
 		}
 		r.path = "/v2/sandboxes"
 		if len(q) > 0 {

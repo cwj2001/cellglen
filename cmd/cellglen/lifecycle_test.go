@@ -51,6 +51,10 @@ func TestLifecycleEntrypoint(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/snapshots"):
 			w.WriteHeader(201)
 			_, _ = io.WriteString(w, `{"id":"snapshot-one","sourceId":"sandbox-one","state":"ready"}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/sandboxes/sandbox-failed/connect":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusGone)
+			_, _ = io.WriteString(w, `{"code":410,"error_code":"sandbox_oom_killed","message":"Sandbox ran out of memory","hint":"Inspect GET /v2/sandboxes/sandbox-failed or /logs for termination details, or DELETE to dismiss."}`)
 		case strings.HasSuffix(r.URL.Path, "/restore") || strings.HasSuffix(r.URL.Path, "/connect") || strings.HasSuffix(r.URL.Path, "/resume"):
 			if strings.HasSuffix(r.URL.Path, "/restore") {
 				w.WriteHeader(201)
@@ -83,8 +87,10 @@ func TestLifecycleEntrypoint(t *testing.T) {
 			w.WriteHeader(204)
 		case r.Method == "DELETE":
 			w.WriteHeader(204)
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/sandboxes/sandbox-one":
+			_, _ = io.WriteString(w, `{"sandboxID":"sandbox-one","state":"running"}`)
 		default:
-			_, _ = io.WriteString(w, `{"sandboxID":"sandbox-one"}`)
+			http.NotFound(w, r)
 		}
 	}))
 	defer server.Close()
@@ -154,6 +160,10 @@ func TestLifecycleEntrypoint(t *testing.T) {
 	run(0, "sandbox", "delete", "sandbox-one")
 	run(0, "operation", "get", "--receipt", created["receipt"].(string))
 	run(0, "sandbox", "connect", "sandbox-one")
+	gone := run(5, "sandbox", "connect", "sandbox-failed")
+	if gone["status"] != "failed" || gone["httpStatus"] != float64(http.StatusGone) {
+		t.Fatal("terminal connect should be a definite refusal", gone)
+	}
 	run(0, "sandbox", "pause", "sandbox-one")
 	run(0, "sandbox", "hibernate", "sandbox-one")
 	run(0, "sandbox", "resume", "sandbox-one")

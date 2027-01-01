@@ -28,6 +28,9 @@ DESCRIPTOR = {"sandboxID": SID, "templateID": "base", "envdAccessToken": "guest-
               "envdVersion": "0.10.0+cellglen.native1", "futureField": "ignored"}
 PAUSED = {"sandboxID": SID, "state": "paused", "cellglenState": "hibernated",
           "lifecycle": {"level": "hibernate", "future": 42}}
+OOM_EXIT = {"timestamp": "2026-01-01T00:00:01Z", "reason": "oom_killed", "signal": 9, "oomKilled": True}
+FAILED_OOM = {"sandboxID": SID, "state": "failed", "errorCode": "oom_killed",
+              "failureReason": "Sandbox ran out of memory", "exit": OOM_EXIT}
 LOGS = {"sandboxID": SID, "state": "running", "serialAt": "2026-01-01T00:00:01Z", "serialTail": ["ready"]}
 VOLUME = {"id": "work", "name": "cache", "state": "available", "size_mib": 8,
           "filesystem": "ext4", "labels": None, "mount_path": "/mnt/cache",
@@ -60,9 +63,23 @@ CASES = [
      lambda r: (r.sandbox_id, r.state, r.envd_access_token), (SID, "running", None)),
     ("get", (SID,), {}, "GET", V2, None, 200,
      {"sandboxID": SID, "state": "failed", "errorCode": "startup_failed", "error": "boot", "failureReason": "disk"},
-     lambda r: (r.state, r.error_code, r.error, r.failure_reason), ("failed", "startup_failed", "boot", "disk")),
+     lambda r: (r.state, r.error_code, r.error, r.failure_reason, r.exit),
+     ("failed", "startup_failed", "boot", "disk", None)),
+    ("get", (SID,), {}, "GET", V2, None, 200, FAILED_OOM,
+     lambda r: (r.state, r.error_code, r.failure_reason, r.exit),
+     ("failed", "oom_killed", "Sandbox ran out of memory", OOM_EXIT)),
     ("list", (), {}, "GET", "/v2/sandboxes", None, 200, [],
      lambda r: (r.items, r.partial, r.unreachable_nodes), ([], False, ())),
+    ("list", (), {"state": "running", "include_terminal": False},
+     "GET", "/v2/sandboxes?state=running", None, 200, [{"sandboxID": "sbx-live", "state": "running"}],
+     lambda r: [item.state for item in r.items], ["running"]),
+    ("list", (), {"state": "running", "include_terminal": True},
+     "GET", "/v2/sandboxes?state=running&includeTerminal=true", None, 200,
+     [{"sandboxID": "sbx-live", "state": "running"}, FAILED_OOM],
+     lambda r: [(item.state, item.error_code, item.exit) for item in r.items],
+     [("running", None, None), ("failed", "oom_killed", OOM_EXIT)]),
+    ("list", (), {"state": "failed"}, "GET", "/v2/sandboxes?state=failed", None, 200, [FAILED_OOM],
+     lambda r: (r.items[0].state, r.items[0].failure_reason), ("failed", "Sandbox ran out of memory")),
     ("list", (), {"next_token": "ct", "metadata": {"a+b": "a &%"}, "state": "paused", "limit": 1,
                   "started_after": "2026-01-01T00:00:00Z", "order": "asc", "template": "base"},
      "GET", "/v2/sandboxes?limit=1&nextToken=ct&state=paused&metadata=a%25252Bb%3Da%252B%252526%252525&template=base&order=asc&startedAfter=2026-01-01T00%3A00%3A00Z",
