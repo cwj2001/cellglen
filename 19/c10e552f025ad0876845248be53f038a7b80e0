@@ -1,0 +1,20 @@
+internal/worker/runtime_cpu_linux.go
+  h_ccf8ab871ccace 1028-1030
+internal/worker/runtime_cpu_linux_test.go
+  h_ccf8ab871ccace 404-413,423-426,659-660,751-756,762-764,818-837
+internal/worker/runtime_cpu_proof_linux_test.go
+  h_ccf8ab871ccace 53-54
+internal/worker/runtime_cpu_resources_linux_test.go
+  h_ccf8ab871ccace 1304-1330
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "19c10e552f025ad0876845248be53f038a7b80e0",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
