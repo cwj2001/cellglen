@@ -252,10 +252,13 @@ func TestNetworkStandbyPreparesAnonymousAndAttachesBeforeResume(t *testing.T) {
 	if attached != 0 {
 		t.Fatal("observer reattached anonymous standby during registration")
 	}
+	peer, err := firecracker.SlotPeerAddr(standby.Slot)
+	fcMust(t, err)
+	wantHost := netip.AddrPortFrom(peer, core.EnvdPort).String()
 	f.w.client = &http.Client{Transport: suspensionTransport(func(r *http.Request) (*http.Response, error) {
 		initialized++
 		assertNativeState(t, f.w.resources, testLogicalSID, nativeClaiming)
-		if attached != 1 || d.resumes != 1 || r.Method != http.MethodPost || r.URL.Path != "/init" || r.URL.Host != "10.200.0.3:49983" {
+		if attached != 1 || d.resumes != 1 || r.Method != http.MethodPost || r.URL.Path != "/init" || r.URL.Host != wantHost {
 			t.Fatalf("unexpected guest execution: %s %s (attachments=%d resumes=%d)", r.Method, r.URL, attached, d.resumes)
 		}
 		var init struct{ GuestNetwork guestNetworkPayload }

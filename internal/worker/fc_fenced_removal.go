@@ -18,6 +18,10 @@ type fcDeadSlotCleaner interface {
 	CleanDeadSlot(context.Context, string, int, firecracker.RunIdentity) error
 }
 
+type fcDeadNetworkCleaner interface {
+	DownDeadNetwork(context.Context, string, int, firecracker.RunIdentity) error
+}
+
 // RemoveFenced never kills a VMM. The removal guard excludes claims and other
 // removals until both native cleanup and resident settlement have succeeded.
 func (f *Firecracker) RemoveFenced(ctx context.Context, i core.Instance) error {

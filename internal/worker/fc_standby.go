@@ -42,11 +42,11 @@ var (
 type fcStandbyDriver interface {
 	fcCustodyDriver
 	fcDeadSlotCleaner
+	fcDeadNetworkCleaner
 	fcRewindStopper
 	PrepareStandby(context.Context, context.Context, string, fcSnapshot, string, fcNetwork, RuntimeCPUPlacement) (fcRun, error)
 	ClaimStandbyNetwork(context.Context, string, int, firecracker.RunIdentity, firecracker.NetworkPlan) (firecracker.NetworkResult, error)
 	ClaimStandby(context.Context, string, int, firecracker.RunIdentity, firecracker.ClaimConfiguration) error
-	DownDeadNetwork(context.Context, string, int, firecracker.RunIdentity) error
 }
 
 // NetworkStandbyEligible reports whether the captured policy and port mappings

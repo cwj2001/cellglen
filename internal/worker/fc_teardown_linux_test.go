@@ -58,6 +58,13 @@ func (d *fcTeardownDriver) CleanDeadSlot(_ context.Context, id string, slot int,
 	return d.removal("clean-dead-slot", id, slot)
 }
 
+func (d *fcTeardownDriver) DownDeadNetwork(_ context.Context, id string, slot int, run firecracker.RunIdentity) error {
+	if run != fcFencedBirth {
+		return errors.New("wrong birth for dead network cleanup")
+	}
+	return d.removal("down-dead-network", id, slot)
+}
+
 func fcTeardownFixture(t *testing.T) (*Firecracker, *fcTeardownDriver, core.Instance, fcNetwork, string) {
 	t.Helper()
 	f, claim, i := fcFencedPlain(t)
@@ -353,6 +360,34 @@ func TestFCTeardownNetworkRecordFailure(t *testing.T) {
 	}
 }
 
+func TestFCTeardownMissingCleanerRetainsCustody(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		airGapped bool
+	}{
+		{"air-gapped", true},
+		{"networked", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, d, i, n, trace := fcTeardownFixture(t)
+			f.driver = &d.fcAbsentDriver
+			h := fcTeardownPager(t, f, i.ID, &fcTeardownPagerBacking{})
+			fcMust(t, f.reserveNetworkRetirement(i.ID, n.Index))
+			stopped := &firecracker.Status{Slot: n.Index, Run: fcFencedBirth, AirGapped: tc.airGapped}
+			if err := f.teardownVM(t.Context(), i, i.ID, nil, stopped); !errors.Is(err, errIndeterminateCustody) {
+				t.Fatalf("missing cleaner: %v", err)
+			}
+			if d.kills != 0 || len(fcBytes(t, trace)) != 0 || f.uffdHandler(i.ID) != h ||
+				f.retiringNet[i.ID] != n.Index || f.w.resources.Status().CommittedMemoryBytes != fcTeardownCharge {
+				t.Fatal("missing cleaner permitted fallback removal or released custody")
+			}
+			fcTeardownPath(t, f.netPath(i.ID), true)
+			fcTeardownPath(t, f.vmDir(i.ID), true)
+			fcCheckNetworkBaseGC(t, f.BaseStore)
+		})
+	}
+}
+
 func TestFCTeardownRetainedAndStoppedCustody(t *testing.T) {
 	for _, tc := range []struct {
 		name, call string
@@ -360,7 +395,8 @@ func TestFCTeardownRetainedAndStoppedCustody(t *testing.T) {
 		stopped    *firecracker.Status
 	}{
 		{name: "retained", call: "stop-for-rewind", retained: true},
-		{name: "stopped", call: "clean-dead-slot", stopped: &firecracker.Status{Slot: fcFencedSlot, Run: fcFencedBirth}},
+		{name: "stopped", call: "clean-dead-slot", stopped: &firecracker.Status{Slot: fcFencedSlot, Run: fcFencedBirth, AirGapped: true}},
+		{name: "networked", call: "down-dead-network", stopped: &firecracker.Status{Slot: fcFencedSlot, Run: fcFencedBirth}},
 		{name: "never-started", stopped: &firecracker.Status{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
