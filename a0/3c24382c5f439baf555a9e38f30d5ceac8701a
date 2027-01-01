@@ -1,0 +1,26 @@
+cmd/vmm-helper/daemon.go
+  h_ccf8ab871ccace 485-488,490,493-495,538,543-545
+cmd/vmm-helper/daemon_test.go
+  h_ccf8ab871ccace 231,248-261,264,276-298
+cmd/vmm-helper/volume_live.go
+  h_ccf8ab871ccace 141
+internal/worker/runtime_cpu_linux.go
+  h_ccf8ab871ccace 746-748,1031-1032
+internal/worker/runtime_cpu_linux_test.go
+  h_ccf8ab871ccace 425
+internal/worker/runtime_cpu_proof_linux_test.go
+  h_ccf8ab871ccace 58-59
+validation/qualification/test_terminal_failure.py
+  h_ccf8ab871ccace 16,23-56,152
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a03c24382c5f439baf555a9e38f30d5ceac8701a",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
