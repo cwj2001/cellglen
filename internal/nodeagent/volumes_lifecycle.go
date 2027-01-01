@@ -778,7 +778,7 @@ func (a *Agent) withLiveVolumes(ctx context.Context, id string, attaching Volume
 		a.mu.Unlock()
 		return ErrClosed
 	}
-	i, phase, err := a.journal.instanceContext(ctx, id)
+	i, phase, payload, err := a.journal.instanceWithPayload(ctx, id)
 	if err != nil {
 		a.mu.Unlock()
 		if errors.Is(err, sql.ErrNoRows) {
@@ -789,10 +789,25 @@ func (a *Agent) withLiveVolumes(ctx context.Context, id string, attaching Volume
 		}
 		return err
 	}
+	if fence != nil && *fence != i.Owner {
+		a.mu.Unlock()
+		return errLiveVolumeOwnerMismatch
+	}
+	if i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation) {
+		a.mu.Unlock()
+		return ErrNotFound
+	}
+	code, failed, err := a.terminalFailureRefusalCode(ctx, a.journal.reader(), id, phase, i, payload)
+	if err != nil {
+		a.mu.Unlock()
+		return err
+	}
+	if failed {
+		a.mu.Unlock()
+		return remoteError(refused(code))
+	}
 	switch {
-	case fence != nil && *fence != i.Owner:
-		err = errLiveVolumeOwnerMismatch
-	case bindingTerminal(phase) || a.instanceExpired(i) || i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation):
+	case bindingTerminal(phase) || a.instanceExpired(i):
 		err = ErrNotFound
 	case a.selfFenced.Load() || phase != "ready" || a.active[id] || a.hasUnknownCustodyLocked(id) || a.egressIntegrityFencedLocked(id):
 		err = ErrConflict

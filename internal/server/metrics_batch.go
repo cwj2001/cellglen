@@ -173,7 +173,7 @@ func (a *BatchSandboxMetricsAggregator) Collect(ctx context.Context, sandboxIDs 
 					mu.Lock()
 					if err != nil {
 						result.Errors[id] = err
-					} else {
+					} else if metrics != nil {
 						result.Metrics[id] = metrics
 					}
 					mu.Unlock()
@@ -194,6 +194,9 @@ func (a *BatchSandboxMetricsAggregator) collectSandbox(ctx context.Context, node
 	ctx, cancel := context.WithTimeout(ctx, a.cfg.PerSandboxTimeout)
 	defer cancel()
 	instance, err := node.service.Instance(ctx, id)
+	if sandboxFailureCode(instance, err) != "" {
+		return nil, nil // Terminal sandboxes have no live metrics.
+	}
 	if err != nil {
 		return nil, err
 	}

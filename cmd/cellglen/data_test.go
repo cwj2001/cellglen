@@ -66,6 +66,10 @@ func TestEnvdEntrypoint(t *testing.T) {
 				c.Close()
 				return
 			}
+			if r.URL.Path == "/process.Process/Start" && bytes.Contains(b, []byte("failed-sandbox")) {
+				http.Error(w, "sandbox was not found", http.StatusBadGateway)
+				return
+			}
 			w.Header().Set("Content-Type", "application/connect+json")
 			frame(w, 0, map[string]any{"event": map[string]any{"start": map[string]any{"pid": 123}}})
 			frame(w, 0, map[string]any{"event": map[string]any{"data": map[string]any{"stdout": base64.StdEncoding.EncodeToString([]byte{0, 255, 65})}}})
@@ -180,4 +184,10 @@ func TestEnvdEntrypoint(t *testing.T) {
 	badHandle := write("bad-handle", bytes.ReplaceAll(handleBytes, []byte("capability-secret"), []byte("wrong-capability")))
 	run(3, "json", "file", "info", "sandbox-one", "/tmp/probe", "--handle", badHandle)
 	run(2, "json", "file", "info", "sandbox-other", "/tmp/probe", "--handle", handle)
+
+	badGateway := run(6, "jsonl", "exec", "run", "sandbox-one", "--handle", handle, "--", "failed-sandbox")
+	var envelope map[string]any
+	if err := json.Unmarshal(badGateway, &envelope); err != nil || envelope["status"] != "unknown" || envelope["httpStatus"] != float64(http.StatusBadGateway) {
+		t.Fatalf("E2B process start 502 should still be an unknown outcome: %s", badGateway)
+	}
 }

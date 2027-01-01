@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/volumes"
@@ -178,6 +179,10 @@ func (s *Server) sandboxVolumeService(id string) (nodeagent.LiveVolumeService, e
 }
 
 func liveVolumeError(w http.ResponseWriter, err error) {
+	if code := sandboxFailureCode(core.Instance{}, err); code != "" {
+		rejectSandboxFailure(w, code)
+		return
+	}
 	switch {
 	case errors.Is(err, nodeagent.ErrNotFound):
 		reject(w, http.StatusNotFound, "sandbox not found")

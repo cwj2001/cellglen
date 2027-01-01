@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -78,9 +79,9 @@ func awaitAsyncStart(t *testing.T, h *harness) {
 }
 
 type asyncDataResult struct {
-	status      int
-	retry, body string
-	err         error
+	status            int
+	retry, body, code string
+	err               error
 }
 
 func asyncData(ctx context.Context, s Service, i core.Instance, port int, path string) <-chan asyncDataResult {
@@ -105,7 +106,7 @@ func asyncData(ctx context.Context, s Service, i core.Instance, port int, path s
 		}
 		var problem *guestproxy.Error
 		if errors.As(err, &problem) {
-			result <- asyncDataResult{status: problem.Status, body: problem.Message}
+			result <- asyncDataResult{status: problem.Status, body: problem.Message, code: problem.ErrorCode}
 		} else {
 			result <- asyncDataResult{err: err}
 		}
@@ -522,6 +523,119 @@ func TestAsyncFullPlanningFIFORefusesBeforeAdmission(t *testing.T) {
 	mustOK(t, err)
 	if got, err := h.agent.WaitReady(ctx, q.ID); err != nil || got.State != "running" {
 		t.Fatalf("retry after pressure: %q %v", got.State, err)
+	}
+}
+
+func TestAsyncFailureWakesReadinessBeforeRemovalCompletes(t *testing.T) {
+	h := asyncHarness(t, 41305, 41306)
+	a := h.agent
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	release, err := h.resources.AcquireStartupSlot(ctx, 100000)
+	mustOK(t, err)
+	defer release()
+	cleanup := newStampedeStage()
+	defer close(cleanup.resume)
+	a.mu.Lock()
+	a.engine = &startupProbe{Engine: &gatedRemovalEngine{h.engine, cleanup}, err: startupDisposition{started: true}}
+	a.mu.Unlock()
+	q := h.request()
+	q.Async = true
+	i, err := a.Create(ctx, q)
+	mustOK(t, err)
+	// Park both consumers before the failed start commits. DELETE and fencing
+	// must still wait for cleanup even after readiness can report the failure.
+	type lookup struct {
+		instance core.Instance
+		err      error
+	}
+	ready := make(chan lookup, 1)
+	go func() {
+		got, err := h.client.WaitReady(ctx, i.ID)
+		ready <- lookup{got, err}
+	}()
+	native := guestproxy.WithNativeEnvdRoute(ctx)
+	exec := asyncData(native, a, i, core.EnvdPort, "/exec")
+	waitAsyncParked(t, a, 2)
+	release()
+	waitExitSQL(t, cleanup.entered)
+	if got := expectAsyncData(t, exec, http.StatusGone); got.code != "sandbox_failed" {
+		t.Fatalf("parked exec returned %q", got.code)
+	}
+	select {
+	case got := <-ready:
+		var failure *Error
+		if !errors.As(got.err, &failure) || failure.Code != "execution_failed" ||
+			got.instance.State != "failed" || got.instance.ErrorCode != failure.Code || got.instance.AccessToken != "" {
+			t.Fatalf("parked connect lookup: state=%q err=%v", got.instance.State, got.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("readiness waited for native cleanup")
+	}
+	// A new waiter must read the already committed failure without parking,
+	// even if the readiness wait budget is exhausted.
+	a.mu.Lock()
+	a.starts.maxWaiters = 0
+	start := a.starts.byID[i.ID]
+	a.mu.Unlock()
+	if start == nil {
+		t.Fatal("cleanup did not retain the startup reservation")
+	}
+	select {
+	case <-start.readyCh:
+		t.Fatal("teardown was acknowledged before removal completed")
+	default:
+	}
+	got, err := a.WaitReady(ctx, i.ID)
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Code != "execution_failed" || got.State != "failed" || got.AccessToken != "" {
+		t.Fatalf("new connect lookup: state=%q err=%v", got.State, err)
+	}
+	_, _, err = a.DataTarget(native, i.ID, i.AccessToken, core.EnvdPort)
+	var problem *guestproxy.Error
+	if !errors.As(err, &problem) || problem.Status != http.StatusGone || problem.ErrorCode != "sandbox_failed" {
+		t.Fatalf("new exec lookup: %v", err)
+	}
+}
+
+func TestAsyncFailureWinsStartupWaitExpiration(t *testing.T) {
+	for _, phase := range []string{"cancelling", "removing"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newTerminalTrafficFixture(t)
+				a, i, ctx := f.a, f.i, t.Context()
+				a.serviceMethods.invoke = a.invoke
+				a.starts.init(a.cfg)
+				a.starts.waitTimeout = 2 * time.Second
+				start := &sandboxStartup{readyCh: make(chan struct{}), expiresAt: i.ExpiresAt}
+				if phase == "cancelling" {
+					start.expiresAt = f.now.Add(time.Second) // lease, rather than wait budget, elapses first
+				}
+				a.starts.byID[i.ID] = start
+				i.State = "queued"
+				catalogExec(t, a.journal.db, `UPDATE bindings SET phase='starting',payload=? WHERE id=?`, fixtureJSON(t, instanceWire(i)), i.ID)
+				ready := make(chan core.Instance, 1)
+				go func() {
+					got, _ := a.WaitReady(ctx, i.ID)
+					ready <- got
+				}()
+				exec := asyncData(guestproxy.WithNativeEnvdRoute(ctx), a, i, core.EnvdPort, "/exec")
+				synctest.Wait()
+				if a.starts.waiters.Load() != 2 {
+					t.Fatal("expected connect and exec to be parked")
+				}
+				// Commit the journal before the worker can publish a wake-up.
+				mustOK(t, f.terminalize(ctx, phase, "execution_failed", i.AccessToken))
+				time.Sleep(2 * time.Second)
+				if got := <-ready; got.State != "failed" || got.ErrorCode != "execution_failed" {
+					t.Fatalf("lost startup failure at deadline: %q/%q", got.State, got.ErrorCode)
+				}
+				got := expectAsyncData(t, exec, http.StatusGone)
+				if got.code != "sandbox_failed" {
+					t.Fatalf("generic expiry masked the failure: %s", got.body)
+				}
+			})
+		})
 	}
 }
 

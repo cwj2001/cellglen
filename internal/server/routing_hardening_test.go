@@ -510,7 +510,7 @@ func TestControllerCatalogDeadlineExcludesIncompleteOwnerPages(t *testing.T) {
 				defer cancel()
 			}
 			started := time.Now()
-			res, err := f.app.router.catalogWithStatus(ctx, false)
+			res, err := f.app.router.catalogWithStatus(ctx, false, false)
 			elapsed := time.Since(started)
 			if strings.Join(res.UnreachableNodes, ",") != f.heartbeats[0].ID {
 				t.Fatalf("partial owner missing from deadline status: %v", res.UnreachableNodes)
@@ -588,11 +588,11 @@ func TestCatalogMarksUndispatchedOwnersUnreachable(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	res, err := d.catalogWithStatus(ctx, false)
+	res, err := d.catalogWithStatus(ctx, false, false)
 	if err != nil || len(res.Instances) != 0 || strings.Join(res.UnreachableNodes, ",") != "a,b,c,d,e,f,g,h,i,j" {
 		t.Fatalf("cancelled inventory: missing %v, err %v", res.UnreachableNodes, err)
 	}
-	if _, err := d.catalogWithStatus(ctx, true); err == nil {
+	if _, err := d.catalogWithStatus(ctx, true, false); err == nil {
 		t.Fatal("incomplete startup inventory was not refused")
 	}
 }
@@ -618,7 +618,7 @@ func TestCatalogBoundsOfflineLeaseExpiredNodeLatency(t *testing.T) {
 	id := created["sandboxID"].(string)
 
 	started := time.Now()
-	res, err := f.app.router.catalogWithStatus(context.Background(), false)
+	res, err := f.app.router.catalogWithStatus(context.Background(), false, false)
 	elapsed := time.Since(started)
 	if err != nil {
 		t.Fatalf("catalog returned error: %v", err)

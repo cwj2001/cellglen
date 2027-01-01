@@ -51,6 +51,11 @@ func requireAutoPauseReclaimed(t *testing.T, h *harness, id string) {
 	if _, err := h.agent.Instance(t.Context(), id); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("removed instance still addressable: %v", err)
 	}
+	requireReclaimedResources(t, h)
+}
+
+func requireReclaimedResources(t *testing.T, h *harness) {
+	t.Helper()
 	h.agent.mu.Lock()
 	instances, snapshots := h.agent.instanceCount, h.agent.snapshotCount
 	h.agent.mu.Unlock()

@@ -37,6 +37,9 @@ func (s *Server) issuePortToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	i, err := node.service.Instance(r.Context(), id)
+	if s.rejectIfFailed(w, i, err) {
+		return
+	}
 	if err != nil {
 		s.instanceError(w, err)
 		return

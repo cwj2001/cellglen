@@ -283,6 +283,32 @@ func observedOOM(context.Context, core.Instance) (worker.UnexpectedExitObservati
 	return worker.UnexpectedExitObservation{Exited: true, Reason: "oom_killed", OOMKilled: true, ObservedAt: time.Now().UTC(), Run: worker.RunIdentity{PID: 321, StartTicks: 123}}, nil
 }
 
+func requireTerminalOOM(t *testing.T, s Service, id string) core.Instance {
+	t.Helper()
+	i, err := s.Instance(t.Context(), id)
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Code != "oom_killed" || i.ID != id ||
+		i.State != "failed" || i.ErrorCode != "oom_killed" || i.AccessToken != "" ||
+		i.Exit == nil || !i.Exit.Valid() || !i.Exit.OOMKilled {
+		t.Fatalf("terminal lookup: state=%q code=%q exit=%+v err=%v", i.State, i.ErrorCode, i.Exit, err)
+	}
+	return i
+}
+
+func requireFailureDismissed(t *testing.T, s Service, id string) {
+	t.Helper()
+	if _, err := s.Instance(t.Context(), id); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("dismissed failure still discoverable: %v", err)
+	}
+}
+
+func requireOOMReclaimed(t *testing.T, h *harness, id string) {
+	t.Helper()
+	waitAutoPausePhase(t, h.agent, id, "removed")
+	requireTerminalOOM(t, h.agent, id)
+	requireReclaimedResources(t, h)
+}
+
 func TestUnexpectedExitRecheckDoesNotAdmitOrRevoke(t *testing.T) {
 	for _, tc := range []string{"live", "probe-error", "rewound", "new-birth", "changed-phase", "paused", "custody", "worker-custody", "fenced", "cancelled"} {
 		t.Run(tc, func(t *testing.T) {
@@ -440,7 +466,7 @@ func TestUnexpectedExitJoinsDeleteAndExpiry(t *testing.T) {
 				await(wait.waiting)
 				return result
 			}
-			user := join(q)
+			cleanup := join(q)
 			close(inspection.resume)
 			await(gate.entered)
 			expiry := q
@@ -460,9 +486,11 @@ func TestUnexpectedExitJoinsDeleteAndExpiry(t *testing.T) {
 			}
 			close(gate.resume)
 			await(done)
-			mustOK(t, <-user)
+			mustOK(t, <-cleanup)
 			mustOK(t, <-other)
+			requireTerminalOOM(t, a, i.ID)
 			mustOK(t, a.Remove(ctx, i.ID))
+			requireFailureDismissed(t, a, i.ID)
 			var phase, dg string
 			var cancellations int
 			mustOK(t, a.journal.reader().QueryRow(`SELECT b.phase, o.digest, (SELECT count(*) FROM cancellations)
@@ -473,7 +501,7 @@ func TestUnexpectedExitJoinsDeleteAndExpiry(t *testing.T) {
 			a.mu.Lock()
 			remaining := a.instanceCount
 			a.mu.Unlock()
-			if phase != "removed" || dg != digest(q) || remaining != 0 || calls != 1 || cancellations != 0 {
+			if phase != "cancelled" || dg != digest(q) || remaining != 0 || calls != 1 || cancellations != 0 {
 				t.Fatalf("settlement: phase=%s digest=%s remaining=%d calls=%d retries=%d", phase, dg, remaining, calls, cancellations)
 			}
 			checkAgentMetrics(t, a.REDMetrics(), `cellglen_sandbox_unexpected_exits_total{reason="oom_killed"} 1`)
@@ -523,6 +551,7 @@ func TestUnexpectedExitPendingSurvivesRestart(t *testing.T) {
 				h.engine.mu.Unlock()
 			}
 			waitAutoPausePhase(t, h.agent, i.ID, "removed")
+			requireTerminalOOM(t, h.client, i.ID)
 			select {
 			case <-h.agent.heartbeatWake:
 			case <-time.After(2 * time.Second):
@@ -680,7 +709,8 @@ func TestUnexpectedExitEmergencyRetryPreservesUnknownCustody(t *testing.T) {
 	_, err = a.journal.db.Exec("DROP TRIGGER interrupt_exit_terminal")
 	mustOK(t, err)
 	mustOK(t, a.Remove(ctx, i.ID))
-	checkCustodyProjection(t, a, i.ID, "removed", false, false)
+	checkCustodyProjection(t, a, i.ID, "cancelled", false, false)
+	requireFailureDismissed(t, a, i.ID)
 	obs, err = a.pendingUnexpectedExit(ctx, i.ID)
 	mustOK(t, err)
 	if obs != nil || e.guarded.Load() != 2 || e.ordinary.Load() != 0 {
@@ -928,7 +958,7 @@ func TestUnexpectedExitPausedSweepAndSameBootRecovery(t *testing.T) {
 				checkCustodyProjection(t, h.agent, i.ID, want, false, false)
 				return
 			}
-			requireAutoPauseReclaimed(t, h, i.ID)
+			requireOOMReclaimed(t, h, i.ID)
 			h.stop()
 			startRemoteSuspensionHarness(t, h, e, true)
 			n, err := h.agent.Diagnostics(ctx, diagnostics.Query{Kind: "logs", SandboxID: i.ID})
@@ -937,6 +967,7 @@ func TestUnexpectedExitPausedSweepAndSameBootRecovery(t *testing.T) {
 				t.Fatalf("lost durable OOM: %+v", exit)
 			}
 			mustOK(t, h.agent.Remove(ctx, i.ID))
+			requireFailureDismissed(t, h.agent, i.ID)
 			if inspections != 1 {
 				t.Fatal("replayed removal re-inspected a retired run")
 			}
@@ -969,7 +1000,7 @@ func TestRecoverUnexpectedExitAdmissionFailure(t *testing.T) {
 			checkCustodyProjection(t, h.agent, i.ID, phase, false, false)
 			h.stop()
 			startRemoteSuspensionHarness(t, h, e, true)
-			requireAutoPauseReclaimed(t, h, i.ID)
+			requireOOMReclaimed(t, h, i.ID)
 		})
 	}
 }
@@ -997,7 +1028,7 @@ func TestRecoveredEmergencyExitRetriesWithDiscoveryDisabled(t *testing.T) {
 	}
 	restoreSpace()
 	a.startExitReconciler()
-	requireAutoPauseReclaimed(t, h, i.ID)
+	requireOOMReclaimed(t, h, i.ID)
 	if probe.lists.Load() != 0 {
 		t.Fatal("retry re-enabled discovery")
 	}

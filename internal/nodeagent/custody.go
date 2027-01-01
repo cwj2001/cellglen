@@ -302,8 +302,8 @@ func (a *Agent) fenceInPlaceRestore(i core.Instance) response {
 // Follow native absence with the same terminal transaction for explicit
 // removal and boot recovery. Never rewrite a completed startup/adoption or
 // removal result, including records that describe rolled-back leases.
-func settleFencedRemoval(tx *sql.Tx, i core.Instance) error {
-	if err := terminalBinding(tx, i.ID, "removed"); err != nil {
+func settleFencedRemoval(tx *sql.Tx, i core.Instance, terminal string) error {
+	if err := terminalBinding(tx, i.ID, terminal); err != nil {
 		return err
 	}
 	if _, err := tx.Exec("DELETE FROM authority WHERE key=?", custodyUnknownKey+i.ID); err != nil {

@@ -166,8 +166,7 @@ func (s *sandboxGateway) connect(w http.ResponseWriter, r *http.Request) {
 		instance, err = node.service.Instance(r.Context(), id)
 	}
 	lookup.End()
-	if instance.State == "failed" {
-		reject(w, http.StatusBadGateway, "sandbox startup failed")
+	if s.rejectIfFailed(w, instance, err) {
 		return
 	}
 	var execution *nodeagent.Error
@@ -211,6 +210,9 @@ func (s *sandboxGateway) connect(w http.ResponseWriter, r *http.Request) {
 	// connection. Never undo or resubmit the update because this read fails.
 	w.Header().Set(lifetimeOutcomeHeader, "succeeded")
 	instance, err = node.service.Instance(r.Context(), id)
+	if s.rejectIfFailed(w, instance, err) {
+		return
+	}
 	if err != nil {
 		s.operationError(w, err, "lifetime update succeeded; current connection unavailable")
 		return
@@ -252,9 +254,19 @@ func (s *sandboxGateway) autoResumeConnect(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		w.Header().Set(lifetimeOutcomeHeader, "succeeded")
-		if refreshed, rErr := node.service.Instance(r.Context(), id); rErr == nil && refreshed.State == "running" {
-			resumed = refreshed
+		refreshed, err := node.service.Instance(r.Context(), id)
+		if s.rejectIfFailed(w, refreshed, err) {
+			return
 		}
+		if err != nil {
+			s.operationError(w, err, "lifetime update succeeded; current connection unavailable")
+			return
+		}
+		if refreshed.State != "running" {
+			s.instanceError(w, nodeagent.ErrConflict)
+			return
+		}
+		resumed = refreshed
 	}
 	s.writeDescriptor(w, http.StatusCreated, resumed, false, "resume:"+operation)
 }

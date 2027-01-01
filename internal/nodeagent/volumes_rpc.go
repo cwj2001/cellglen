@@ -60,7 +60,8 @@ func liveVolumeErrorTarget(code string) error {
 
 func knownLiveVolumeError(code string) bool {
 	switch code {
-	case "invalid_request", "request_cancelled", "owner_mismatch", "closed", "not_found", "operation_conflict", "volume_operation_unavailable":
+	case "invalid_request", "request_cancelled", "owner_mismatch", "closed", "not_found", "operation_conflict", "volume_operation_unavailable",
+		"sandbox_oom_killed", "sandbox_failed":
 		return true
 	default:
 		return liveVolumeErrorTarget(code) != nil
@@ -68,6 +69,9 @@ func knownLiveVolumeError(code string) bool {
 }
 
 func liveVolumeFailure(err error, op string) response {
+	if code := sandboxFailureCode(err); code != "" {
+		return refused(code)
+	}
 	switch {
 	case errors.Is(err, errLiveVolumeOwnerMismatch):
 		return refused("owner_mismatch")
@@ -248,6 +252,9 @@ func decodeLiveVolumeResponse(r io.Reader, q command) (response, error) {
 			!takeLiveVolumeField(fields, "nativeStarted", &out.NativeStarted, false) ||
 			!takeLiveVolumeField(fields, "cleanupComplete", &out.CleanupConfirmed, false) ||
 			out.Pending != out.NativeStarted || out.Pending && out.CleanupConfirmed || len(fields) != 0 {
+			return response{}, errLiveVolumeWire
+		}
+		if (out.Code == "sandbox_oom_killed" || out.Code == "sandbox_failed") && !out.CleanupConfirmed {
 			return response{}, errLiveVolumeWire
 		}
 		return out, nil

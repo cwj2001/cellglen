@@ -44,6 +44,9 @@ func (p *prewarmProbe) Instance(ctx context.Context, id string) (core.Instance, 
 		i.State = "unknown"
 		return i, &nodeagent.Error{Code: "expired"}
 	}
+	if err == nil && i.State == "failed" {
+		return i, &nodeagent.Error{Code: i.ErrorCode}
+	}
 	return i, err
 }
 
@@ -290,6 +293,30 @@ func TestPrewarmRejectsBadCredentials(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if f.inflight() != 0 || f.probe.resumeCount() != 0 {
 		t.Fatal("unauthorized prewarm dispatched a wake")
+	}
+}
+
+func TestPrewarmFailedSandboxRequiresAPIKey(t *testing.T) {
+	f := newPrewarmFixture(t, "failed", true)
+	f.probe.set(func(i *core.Instance) {
+		i.ErrorCode = "oom_killed"
+		i.AccessToken = ""
+	})
+	for _, headers := range []map[string]string{
+		nil, f.tokenHeader(), {"X-Access-Token": "unrelated", "X-API-KEY": "not-the-key"},
+	} {
+		status, problem := f.call(f.id, headers)
+		if status != http.StatusUnauthorized || problem["error_code"] != "unauthorized" ||
+			problem["message"] != "invalid API key or sandbox credentials" {
+			t.Fatalf("token-only prewarm disclosed the failure: %d %v", status, problem)
+		}
+	}
+	status, problem := f.call(f.id, map[string]string{"X-API-KEY": prewarmAPIKey})
+	if status != http.StatusGone || problem["error_code"] != "sandbox_oom_killed" || problem["hint"] == "" || problem["hint"] == nil {
+		t.Fatalf("authenticated prewarm lost the failure: %d %v", status, problem)
+	}
+	if f.inflight() != 0 || f.probe.resumeCount() != 0 {
+		t.Fatal("failed sandbox was admitted for prewarm")
 	}
 }
 

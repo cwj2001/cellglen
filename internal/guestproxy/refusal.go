@@ -1,9 +1,45 @@
 package guestproxy
 
 import (
+	"encoding/json"
 	"net/http"
 	"time"
 )
+
+// TerminalFailureHint is shared by native data and management refusals.
+const TerminalFailureHint = "Inspect GET /v2/sandboxes/{id} or /logs for termination details, or DELETE to dismiss."
+
+type refusalJSON struct {
+	Code      int    `json:"code"`
+	Message   string `json:"message"`
+	ErrorCode string `json:"error_code,omitempty"`
+	Hint      string `json:"hint,omitempty"`
+}
+
+// WriteJSON writes a data-plane refusal without exposing it to shared caches.
+func (e Error) WriteJSON(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(e.Status)
+	body := refusalJSON{Code: e.Status, Message: e.Message, ErrorCode: e.ErrorCode}
+	if e.IsTerminalFailure() {
+		body.Hint = TerminalFailureHint
+	}
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+// ParseTerminalRefusal checks a body from a pinned relay refusal, not a
+// forwarded guest response. The caller bounds and retains the body.
+func ParseTerminalRefusal(status int, body []byte) *Error {
+	if status != http.StatusGone {
+		return nil
+	}
+	var refusal refusalJSON
+	if json.Unmarshal(body, &refusal) != nil || refusal.Code != status || refusal.ErrorCode == "" {
+		return nil
+	}
+	return &Error{Status: status, Message: refusal.Message, ErrorCode: refusal.ErrorCode}
+}
 
 // PrepareServiceUnavailableResponse marks final 503 responses whose original
 // incoming upload needs settlement. It must not close that input here: doing so

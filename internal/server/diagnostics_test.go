@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -194,6 +195,142 @@ func (e *diagnosticExitEngine) InspectUnexpectedExit(_ context.Context, i core.I
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.exits[i.ID], nil
+}
+
+func TestFailedSandboxManagementHTTP(t *testing.T) {
+	cfg, state := newJournalHTTPNode(t, "test", 5)
+	cfg.MaxInstances, cfg.PortMin, cfg.PortMax = 2, 40000, 40001
+	cfg.UnexpectedExitSweepSeconds = 1
+	engine := &diagnosticExitEngine{controllerStateEngine: state}
+	f := newJournalHTTPFixture(t, cfg, engine, true, func(handler http.Handler) *httptest.Server {
+		app := handler.(*Server)
+		app.volumes = &volumeAPI{}
+		app.spawnKeys = &spawnCapabilityKeys{current: sha256.Sum256([]byte("fixture seed"))}
+		app.cfg.TCPDomain, app.cfg.TCPPublicPort = "tcp-gateway.example", 6443
+		app.handler = app.routes()
+		return httptest.NewServer(handler)
+	})
+	id := f.create(http.StatusCreated)["sandboxID"].(string)
+	running := f.create(http.StatusCreated)["sandboxID"].(string)
+	engine.mu.Lock()
+	engine.exits = map[string]worker.UnexpectedExitObservation{
+		id: {Reason: "oom_killed", Exited: true, OOMKilled: true, Signal: 9, ObservedAt: time.Now().UTC()},
+	}
+	engine.mu.Unlock()
+
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		i, err := f.app.owned(t.Context(), id)
+		if i.State == "failed" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("exit did not settle: state=%q err=%v", i.State, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	v2, legacy, v1 := "/v2/sandboxes/"+id, "/sandboxes/"+id, "/v1/sandboxes/"+id
+	details := f.request(f.public, "GET", v2, "", nil, http.StatusOK)
+	exit, _ := details["exit"].(map[string]any)
+	if details["state"] != "failed" || details["errorCode"] != "oom_killed" || details["envdAccessToken"] != nil ||
+		details["failureReason"] == nil || details["failureReason"] == "" || exit["oomKilled"] != true || exit["signal"] != float64(9) {
+		t.Fatalf("invalid terminal details: %v", details)
+	}
+	f.request(f.public, "GET", legacy, "", nil, http.StatusNotFound)
+	for _, list := range []string{"/v2/sandboxes", "/sandboxes"} {
+		for _, tc := range []struct {
+			query string
+			ids   []string
+			total string
+		}{
+			{"", []string{running}, "1"},
+			{"?includeTerminal=false", []string{running}, "1"},
+			{"?state=failed", []string{id}, ""},
+			{"?state=running,failed", []string{running, id}, "1"},
+			{"?state=running&includeTerminal=true", []string{running, id}, "1"},
+			{"?includeTerminal=true", []string{running, id}, "1"},
+			{"?state=failed&includeTerminal=false", []string{id}, ""},
+		} {
+			resp, raw := doE2BReq(t, f.server, f.key, "GET", list+tc.query, "")
+			var rows []map[string]any
+			if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &rows) != nil || len(rows) != len(tc.ids) ||
+				resp.Header.Get("X-Total-Running") != tc.total {
+				t.Fatalf("GET %s%s: status=%d headers=%v body=%s", list, tc.query, resp.StatusCode, resp.Header, raw)
+			}
+			for j, row := range rows {
+				if row["sandboxID"] != tc.ids[j] || tc.ids[j] == id && !reflect.DeepEqual(row, details) {
+					t.Fatalf("GET %s%s: unexpected row %v", list, tc.query, row)
+				}
+			}
+		}
+		for _, query := range []string{"?includeTerminal=1", "?includeTerminal=", "?includeTerminal=true&includeTerminal=false",
+			"?state=queued,failed", "?state=starting&includeTerminal=true"} {
+			f.request(f.public, "GET", list+query, "", nil, http.StatusBadRequest)
+		}
+	}
+
+	// A source failure must be classified even when no fork can be admitted.
+	node := f.app.router.nodes()[0]
+	if err := f.app.router.observe(node.info.Heartbeat, NodeCondition{Type: NodeConditionMemoryPressure, Status: ConditionTrue}); err != nil {
+		t.Fatal(err)
+	}
+	if f.app.router.admits(node) {
+		t.Fatal("capacity guard fixture did not exclude the source node")
+	}
+	for _, tc := range []struct{ method, path, body string }{
+		{"POST", v2 + "/connect", `{"timeout":20}`},
+		{"POST", legacy + "/pause", `{}`},
+		{"POST", legacy + "/timeout", `{"timeout":20}`},
+		{"PUT", legacy + "/network", `{}`},
+		{"POST", legacy + "/fork", `{}`},
+		{"POST", legacy + "/snapshots", `{}`},
+		{"GET", legacy + "/metrics", ""},
+		{"POST", v1 + "/resume", `{"operationID":"resume"}`},
+		{"POST", v1 + "/suspend", `{"level":"resident","operationID":"suspend"}`},
+		{"POST", v1 + "/snapshots", ""},
+		{"POST", v1 + "/storage/refresh", ""},
+		{"POST", v2 + "/ports/8080/token", ""},
+		{"POST", v2 + "/tcp-endpoint", `{"port":8080}`},
+		{"POST", v2 + "/spawn-capability", spawnTestOptions},
+		{"GET", v2 + "/volumes", ""},
+		{"POST", v2 + "/volumes/attach", `{"volumeID":"work"}`},
+		{"POST", v2 + "/volumes/detach", `{"volumeID":"work"}`},
+		{"POST", v2 + "/checkpoints/step", `{"step":"before"}`},
+		{"GET", v2 + "/checkpoints/steps", ""},
+		{"POST", v2 + "/rewind", `{"step":"before"}`},
+		{"POST", v2 + "/checkpoints/step/fork", `{"step":"before","count":1}`},
+	} {
+		problem := f.request(f.public, tc.method, tc.path, tc.body, map[string]string{"Content-Type": "application/json"}, http.StatusGone)
+		if problem["code"] != float64(http.StatusGone) || problem["error_code"] != "sandbox_oom_killed" ||
+			problem["message"] == nil || problem["message"] == "" || problem["hint"] == nil || problem["hint"] == "" || problem["envdAccessToken"] != nil {
+			t.Fatalf("%s %s: invalid terminal refusal %v", tc.method, tc.path, problem)
+		}
+	}
+	metrics := f.request(f.public, "GET", "/sandboxes/metrics?sandbox_ids="+id, "", nil, http.StatusOK)
+	if metrics == nil || len(metrics) != 0 {
+		t.Fatalf("failed sandbox was not skipped by batch metrics: %v", metrics)
+	}
+
+	batch := fmt.Sprintf(`{"items":[{"op":"delete","sandboxID":%q}]}`, id)
+	resp, raw := doE2BReq(t, f.server, f.key, "POST", "/v2/sandboxes/batch", batch)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("batch delete: %d %s", resp.StatusCode, raw)
+	}
+	rewindAPITestJSON(t, string(raw), fmt.Sprintf(`{"results":[
+		{"index":0,"op":"delete","status":204,"sandboxID":%q}
+	],"succeeded":1,"failed":0}`, id))
+	f.request(f.public, "DELETE", v2, "", nil, http.StatusNoContent)
+	f.request(f.public, "GET", v2, "", nil, http.StatusNotFound)
+	f.request(f.public, "POST", v2+"/connect", "", nil, http.StatusNotFound)
+	f.request(f.public, "POST", legacy+"/fork", "", nil, http.StatusNotFound)
+	if rows := suspensionList(t, f, "?state=failed"); len(rows) != 0 {
+		t.Fatalf("dismissed failure remained in the catalog: %v", rows)
+	}
+	logs := f.request(f.public, "GET", v2+"/logs", "", nil, http.StatusOK)
+	if !reflect.DeepEqual(logs["exit"], details["exit"]) {
+		t.Fatalf("dismissal erased exit evidence: %v", logs)
+	}
 }
 
 func TestREDReportsEmbeddedUnexpectedExitsOnce(t *testing.T) {

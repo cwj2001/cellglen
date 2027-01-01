@@ -11,16 +11,171 @@ import (
 	"slices"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/diagnostics"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 const (
+	terminalFailureKey = "terminalFailure:"
 	exitSummaryKey     = "exitSummary:"
 	exitSummaryBytes   = 4096
 	exitSummaryLines   = 32
 	exitSummaryLimit   = 512
 	exitSummaryTimeout = 2 * time.Second
 )
+
+// Unlike the bounded, best-effort serial log cache below, this record commits
+// with removal. Only the binding phase determines whether it is public.
+type persistedTerminalFailure struct {
+	Format        int          `json:"format"`
+	PayloadSHA256 string       `json:"payloadSHA256,omitempty"`
+	ErrorCode     string       `json:"errorCode"`
+	Exit          *core.VMExit `json:"exit,omitempty"`
+}
+
+func writeTerminalFailureTx(tx *sql.Tx, sid string, payloadRaw []byte, obs *worker.UnexpectedExitObservation, logs *diagnostics.SandboxLogs) error {
+	if len(payloadRaw) == 0 {
+		return errors.New("missing terminal failure binding payload")
+	}
+	if logs == nil || logs.Exit == nil {
+		// Apply the same wait-status normalization as native teardown, including
+		// process_missing -> stopped when there is no observed wait status.
+		_, logs = worker.WithTerminalLogCapture(context.Background(), sid, obs)
+	}
+	if logs.Exit == nil || !logs.Exit.Valid() {
+		return errors.New("invalid terminal exit evidence")
+	}
+	rec := persistedTerminalFailure{Format: 1, PayloadSHA256: digestPayload(payloadRaw), ErrorCode: "unexpected_exit", Exit: logs.Exit}
+	if obs.OOMKilled || logs.Exit.OOMKilled {
+		rec.ErrorCode = "oom_killed"
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec("INSERT OR REPLACE INTO authority(key,value) VALUES(?,?)", terminalFailureKey+sid, raw)
+	return err
+}
+
+func decodeTerminalFailure(raw []byte, payloadSHA256 string) *persistedTerminalFailure {
+	var rec persistedTerminalFailure
+	if len(raw) == 0 || len(raw) > exitSummaryBytes || strictPersisted(raw, &rec) != nil ||
+		rec.Format != 1 || rec.PayloadSHA256 == "" || rec.PayloadSHA256 != payloadSHA256 ||
+		rec.ErrorCode != "oom_killed" && rec.ErrorCode != "unexpected_exit" ||
+		rec.Exit == nil || !rec.Exit.Valid() || !validExitTime(rec.Exit.Timestamp) {
+		return nil
+	}
+	return &rec
+}
+
+type failureReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// Use the caller's transaction/snapshot. Cache-only consumers do not retain
+// the original bytes, so fetch them together with the evidence on a hit.
+func readTerminalFailure(ctx context.Context, db failureReader, id string, payloadRaw []byte) (*persistedTerminalFailure, error) {
+	var raw []byte
+	var err error
+	if payloadRaw == nil {
+		err = db.QueryRowContext(ctx, `SELECT `+boundedExitSummary+`, b.payload FROM authority
+			JOIN bindings b ON b.id=? AND b.kind='instance' AND b.phase IN ('removed','cancelled')
+			WHERE key=?`, exitSummaryBytes, id, terminalFailureKey+id).Scan(&raw, &payloadRaw)
+	} else {
+		err = db.QueryRowContext(ctx, `SELECT `+boundedExitSummary+` FROM authority WHERE key=?`,
+			exitSummaryBytes, terminalFailureKey+id).Scan(&raw)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return decodeTerminalFailure(raw, digestPayload(payloadRaw)), nil
+}
+
+func (a *Agent) terminalFailureLocked(ctx context.Context, i core.Instance, payloadRaw []byte) response {
+	rec, err := readTerminalFailure(ctx, a.journal.reader(), i.ID, payloadRaw)
+	if err != nil {
+		return pending()
+	}
+	if rec == nil {
+		return refused("not_found")
+	}
+	i.State, i.AccessToken, i.ErrorCode, i.Exit = "failed", "", rec.ErrorCode, rec.Exit
+	d := instanceWire(i)
+	return response{Code: rec.ErrorCode, Instance: &d}
+}
+
+// Only failed creates can be visible before cleanup has completed. A normal
+// delete or expiry has no failure record and keeps its existing not-found path.
+func (a *Agent) terminalFailureRefusalCode(ctx context.Context, db failureReader, id, phase string, i core.Instance, payloadRaw []byte) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	if i.State == "queued" && (phase == "removed" || phase == "cancelling" || phase == "removing") {
+		code, err := asyncFailureCode(ctx, db, id)
+		if err != nil || code == "" {
+			return "", false, err
+		}
+		return "sandbox_failed", true, nil
+	}
+	if phase != "removed" {
+		return "", false, nil
+	}
+	rec, err := readTerminalFailure(ctx, db, id, payloadRaw)
+	if err != nil || rec == nil {
+		return "", false, err
+	}
+	if rec.ErrorCode == "oom_killed" {
+		return "sandbox_oom_killed", true, nil
+	}
+	return "sandbox_failed", true, nil
+}
+
+// The caller pins the execution before releasing mu or the removal reservation.
+// Never wait for the batched writer under mu. GC can retire and reuse id here.
+func (a *Agent) dismissTerminalFailure(ctx context.Context, id, expectedPayloadSHA256 string) error {
+	if expectedPayloadSHA256 == "" {
+		return nil
+	}
+	return a.journal.batcher.Do(ctx, a.journal.db, func(tx *sql.Tx) error {
+		var phase string
+		var payload []byte
+		err := tx.QueryRowContext(ctx, `SELECT phase,payload FROM bindings WHERE id=? AND kind='instance'`, id).Scan(&phase, &payload)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil || phase != "removed" || digestPayload(payload) != expectedPayloadSHA256 {
+			return err
+		}
+		var i struct{ State string }
+		if err := json.Unmarshal(payload, &i); err != nil {
+			return err
+		}
+		if i.State != "queued" {
+			rec, err := readTerminalFailure(ctx, tx, id, payload)
+			if err != nil || rec == nil {
+				return err
+			}
+		}
+		// Historical payloads can have either TEXT or BLOB storage class.
+		result, err := tx.ExecContext(ctx, `UPDATE bindings SET phase='cancelled'
+			WHERE id=? AND kind='instance' AND phase='removed' AND CAST(payload AS BLOB)=CAST(? AS BLOB)`, id, payload)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return errors.New("terminal failure dismissal did not update the pinned binding")
+		}
+		return nil
+	})
+}
 
 type persistedExitSummary struct {
 	Format             int                 `json:"format"`

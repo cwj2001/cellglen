@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -96,6 +97,56 @@ func acceptedSandbox(t *testing.T, w *httptest.ResponseRecorder) string {
 	return got.SandboxID
 }
 
+type failedStartupCleanupEngine struct {
+	*controllerStateEngine
+	removing, release chan struct{}
+}
+
+func (e *failedStartupCleanupEngine) Provision(context.Context, core.Instance, core.Storage) (core.LifecycleResult, error) {
+	return core.LifecycleResult{}, errors.New("startup needs native cleanup")
+}
+
+func (e *failedStartupCleanupEngine) Remove(ctx context.Context, i core.Instance) error {
+	close(e.removing)
+	select {
+	case <-e.release:
+		return e.controllerStateEngine.Remove(ctx, i)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestConnectAndExecObserveFailureDuringStartupCleanup(t *testing.T) {
+	cfg, state := newJournalHTTPNode(t, "test", 10)
+	cfg.PortMin, cfg.PortMax = 41000, 41000
+	engine := &failedStartupCleanupEngine{state, make(chan struct{}), make(chan struct{})}
+	f := newJournalHTTPFixture(t, cfg, engine, true, httptest.NewServer)
+	defer close(engine.release)
+	accepted := submitAsync(f, "/v2/sandboxes", "respond-async", "", `{}`)
+	id := acceptedSandbox(t, accepted)
+	var descriptor struct{ EnvdAccessToken string }
+	if err := json.Unmarshal(accepted.Body.Bytes(), &descriptor); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-engine.removing:
+	case <-time.After(3 * time.Second):
+		t.Fatal("failed startup did not start cleanup")
+	}
+	for _, path := range []string{"/v2/sandboxes/" + id + "/connect", "/exec"} {
+		headers := map[string]string{"Content-Type": "application/json"}
+		if path == "/exec" {
+			headers["E2b-Sandbox-Id"] = id
+			headers["E2b-Sandbox-Port"] = "49983"
+			headers["X-Access-Token"] = descriptor.EnvdAccessToken
+		}
+		problem := f.request(f.public, "POST", path, `{}`, headers, http.StatusGone)
+		if problem["error_code"] != "sandbox_failed" || problem["hint"] == nil || problem["envdAccessToken"] != nil {
+			t.Fatalf("%s: unexpected refusal %v", path, problem)
+		}
+	}
+}
+
 func TestAsyncCreateHTTPProgressAndConnect(t *testing.T) {
 	for _, tc := range []struct {
 		path, prefer, applied string
@@ -124,7 +175,8 @@ func TestAsyncCreateHTTPProgressAndConnect(t *testing.T) {
 			check := func(path, want string) {
 				t.Helper()
 				got := f.request(f.public, "GET", path+id, "", nil, 200)
-				if got["state"] != want || got["sandboxID"] != id || got["envdAccessToken"] != nil || (want == "failed" && got["errorCode"] != "execution_failed") {
+				if got["state"] != want || got["sandboxID"] != id || got["envdAccessToken"] != nil ||
+					(want == "failed" && (got["errorCode"] != "execution_failed" || got["failureReason"] == "" || got["failureReason"] == nil || got["exit"] != nil)) {
 					t.Fatalf("want %s: %v", want, got)
 				}
 			}
@@ -162,11 +214,18 @@ func TestAsyncCreateHTTPProgressAndConnect(t *testing.T) {
 			select {
 			case result := <-connected:
 				if tc.fail {
-					if result.Code != 502 {
+					var problem struct {
+						ErrorCode string `json:"error_code"`
+						Hint      string `json:"hint"`
+					}
+					if result.Code != http.StatusGone || json.Unmarshal(result.Body.Bytes(), &problem) != nil || problem.ErrorCode != "sandbox_failed" || problem.Hint == "" {
 						t.Fatalf("failed connect: %d %s", result.Code, result.Body)
 					}
 					check("/v2/sandboxes/", "failed")
 					check("/sandboxes/", "failed")
+					if rows := suspensionList(t, f, "?state=failed"); len(rows) != 1 || rows[0]["sandboxID"] != id || rows[0]["errorCode"] != "execution_failed" || rows[0]["exit"] != nil {
+						t.Fatalf("async failure missing from terminal catalog: %v", rows)
+					}
 				} else {
 					if result.Code != 200 || !strings.Contains(result.Body.String(), id) || !strings.Contains(result.Body.String(), "envdAccessToken") {
 						t.Fatalf("connect: %d %s", result.Code, result.Body)
@@ -523,6 +582,136 @@ func coldAsyncController(f *controllerHTTPFixture) *controllerHTTPFixture {
 	}}
 	peer.handler = peer.routes()
 	return &controllerHTTPFixture{app: peer, key: f.key}
+}
+
+type asyncFailureReplayProbe struct {
+	nodeagent.Service
+	creates, removes atomic.Int32
+}
+
+func (p *asyncFailureReplayProbe) Create(ctx context.Context, q nodeagent.CreateRequest) (core.Instance, error) {
+	p.creates.Add(1)
+	return p.Service.Create(ctx, q)
+}
+
+func (p *asyncFailureReplayProbe) RestoreSandbox(ctx context.Context, id string, q nodeagent.CreateRequest) (core.Instance, error) {
+	p.creates.Add(1)
+	return p.Service.RestoreSandbox(ctx, id, q)
+}
+
+func (p *asyncFailureReplayProbe) Remove(ctx context.Context, id string) error {
+	p.removes.Add(1)
+	return p.Service.Remove(ctx, id)
+}
+
+func TestColdAsyncCreateReplayAfterUnexpectedExit(t *testing.T) {
+	for _, tc := range []struct {
+		raw, public string
+		snapshot    bool
+	}{
+		{"oom_killed", "sandbox_oom_killed", false},
+		{"unexpected_exit", "sandbox_failed", false},
+		{"oom_killed", "sandbox_oom_killed", true},
+		{"unexpected_exit", "sandbox_failed", true},
+	} {
+		name := tc.raw
+		if tc.snapshot {
+			name = "snapshot_" + name
+		}
+		t.Run(name, func(t *testing.T) {
+			cfg, state := newJournalHTTPNode(t, "test", 5)
+			cfg.MaxInstances, cfg.PortMin, cfg.PortMax = 3, 41000, 41002
+			cfg.UnexpectedExitSweepSeconds = 1
+			engine := &diagnosticExitEngine{controllerStateEngine: state}
+			f := newJournalHTTPFixture(t, cfg, engine, true, httptest.NewServer)
+			body := `{}`
+			if tc.snapshot {
+				source := requireKeyedCreate(t, submitAsync(f, "/sandboxes", "", "", body))
+				snap, err := f.app.router.nodes()[0].service.Capture(t.Context(), source, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				body = fmt.Sprintf(`{"templateID":%q}`, snap.ID)
+			}
+			post := func(controller *controllerHTTPFixture) *httptest.ResponseRecorder {
+				return submitAsync(controller, "/v2/sandboxes", "respond-async", "guest-exit", body)
+			}
+			first := post(f)
+			id := acceptedSandbox(t, first)
+			waitHTTPAutoPause(t, f, id, "running")
+
+			// A controller without a cached receipt can still replay a live guest.
+			live := post(coldAsyncController(f))
+			var running struct{ SandboxID, State string }
+			if live.Code != http.StatusAccepted || json.Unmarshal(live.Body.Bytes(), &running) != nil ||
+				running.SandboxID != id || running.State != "running" {
+				t.Fatalf("cold replay of live guest: %d %s", live.Code, live.Body)
+			}
+
+			engine.mu.Lock()
+			engine.exits = map[string]worker.UnexpectedExitObservation{
+				id: {Reason: tc.raw, Exited: true, OOMKilled: tc.raw == "oom_killed", Signal: 9, ObservedAt: time.Now().UTC()},
+			}
+			engine.mu.Unlock()
+			deadline := time.Now().Add(4 * time.Second)
+			for {
+				i, err := f.app.owned(t.Context(), id)
+				if i.State == "failed" {
+					var remote *nodeagent.Error
+					if !errors.As(err, &remote) || remote.Code != tc.raw || i.ErrorCode != tc.raw {
+						t.Fatalf("wrong terminal projection: state=%s cause=%s err=%v", i.State, i.ErrorCode, err)
+					}
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("exit did not settle: state=%q err=%v", i.State, err)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			node := f.app.router.nodes()[0]
+			probe := &asyncFailureReplayProbe{Service: node.service}
+			node.service = probe
+			cold := coldAsyncController(f)
+			replay := post(cold)
+			var problem struct {
+				Code      int
+				ErrorCode string `json:"error_code"`
+				Message   string
+				Hint      string
+			}
+			if replay.Code != http.StatusGone || replay.Header().Get("Content-Type") != "application/json" ||
+				replay.Header().Get("Cache-Control") != "no-store" || replay.Header().Get("Retry-After") != "" ||
+				json.Unmarshal(replay.Body.Bytes(), &problem) != nil || problem.Code != http.StatusGone ||
+				problem.ErrorCode != tc.public || problem.Hint == "" || problem.Message == "" ||
+				strings.Contains(replay.Body.String(), "outcome unknown") || strings.Contains(replay.Body.String(), "envdAccessToken") {
+				t.Fatalf("cold replay of failed guest: %d %s", replay.Code, replay.Body)
+			}
+			if again := post(cold); again.Code != http.StatusGone || again.Body.String() != replay.Body.String() {
+				t.Fatalf("settled failure replay changed: %d %s", again.Code, again.Body)
+			}
+			if warm := post(f); warm.Code != http.StatusAccepted || warm.Body.String() != first.Body.String() {
+				t.Fatalf("historical acceptance changed: %d %s", warm.Code, warm.Body)
+			}
+			if creates, removes := probe.creates.Load(), probe.removes.Load(); creates != 1 || removes != 0 {
+				t.Fatalf("failed replay dispatched %d creates and %d removals", creates, removes)
+			}
+		})
+	}
+}
+
+func TestAsyncCreateRawExitErrorWithoutFailedInstanceIsUncertain(t *testing.T) {
+	for _, code := range []string{"oom_killed", "unexpected_exit"} {
+		t.Run(code, func(t *testing.T) {
+			app, service := keyedCreateServer(t)
+			app.router.nodes()[0].service = &failingKeyedNode{Service: service, failure: &nodeagent.Error{Code: code}}
+			f := &controllerHTTPFixture{app: app, key: "test-key"}
+			w := submitAsync(f, "/v2/sandboxes", "respond-async", "unknown", `{}`)
+			if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "outcome unknown") {
+				t.Fatalf("raw error without an instance: %d %s", w.Code, w.Body)
+			}
+		})
+	}
 }
 
 type disconnectReplayNode struct {

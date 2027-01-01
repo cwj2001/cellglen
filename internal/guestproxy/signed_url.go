@@ -81,7 +81,7 @@ func (a SignedFileAuth) checkExpiration(now time.Time) *Error {
 		return invalidCredentials()
 	}
 	if now.Unix() >= sec {
-		return &Error{http.StatusUnauthorized, "signed URL expired"}
+		return &Error{Status: http.StatusUnauthorized, Message: "signed URL expired"}
 	}
 	return nil
 }
@@ -110,7 +110,7 @@ func ParseSignedFileQuery(method, rawQuery string, now time.Time) (SignedFileAut
 		return SignedFileAuth{}, invalidCredentials()
 	}
 	if !validSignedFilePath(auth.Path) {
-		return SignedFileAuth{}, &Error{http.StatusBadRequest, "invalid file path"}
+		return SignedFileAuth{}, &Error{Status: http.StatusBadRequest, Message: "invalid file path"}
 	}
 	if problem := auth.checkExpiration(now); problem != nil {
 		return SignedFileAuth{}, problem

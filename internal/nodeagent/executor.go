@@ -249,10 +249,33 @@ func (a *Agent) clearActiveLocked(sid, related string, restore bool) {
 // Exact replays of a committed removal join its outcome. A different operation
 // on an active binding still needs the durable cancellation path.
 type removalWait struct {
-	done   chan struct{}
-	result response
+	done          chan struct{}
+	result        response
+	payloadSHA256 string // Pinned by the leader before publishing success.
 	// An emergency removal may not yet have a durable intent to authenticate replays.
 	digest string
+}
+
+// Return with mu released. An already-terminal lookup supplies its binding;
+// a completed operation replay must pin the same execution before unlocking.
+func (a *Agent) dismissReplayLocked(ctx context.Context, id string, payload []byte, out response) response {
+	if payload == nil {
+		err := a.journal.reader().QueryRowContext(ctx, `SELECT payload FROM bindings
+			WHERE id=? AND kind='instance' AND phase='removed'`, id).Scan(&payload)
+		if err != nil {
+			a.mu.Unlock()
+			if errors.Is(err, sql.ErrNoRows) {
+				return out
+			}
+			return pending()
+		}
+	}
+	expected := digestPayload(payload)
+	a.mu.Unlock()
+	if err := a.dismissTerminalFailure(ctx, id, expected); err != nil {
+		return pending()
+	}
+	return out
 }
 
 func (a *Agent) observeOperation(op observability.Operation, start time.Time, out *response) {
@@ -275,7 +298,11 @@ func WithForkEventSink(ctx context.Context, sink *observability.AsyncEventSink) 
 	return context.WithValue(ctx, forkEventSinkKey{}, sink)
 }
 
-func (a *Agent) execute(ctx context.Context, q command) (out response) {
+func (a *Agent) execute(ctx context.Context, q command) response {
+	return a.executeCommand(ctx, q, executionOptions{})
+}
+
+func (a *Agent) executeCommand(ctx context.Context, q command, opts executionOptions) (out response) {
 	// Expiry work starts its timer only after rechecking the deadline.
 	if !q.expiry {
 		switch q.Operation {
@@ -294,7 +321,7 @@ func (a *Agent) execute(ctx context.Context, q command) (out response) {
 			defer a.observeOperation(observability.OpDelete, time.Now(), &out)
 		}
 	}
-	return a.executeWithOptions(ctx, q, executionOptions{})
+	return a.executeWithOptions(ctx, q, opts)
 }
 
 // Check after resolving inherited storage. A nested mount could hide an
@@ -320,6 +347,7 @@ func (req *CreateRequest) sharedMountPathsAvailable() bool {
 
 // Process-local inputs are never part of the wire command or intent digest.
 type executionOptions struct {
+	userRemove    bool
 	step          *stepRestore
 	exitInspector worker.UnexpectedExitInspector
 	exitRetry     *worker.UnexpectedExitObservation
@@ -658,10 +686,31 @@ recheckAdmission:
 				d := a.descriptorInstance(out.Instance.core())
 				out.Instance = &d
 			}
+			if opts.userRemove && q.Operation == "remove" && !out.Pending && out.Code == "execution_failed" {
+				// v0.9.7 reboot recovery also failed the cleanup operation of
+				// an interrupted async start. Trust only its settled binding;
+				// preserve the historical result for internal replays.
+				i, phase, payload, err := a.journal.instanceWithPayload(ctx, q.ID)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					a.mu.Unlock()
+					return pending()
+				}
+				if i.ID == q.ID && i.State == "queued" {
+					switch phase {
+					case "removed":
+						return a.dismissReplayLocked(ctx, q.ID, payload, response{})
+					case "cancelled":
+						a.mu.Unlock()
+						return response{} // Already dismissed.
+					}
+				}
+			}
 			if out.Code == "" && !out.Pending {
 				if q.Operation == "remove" {
 					a.releaseAdmission(q.ID, "instance")
-
+					if opts.userRemove {
+						return a.dismissReplayLocked(ctx, q.ID, nil, out)
+					}
 				}
 				if q.Operation == "removeSnapshot" {
 					a.releaseAdmission(q.ID, "snapshot")
@@ -709,6 +758,11 @@ recheckAdmission:
 			a.mu.Unlock()
 			select {
 			case <-wait.done:
+				if opts.userRemove && wait.result.Code == "" && !wait.result.Pending {
+					if err := a.dismissTerminalFailure(ctx, q.ID, wait.payloadSHA256); err != nil {
+						return pending()
+					}
+				}
 				return wait.result
 			case <-ctx.Done():
 				return pending()
@@ -1214,9 +1268,19 @@ recheckAdmission:
 			return refused("volumes_unavailable")
 		}
 		if step != nil {
-			current, err := a.rewindInstanceLocked(source.ID, false)
-			if err != nil || !sameInstanceIdentity(current, source) {
+			current, err := a.rewindInstanceLocked(ctx, source.ID, false)
+			same := sameInstanceIdentity(current, source)
+			if err != nil || !same {
 				a.mu.Unlock()
+				var failure *Error
+				if same && errors.As(err, &failure) {
+					if failure.Pending {
+						return pending()
+					}
+					if errors.Is(err, ErrFailed) {
+						return refused(failure.Code)
+					}
+				}
 				return refused("snapshot_binding_mismatch")
 			}
 			if a.hasVolumesAttached(source.ID) {
@@ -1331,7 +1395,8 @@ recheckAdmission:
 		q, encodedCommand, dg = admissionCommand, admissionPayload, admissionDigest
 	case "capture", "refresh", "remove":
 		var err error
-		i, phase, err = a.journal.instanceContext(ctx, q.ID)
+		var payload []byte
+		i, phase, payload, err = a.journal.instanceWithPayload(ctx, q.ID)
 		if opts.exitInspector != nil && (err != nil || phase != "ready" && phase != "paused") {
 			a.mu.Unlock()
 			return response{}
@@ -1363,11 +1428,28 @@ recheckAdmission:
 			defer a.observeOperation(observability.OpDelete, time.Now(), &result)
 			break
 		}
-		if q.Operation == "remove" && (phase == "removed" || phase == "cancelled") {
+		if q.Operation == "remove" && bindingTerminal(phase) {
 			a.releaseAdmission(i.ID, "instance")
-
+			if opts.userRemove && phase == "removed" {
+				return a.dismissReplayLocked(ctx, i.ID, payload, response{})
+			}
 			a.mu.Unlock()
 			return response{}
+		}
+		if q.Operation != "remove" {
+			code, failed, err := a.terminalFailureRefusalCode(ctx, a.journal.reader(), i.ID, phase, i, payload)
+			if err != nil {
+				a.mu.Unlock()
+				return pending()
+			}
+			if failed {
+				a.mu.Unlock()
+				return refused(code)
+			}
+			if bindingTerminal(phase) {
+				a.mu.Unlock()
+				return refused("not_found")
+			}
 		}
 		if q.Operation == "remove" && q.expiry {
 			if !a.instanceExpired(i) || i.AutoPause && phase == "ready" {
@@ -1741,6 +1823,7 @@ recheckAdmission:
 	op := admittedOperation{
 		storage: storage, imported: imported, importedPhase: importedPhase, credentials: validatedDynamicCreds,
 		related: related, phase: phase, accepted: accepted, demand: demand, unexpectedExit: unexpectedExit, wasCustodyUnknown: wasCustodyUnknown,
+		userRemove: opts.userRemove,
 	}
 	if removing && worker.IsStorageFullError(commitErr) {
 		op.unjournaledExit = unexpectedExit != nil && !exitPersisted
@@ -1849,6 +1932,7 @@ type admittedOperation struct {
 	related, phase    string
 	accepted          response
 	unexpectedExit    *worker.UnexpectedExitObservation
+	userRemove        bool
 	unjournaledExit   bool
 	wasCustodyUnknown bool
 	// Only a storage-full admission failure can postpone the durable removal
@@ -2283,6 +2367,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		bindingPayload, _ = json.Marshal(finishedSnapshot)
 	}
 	validatedLifetime := false
+	var removalPayload []byte
 	finalize := func(tx *sql.Tx) error {
 		if op.writeRemovalAdmission != nil {
 			if err := op.writeRemovalAdmission(tx); err != nil {
@@ -2291,7 +2376,12 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		}
 		var dbErr error
 		var currentPhase string
-		if dbErr = tx.QueryRow("SELECT phase FROM bindings WHERE id=?", sid).Scan(&currentPhase); dbErr != nil {
+		if q.Operation == "remove" && err == nil {
+			dbErr = tx.QueryRow("SELECT phase,payload FROM bindings WHERE id=? AND kind='instance'", sid).Scan(&currentPhase, &removalPayload)
+		} else {
+			dbErr = tx.QueryRow("SELECT phase FROM bindings WHERE id=?", sid).Scan(&currentPhase)
+		}
+		if dbErr != nil {
 			return dbErr
 		}
 		cancelled := currentPhase == "cancelling"
@@ -2426,8 +2516,11 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		case removing:
 			if err == nil {
 				terminal := "removed"
+				if op.userRemove && (op.unexpectedExit != nil || i.State == "queued") {
+					terminal = "cancelled"
+				}
 				if op.wasCustodyUnknown {
-					dbErr = settleFencedRemoval(tx, i)
+					dbErr = settleFencedRemoval(tx, i, terminal)
 				} else if i.State == "queued" {
 					userCancelled, readErr := startupCancelled(tx, sid)
 					if readErr != nil {
@@ -2448,6 +2541,9 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 					_, dbErr = tx.Exec("DELETE FROM deadlines WHERE id=?", sid)
 				}
 				if dbErr == nil && op.unexpectedExit != nil {
+					if err := writeTerminalFailureTx(tx, sid, removalPayload, op.unexpectedExit, terminalLogs); err != nil {
+						return err
+					}
 					_, dbErr = tx.Exec("DELETE FROM authority WHERE key=?", unexpectedExitKey+sid)
 				}
 				if dbErr == nil && q.Operation == "removeSnapshot" && imported != nil {
@@ -2568,6 +2664,8 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			wait.result = out
 			if finalErr != nil {
 				wait.result = accepted
+			} else if removalPayload != nil {
+				wait.payloadSHA256 = digestPayload(removalPayload)
 			}
 			defer close(wait.done)
 		}

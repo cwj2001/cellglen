@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/worker"
@@ -79,6 +80,10 @@ func (api *RewindAPI) rewindAuthorize(w http.ResponseWriter, r *http.Request) (n
 		return nodeagent.SandboxIdentity{}, false
 	}
 	id, err := api.auth.AuthorizeSandbox(r, sandboxID)
+	if code := sandboxFailureCode(core.Instance{}, err); code != "" {
+		rejectSandboxFailure(w, code)
+		return nodeagent.SandboxIdentity{}, false
+	}
 	switch {
 	case errors.Is(err, ErrRewindUnauthorized):
 		reject(w, http.StatusUnauthorized, "authorization required")
@@ -112,6 +117,10 @@ func (api *RewindAPI) rewindDecode(w http.ResponseWriter, r *http.Request, body 
 const writableVolumesHint = "Flush guest writes, then use 'cellglen sandbox volume list SID' and 'cellglen sandbox volume detach SID VOLUME_ID' to detach each writable volume before retrying."
 
 func rewindReject(w http.ResponseWriter, err error) {
+	if code := sandboxFailureCode(core.Instance{}, err); code != "" {
+		rejectSandboxFailure(w, code)
+		return
+	}
 	switch {
 	case errors.Is(err, nodeagent.ErrForkRolledBack):
 		reject(w, http.StatusConflict, "step fork rolled back")

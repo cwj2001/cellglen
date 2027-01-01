@@ -944,7 +944,7 @@ type catalogResult struct {
 // Owners whose lease has expired receive a shorter probe budget so a dead or
 // hung node still listed in controller.json cannot stall every list call for
 // the full observation timeout.
-func (d *executionRouter) catalogWithStatus(ctx context.Context, startsOnly bool) (catalogResult, error) {
+func (d *executionRouter) catalogWithStatus(ctx context.Context, startsOnly, includeFailed bool) (catalogResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, observationTimeout)
 	defer cancel()
 	type catalogTarget struct {
@@ -993,7 +993,7 @@ func (d *executionRouter) catalogWithStatus(ctx context.Context, startsOnly bool
 						reqCtx, pageCancel = context.WithTimeout(ctx, offlineCatalogProbeTimeout)
 					}
 					var page nodeagent.InstancePage
-					page, err = n.service.Instances(reqCtx, nodeagent.CatalogRequest{Cursor: cursor, Limit: 1000, Drain: startsOnly})
+					page, err = n.service.Instances(reqCtx, nodeagent.CatalogRequest{Cursor: cursor, Limit: 1000, Drain: startsOnly, IncludeFailed: includeFailed})
 					if pageCancel != nil {
 						pageCancel()
 					}

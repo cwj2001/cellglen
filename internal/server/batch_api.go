@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/qos"
@@ -236,7 +237,12 @@ func serveBatch(w http.ResponseWriter, r *http.Request, management bool, execute
 						case "image_not_cached", "image_not_found", "image_import_in_progress", qosExceedsPolicy:
 							result.ErrorCode, result.Hint = failure.ErrorCode, failure.Hint
 							result.TemplateID, result.BuildID = failure.TemplateID, failure.BuildID
+						case "sandbox_oom_killed", "sandbox_failed":
+							result.ErrorCode, result.Hint = failure.ErrorCode, failure.Hint
 						}
+					} else if result.Status == http.StatusGone {
+						result.ErrorCode = sandboxFailureCode(core.Instance{}, err)
+						_, result.Hint = rejectionAdvice(http.StatusGone)
 					}
 				}
 			}
@@ -325,6 +331,8 @@ func batchStatus(err error) (int, string) {
 	switch {
 	case errors.As(err, &failure):
 		return failure.status, failure.Message
+	case errors.Is(err, nodeagent.ErrFailed):
+		return http.StatusGone, sandboxFailureMessage(sandboxFailureCode(core.Instance{}, err))
 	case errors.Is(err, ErrRewindUnauthorized):
 		return http.StatusUnauthorized, "authorization required"
 	case errors.Is(err, nodeagent.ErrInvalidStepName), errors.Is(err, nodeagent.ErrInvalidSandboxID):

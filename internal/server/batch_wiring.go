@@ -88,11 +88,12 @@ func (s *batchSandboxService) CreateSandbox(r *http.Request, spec BatchCreateSpe
 }
 
 func (s *batchSandboxService) DeleteSandbox(r *http.Request, id nodeagent.SandboxIdentity) error {
-	req := r.Clone(r.Context())
-	req.Method, req.URL.Path = http.MethodDelete, "/sandboxes/"+id.SandboxID
-	req.Body, req.ContentLength = http.NoBody, 0
-	req.SetPathValue("id", id.SandboxID)
-	_, err := batchOperation(s.gateway.kill, req, http.StatusNoContent)
+	if s.node.routeCtx != nil && s.node.routeCtx.Err() != nil {
+		return ErrRewindSandboxNotFound
+	}
+	_, err := batchOperation(func(w http.ResponseWriter, r *http.Request) {
+		s.gateway.deleteOnNode(w, r.Context(), s.node, id.SandboxID)
+	}, r, http.StatusNoContent)
 	return err
 }
 

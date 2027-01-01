@@ -62,13 +62,14 @@ class CellGlenClient:
         return Sandbox(self, SandboxInfo.from_dict(json_body(r)))
 
     def list(self, *, limit: int | None = None, next_token: str | None = None,
-              state: str | None = None, metadata: dict[str, str] | None = None,
-              template: str | None = None, order: str | None = None,
-              started_after: str | None = None) -> Page[SandboxInfo]:
+             state: str | None = None, metadata: dict[str, str] | None = None,
+             template: str | None = None, order: str | None = None,
+             started_after: str | None = None, include_terminal: bool = False) -> Page[SandboxInfo]:
         # The server unescapes each filter again after parsing the nested query.
         filters = urlencode([(quote_plus(k), quote_plus(v)) for k, v in metadata.items()]) if metadata else None
         params = _present(limit=limit, nextToken=next_token, state=state, metadata=filters,
-                          template=template, order=order, startedAfter=started_after)
+                          template=template, order=order, startedAfter=started_after,
+                          includeTerminal="true" if include_terminal else None)
         r = self._http.request("GET", "/v2/sandboxes", params=params)
         return sandbox_page(r)
 

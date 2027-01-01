@@ -262,6 +262,12 @@ func (c *Client) call(ctx context.Context, q command) (response, error) {
 	headers(r, c.cfg.NodeID, c.cfg.Incarnation, c.cfg.ClusterID, generation)
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set(headerPlacementHint, "1")
+	if q.Operation == "remove" && ctx.Value(dismissFailureKey{}) == true {
+		r.Header.Set(headerDismissFailure, "1")
+	}
+	if q.Operation == "instances" && q.Catalog != nil && q.Catalog.IncludeFailed {
+		r.Header.Set(headerIncludeFailed, "1")
+	}
 	r.Header.Set(headerTemplateLoadStatus, "1")
 	trace := phasetrace.FromContext(ctx)
 	if trace.RetainsBreakdown() {

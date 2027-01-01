@@ -342,6 +342,17 @@ func renderSandboxGetTable(out io.Writer, data any) (bool, error) {
 	if state := mapStr(m, "state"); state != "" {
 		fmt.Fprintf(tw, "State:\t%s\n", state)
 	}
+	if code := mapStr(m, "errorCode"); code != "" {
+		fmt.Fprintf(tw, "Error code:\t%s\n", code)
+	}
+	if reason := mapStr(m, "failureReason"); reason != "" {
+		fmt.Fprintf(tw, "Failure reason:\t%s\n", reason)
+	}
+	if exit, ok := m["exit"].(map[string]any); ok {
+		if raw, err := json.Marshal(exit); err == nil {
+			fmt.Fprintf(tw, "Exit:\t%s\n", raw)
+		}
+	}
 	if clientID := mapStr(m, "clientID"); clientID != "" {
 		fmt.Fprintf(tw, "Client:\t%s\n", clientID)
 	}

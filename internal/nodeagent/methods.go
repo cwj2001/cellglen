@@ -197,7 +197,17 @@ func (c *Client) ListSandboxVolumes(ctx context.Context, id string) ([]SandboxVo
 	return *r.Volumes, nil
 }
 
+type dismissFailureKey struct{}
+
+// WithInternalRemove marks controller cleanup that must not dismiss a failure.
+func WithInternalRemove(ctx context.Context) context.Context {
+	return context.WithValue(ctx, dismissFailureKey{}, false)
+}
+
 func (s *serviceMethods) Remove(ctx context.Context, id string) error {
+	if ctx.Value(dismissFailureKey{}) == nil {
+		ctx = context.WithValue(ctx, dismissFailureKey{}, true)
+	}
 	_, e := s.invoke(ctx, command{Operation: "remove", ID: id, Key: "remove:" + id})
 	return e
 }

@@ -5,6 +5,7 @@ from ._http import (
     BadRequestError,
     CellGlenError,
     ConflictError,
+    GoneError,
     HTTPError,
     NotFoundError,
     PendingOperation,
@@ -40,7 +41,7 @@ __version__ = "0.9.7"
 __all__ = [
     "AsyncCellGlenClient", "AsyncSandbox", "AuthenticationError", "BadRequestError",
     "BatchItemResult", "BatchResult", "CellGlenClient", "CellGlenError", "Checkpoint",
-    "ConflictError", "ExecResult", "ForkStepBranch", "ForkStepResult", "HTTPError", "NotFoundError",
+    "ConflictError", "ExecResult", "ForkStepBranch", "ForkStepResult", "GoneError", "HTTPError", "NotFoundError",
     "Page", "PendingOperation",
     "PolicyRevision", "PortToken", "ProtocolError", "RateLimitError", "RestorePlan", "Sandbox",
     "SandboxInfo", "Secret", "TemplateInfo", "TransportError", "UnavailableError", "UnsupportedError",

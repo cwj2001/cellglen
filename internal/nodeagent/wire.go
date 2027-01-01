@@ -32,7 +32,9 @@ const (
 	portTokenAuthCookie    = "cookie"
 	portTokenAuthBootstrap = "bootstrap"
 	// Older command clients reject unknown response fields.
-	headerPlacementHint = "X-CellGlen-Placement-Hint"
+	headerPlacementHint  = "X-CellGlen-Placement-Hint"
+	headerIncludeFailed  = "X-CellGlen-Include-Failed"
+	headerDismissFailure = "X-CellGlen-Dismiss-Failure"
 )
 
 type instanceDTO struct {
@@ -54,6 +56,9 @@ type instanceDTO struct {
 	EnvVars          map[string]string    `json:"envVars"`
 	Owner            core.ExecutionOwner  `json:"owner"`
 	State            string               `json:"state"`
+	// Only set on read projections, never on journal or witness inputs.
+	ErrorCode string       `json:"errorCode,omitempty"`
+	Exit      *core.VMExit `json:"exit,omitempty"`
 
 	AutoPause               bool             `json:"autoPause,omitempty"`
 	AutoPauseTimeoutSeconds int              `json:"autoPauseTimeoutSeconds,omitempty"`
@@ -62,10 +67,10 @@ type instanceDTO struct {
 }
 
 func instanceWire(i core.Instance) instanceDTO {
-	return instanceDTO{Placement: i.Placement, Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: i.Ports, AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt.UTC(), ExpiresAt: i.ExpiresAt.UTC(), AutoPause: i.AutoPause, AutoPauseTimeoutSeconds: i.AutoPauseTimeoutSeconds, DisableAutoResume: i.DisableAutoResume, Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State, QoS: i.QoS}
+	return instanceDTO{Placement: i.Placement, Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: i.Ports, AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt.UTC(), ExpiresAt: i.ExpiresAt.UTC(), AutoPause: i.AutoPause, AutoPauseTimeoutSeconds: i.AutoPauseTimeoutSeconds, DisableAutoResume: i.DisableAutoResume, Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State, QoS: i.QoS, ErrorCode: i.ErrorCode, Exit: i.Exit}
 }
 func (i instanceDTO) core() core.Instance {
-	return core.Instance{Placement: i.Placement, Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: slices.Clone(i.Ports), AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt, ExpiresAt: i.ExpiresAt, AutoPause: i.AutoPause, AutoPauseTimeoutSeconds: i.AutoPauseTimeoutSeconds, DisableAutoResume: i.DisableAutoResume, Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State, QoS: i.QoS}
+	return core.Instance{Placement: i.Placement, Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: slices.Clone(i.Ports), AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt, ExpiresAt: i.ExpiresAt, AutoPause: i.AutoPause, AutoPauseTimeoutSeconds: i.AutoPauseTimeoutSeconds, DisableAutoResume: i.DisableAutoResume, Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State, QoS: i.QoS, ErrorCode: i.ErrorCode, Exit: i.Exit}
 }
 
 // Only responses from the authenticated execution authority cross this seam.
@@ -362,6 +367,7 @@ func (e *Error) Is(target error) bool {
 		(target == worker.ErrRetiredCheckpointHooks && e.Code == "execution_failed" && e.StartupStage == "retired lifecycle hooks" && e.Cleaned && !e.Pending) ||
 		(target == worker.ErrStorageBusy && e.Code == "storage_busy") ||
 		(target == ErrNotFound && e.Code == "not_found") ||
+		(target == ErrFailed && (e.Code == "sandbox_oom_killed" || e.Code == "sandbox_failed")) ||
 		(target == ErrDenied && e.Code == "access_denied") ||
 		(target == ErrRewindVolumesAttached && e.Code == "writable_volumes_attached") ||
 		(target != nil && liveVolumeErrorTarget(e.Code) == target) ||
@@ -370,6 +376,7 @@ func (e *Error) Is(target error) bool {
 
 var ErrClosed = errors.New("execution agent closed")
 var ErrNotFound = errors.New("execution not found")
+var ErrFailed = errors.New("sandbox failed")
 var ErrDenied = errors.New("execution access denied")
 
 func remoteError(r response) error {

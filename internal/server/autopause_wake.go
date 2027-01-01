@@ -47,7 +47,7 @@ func (w wakeDataTarget) DataTarget(ctx context.Context, id, token string, guestP
 			}
 			return target, transport, err
 		}
-		if problem == nil || !(problem.Status == http.StatusConflict || problem.Status == http.StatusGone ||
+		if problem == nil || problem.IsTerminalFailure() || !(problem.Status == http.StatusConflict || problem.Status == http.StatusGone ||
 			problem.Status == http.StatusBadGateway && guestPort == core.EnvdPort) {
 			return target, transport, err
 		}
@@ -76,7 +76,7 @@ type tcpWakeTransport struct {
 
 func (t *tcpWakeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.transport.RoundTrip(req)
-	if err != nil || resp == nil || req.Body != nil && req.Body != http.NoBody ||
+	if err != nil || resp == nil || !guestproxy.IsTCPTunnelUpgrade(req) || req.Body != nil && req.Body != http.NoBody ||
 		resp.StatusCode != http.StatusConflict && resp.StatusCode != http.StatusGone {
 		return resp, err
 	}
@@ -88,12 +88,16 @@ func (t *tcpWakeTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		io.Copy(&body, io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
 	}
-	woke, err := t.wake.maybeWake(req.Context(), t.selected, false)
-	if err != nil {
-		return nil, err
-	}
-	if woke {
-		return t.transport.RoundTrip(req.Clone(req.Context()))
+	// Nothing can reach the guest before 101, so this body is the pinned
+	// relay's refusal. An ordinary suspension 410 remains wakeable.
+	if guestproxy.ParseTerminalRefusal(resp.StatusCode, body.Bytes()) == nil {
+		woke, err := t.wake.maybeWake(req.Context(), t.selected, false)
+		if err != nil {
+			return nil, err
+		}
+		if woke {
+			return t.transport.RoundTrip(req.Clone(req.Context()))
+		}
 	}
 	refusal := *resp
 	refusal.Body = io.NopCloser(&body)

@@ -62,14 +62,17 @@ func (s *sandboxGateway) e2bPause(w http.ResponseWriter, r *http.Request) {
 		s.instanceError(w, err)
 		return
 	}
+	current, err := node.service.Instance(r.Context(), id)
+	if s.rejectIfFailed(w, current, err) {
+		return
+	}
+	if err != nil {
+		s.instanceError(w, err)
+		return
+	}
 	service, ok := node.service.(nodeagent.SuspensionService)
 	if !ok {
 		s.instanceError(w, nodeagent.ErrConflict)
-		return
-	}
-	current, err := node.service.Instance(r.Context(), id)
-	if err != nil {
-		s.instanceError(w, err)
 		return
 	}
 	if current.State == "paused" || current.State == "hibernated" || current.State == "remote-hibernated" {
@@ -415,6 +418,10 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 	if release != nil {
 		release()
 	}
+	if command.Async && instance.State == "failed" {
+		s.rejectFailedCreate(w, keyedEntry(r.Context()), instance, err)
+		return
+	}
 	if err != nil {
 		if needsOrphanReclaim(r.Context(), err) {
 			s.reclaimOrphanedExecution(node, command.ID)
@@ -456,6 +463,14 @@ func (s *sandboxGateway) e2bFork(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	node, err := s.router.resolve(id)
+	if err != nil {
+		s.instanceError(w, err)
+		return
+	}
+	source, err := node.service.Instance(r.Context(), id)
+	if s.rejectIfFailed(w, source, err) {
+		return
+	}
 	if err != nil {
 		s.instanceError(w, err)
 		return
@@ -581,6 +596,9 @@ func (s *sandboxGateway) e2bMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	instance, err := node.service.Instance(r.Context(), id)
+	if s.rejectIfFailed(w, instance, err) {
+		return
+	}
 	if err != nil {
 		s.instanceError(w, err)
 		return

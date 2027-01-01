@@ -95,7 +95,7 @@ func (p *principalSpawn) owns(instance core.Instance) bool {
 func (s *sandboxGateway) checkSpawnChild(w http.ResponseWriter, r *http.Request, p *principalSpawn) bool {
 	id := r.PathValue("id")
 	child, err := s.owned(r.Context(), id)
-	if err != nil || child.ID != id || !p.owns(child) {
+	if child.ID != id || !p.owns(child) || err != nil && child.State != "failed" {
 		reject(w, http.StatusNotFound, "sandbox not found")
 		return false
 	}
@@ -171,6 +171,9 @@ func (s *sandboxGateway) mintSpawnCapability(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	parent, err := s.owned(r.Context(), r.PathValue("id"))
+	if s.rejectIfFailed(w, parent, err) {
+		return
+	}
 	if err != nil {
 		s.instanceError(w, err)
 		return

@@ -99,10 +99,18 @@ func (a *Agent) executeLifetime(ctx context.Context, q command) response {
 		if json.Unmarshal(payload, &i) != nil {
 			return pending()
 		}
-		if !bindingTerminal(phase) && phase != "cancelling" && phase != "removing" && !a.instanceExpired(i.core()) {
-			if i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation) {
-				return refused("owner_mismatch")
-			}
+		instance := i.core()
+		code, failed, err := a.terminalFailureRefusalCode(ctx, tx, q.ID, phase, instance, payload)
+		if err != nil {
+			return pending()
+		}
+		live := !bindingTerminal(phase) && phase != "cancelling" && phase != "removing" && !a.instanceExpired(instance)
+		if (failed || live) && (i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation)) {
+			return refused("owner_mismatch")
+		}
+		if failed {
+			out = refused(code)
+		} else if live {
 			if a.active[q.ID] || a.custodyUnknown[q.ID] || !stableSuspensionPhase(phase) {
 				return pending()
 			}

@@ -591,7 +591,7 @@ create/connect/resume are cached privately (0600) for 'exec', 'file', and 'tcp'.
 
 Subcommands:
   sandbox create    [--template ID] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--auto-pause]
-  sandbox list      [--state STATES] [--filter-template ID] [--limit N] [--order asc|desc] [--next-token TOKEN]
+  sandbox list      [--state STATES] [--include-terminal] [--filter-template ID] [--limit N] [--order asc|desc] [--next-token TOKEN]
   sandbox get       ID
   sandbox inspect   ID [--limit N] [--since RFC3339_OR_UNIX_SECONDS]
   sandbox shell     ID [--user USER] [--detach]
@@ -624,7 +624,7 @@ All sandbox subcommands (including protocol-level create-intent and receipts):
   sandbox create [--template ID] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--auto-pause] [--request-file FILE] [--receipt NEW_FILE]
   sandbox create-intent --request-file FILE [--receipt NEW_FILE]
   sandbox intent-get --request-file FILE | --descriptor DESCRIPTOR
-  sandbox list [--limit N] [--next-token TOKEN] [--order asc|desc] [--state STATES] [--filter-template ID]
+  sandbox list [--limit N] [--next-token TOKEN] [--order asc|desc] [--state STATES] [--include-terminal] [--filter-template ID]
   sandbox get ID
   sandbox inspect ID [--limit N] [--since RFC3339_OR_UNIX_SECONDS]
   sandbox shell ID [--handle FILE] [--user USER] [--detach]

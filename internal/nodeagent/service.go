@@ -236,9 +236,10 @@ func SanitizeHardware(h *core.NodeHardwareFingerprint) *core.NodeHardwareFingerp
 }
 
 type CatalogRequest struct {
-	Cursor string
-	Limit  int
-	Drain  bool `json:"drain,omitempty"` // Include transitional bindings, even without a live lease.
+	Cursor        string
+	Limit         int
+	Drain         bool `json:"drain,omitempty"` // Include transitional bindings, even without a live lease.
+	IncludeFailed bool `json:"-"`               // Negotiated by header, outside the strict command codec.
 }
 
 // InstancePage reports node-authoritative live instances and running count.

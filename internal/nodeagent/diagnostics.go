@@ -177,8 +177,12 @@ func (a *Agent) inspectSandboxLogs(ctx context.Context, q diagnostics.Query, n *
 		}); ok {
 			logs = source.TerminalSandboxLogs(id)
 		}
-		if logs.Exit == nil && len(logs.SerialTail) == 0 && n.Logs != nil {
-			logs = *n.Logs
+		if logs.Exit == nil && n.Logs != nil {
+			if len(logs.SerialTail) == 0 {
+				logs = *n.Logs
+			} else {
+				logs.Exit = n.Logs.Exit
+			}
 		}
 	} else if source, ok := a.engine.(interface {
 		SandboxLogs(context.Context, string) diagnostics.SandboxLogs
@@ -248,6 +252,18 @@ func (a *Agent) diagnosticSnapshot(ctx context.Context, q diagnostics.Query, n d
 				}
 				if s, ok := decodeExitSummary(raw); ok {
 					n.Logs = &diagnostics.SandboxLogs{SandboxID: sandbox.ID, Exit: s.Exit, SerialAt: s.SerialAt, SerialTail: s.SerialTail}
+				}
+				if n.Logs == nil || n.Logs.Exit == nil {
+					rec, err := readTerminalFailure(ctx, conn, sandbox.ID, nil)
+					if err != nil {
+						return refused("diagnostics_unavailable")
+					}
+					if rec != nil {
+						if n.Logs == nil {
+							n.Logs = &diagnostics.SandboxLogs{SandboxID: sandbox.ID}
+						}
+						n.Logs.Exit = rec.Exit
+					}
 				}
 			}
 			return response{Diagnostic: &n}

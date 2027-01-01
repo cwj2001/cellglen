@@ -225,12 +225,21 @@ func (a *Agent) reclaimBootBinding(ctx context.Context, i core.Instance, remover
 	}
 	defer tx.Rollback()
 	if remover != nil {
-		err = settleFencedRemoval(tx, i)
+		err = settleFencedRemoval(tx, i, "removed")
 	} else {
 		err = terminalBinding(tx, i.ID, "removed")
 	}
 	if err != nil {
 		return err
+	}
+	if exit != nil {
+		var payload []byte
+		if err := tx.QueryRowContext(ctx, "SELECT payload FROM bindings WHERE id=? AND kind='instance'", i.ID).Scan(&payload); err != nil {
+			return err
+		}
+		if err := writeTerminalFailureTx(tx, i.ID, payload, exit, terminalLogs); err != nil {
+			return err
+		}
 	}
 	for _, stmt := range []string{
 		"DELETE FROM deadlines WHERE id=?",
@@ -244,6 +253,12 @@ func (a *Agent) reclaimBootBinding(ctx context.Context, i core.Instance, remover
 	}
 	if exit != nil {
 		if err := settleBootUnexpectedExit(ctx, tx, i.ID); err != nil {
+			return err
+		}
+	} else if remover == nil && i.State == "queued" {
+		// An async launch retains its queued payload until it reaches ready.
+		// Reclaim proved its pending cleanup succeeded, not that it started.
+		if err := settleBootStartupRemoval(ctx, tx, i.ID); err != nil {
 			return err
 		}
 	}
@@ -268,6 +283,25 @@ func (a *Agent) reclaimBootBinding(ctx context.Context, i core.Instance, remover
 		a.reportUnexpectedExit(i, exit)
 	}
 	return nil
+}
+
+// Ordinary startup cleanup has no emergency marker: only settle an existing,
+// authenticated canonical removal so explicit DELETE can replay and dismiss.
+func settleBootStartupRemoval(ctx context.Context, tx *sql.Tx, id string) error {
+	q := command{Operation: "remove", ID: id, Key: "remove:" + id}
+	intent, err := json.Marshal(q)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(response{})
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE operations SET phase='done',result=?
+		WHERE key=? AND sid=? AND digest=? AND phase='pending'
+		AND EXISTS (SELECT 1 FROM intents WHERE key=operations.key AND payload=?)`,
+		raw, q.Key, id, digestPayload(intent), intent)
+	return err
 }
 
 // Emergency teardown can persist its retry marker without an operation or

@@ -73,6 +73,7 @@ class SandboxInfo(Model):
     error: str | None = None
     failure_reason: str | None = wire("failureReason")
     spawn_capability: str | None = wire("spawnCapability", secret=True)
+    exit: JSON | None = None
 
 
 @dataclass(frozen=True)
