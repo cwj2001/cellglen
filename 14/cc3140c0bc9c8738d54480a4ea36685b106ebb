@@ -1,0 +1,253 @@
+.github/workflows/docs.yml
+  s_4c4f501febf796::t_eaf1d4e7b4114a 10-14,46-49
+.github/workflows/release.yml
+  s_4c4f501febf796::t_14d6fcb5ba72a9 59-60,93-100,136,164,175-283
+CONTRIBUTING.md
+  s_4c4f501febf796::t_dfdf26622370ac 12-14,16
+README.md
+  s_4c4f501febf796::t_34e7762c01dcd2 10,24,43-62,135,138,143-145
+SECURITY.md
+  s_4c4f501febf796::t_3f05300903fb0c 5-6
+cmd/cellglen-envd/main.go
+  s_4c4f501febf796::t_eb0799dd61595b 28-35,54,69-71,94
+cmd/cellglen-envd/main_test.go
+  s_4c4f501febf796::t_f7e97feff35d2e 122-145
+deploy/docker/Dockerfile
+  s_4c4f501febf796::t_de2bc372bd070f 1-17
+deploy/docker/test-runtime.sh
+  s_4c4f501febf796::t_f9be032ed8c799 1-29
+deploy/helm/cellglen/README.md
+  s_4c4f501febf796::t_77d1a01fccc39b 140-146
+deploy/helm/cellglen/templates/_helpers.tpl
+  s_4c4f501febf796::t_67228f34378bc3 309,321,335-358,603,660,663,722-751,799,802,805,829
+deploy/helm/cellglen/values.schema.json
+  s_4c4f501febf796::t_b66498626c0a8e 100-114,537,678,1142,1335,1340,1343,1347,1349-1350,1359-1360,1367
+deploy/helm/cellglen/values.yaml
+  s_4c4f501febf796::t_d4e69f6c21af4c 806-807,842-844
+deploy/observability/README.md
+  s_4c4f501febf796::t_0e296bd416885e 3,7-21,25-27,30,49,53,60,64,73,79
+docs/.vitepress/theme/Home.vue
+  s_4c4f501febf796::t_8b723ed999cad3 3,12
+docs/.vitepress/version.ts
+  s_4c4f501febf796::t_bd1b83b13565cd 1
+docs/examples/first-sandbox.py
+  s_4c4f501febf796::t_d69cf89f978fac 8,11,43
+docs/operations/security.md
+  s_4c4f501febf796::t_aa34b114a0df83 31,50-51,54-58,62,72-75
+internal/cli/cli.go
+  s_4c4f501febf796::t_21962180b8c466 320,328-329,331-334
+internal/cli/doctor_test.go
+  s_4c4f501febf796::t_512331b6a93a34 4-5,7,11-12,84-181
+internal/cli/output.go
+  s_4c4f501febf796::t_8a5ef741038833 118-119
+internal/cli/serve.go
+  s_4c4f501febf796::t_caf43369604ad0 37,46-57,167,247,271-279,392-393
+internal/cli/serve_test.go
+  s_4c4f501febf796::t_d5fa56ed39443a 180-210
+internal/cli/template_inspect.go
+  s_4c4f501febf796::t_763cdc5aef572b 1-189
+internal/cli/template_inspect_test.go
+  s_4c4f501febf796::t_fb6b7876004c0c 1-241
+internal/cli/template_test.go
+  s_4c4f501febf796::t_ba4e47b9b3753b 228,245,266,278,282,285-288,336,349,448-508,820,954,973-990
+internal/deploymentcheck/checker.go
+  s_4c4f501febf796::t_7ca80074b8e18e 92-93,96,142-143,163,171-178,253-254,259,273
+internal/deploymentcheck/json.go
+  s_4c4f501febf796::t_04627dd3e1e32a 20-29,32-37,40,45,49,53,59-60,63,65
+internal/deploymentcheck/strict_test.go
+  s_4c4f501febf796::t_a6cc1d13f22eb6 11,50-52,100-138
+internal/envd/cgroups.go
+  s_4c4f501febf796::t_d48b9686952ca2 11,31-33,52-55,57-64,73-77,111,140,158-160,169-295,299,303-310,312,315,319-335,338-340,343-344,346,351-367,371
+internal/envd/contracts_test.go
+  s_4c4f501febf796::t_444fa28d4b83b8 12,490-883
+internal/envd/server.go
+  s_4c4f501febf796::t_07a664c2d63bb7 53-55,155-157,590,636-644,674-693,698,705,734,743,752-754
+internal/nodeagent/config.go
+  s_4c4f501febf796::t_a81baa33b8a14f 266
+internal/nodeagent/config_fields.go
+  s_4c4f501febf796::t_5edd7c2880b3c7 8,102-127,305
+internal/nodeagent/control_streams.go
+  s_4c4f501febf796::t_254e0dbf926a3f 254,264
+internal/nodeagent/journal.go
+  s_4c4f501febf796::t_2ffd66aaf2e3dc 240,313,571-573
+internal/nodeagent/journal_custody_test.go
+  s_4c4f501febf796::t_96665bd3608888 181-208
+internal/nodeagent/remote_range_test.go
+  s_4c4f501febf796::t_1e73ba3fc72024 59,70-74,100
+internal/server/config.go
+  s_4c4f501febf796::t_dc966e536de8f9 66-69
+internal/server/config_fields.go
+  s_4c4f501febf796::t_932ad5d3826943 42-47,49-51,53-71,73-105,109-110,114-116,138-161,357-366,414-416
+internal/server/e2b_compat.go
+  s_4c4f501febf796::t_2f58ee5aed4df4 721,729-731,754-761
+internal/server/execution.go
+  s_4c4f501febf796::t_05f52bcf8937c8 52,942,954-960,962-963
+internal/server/health_probes_test.go
+  s_4c4f501febf796::t_681ad5f7f6395b 12,21-22,92-255
+internal/server/lifetime_test.go
+  s_4c4f501febf796::t_b6783b71c851d2 273-277
+internal/server/node_registry_cleanup_test.go
+  s_4c4f501febf796::t_1bd404feb07155 26-30
+internal/server/nodes.go
+  s_4c4f501febf796::t_46491d2f5e25ea 81-84,125-127,132-134,136-138,143,147-149,154,158-199,201-204,206,210-211,214-218,222-225,228-267,346-347,349,352,354
+internal/server/oci_registry_test.go
+  s_4c4f501febf796::t_01ab6c6012c27b 165-166
+internal/server/server.go
+  s_4c4f501febf796::t_86d533980383d1 122,197,200,275-278,309-354,467,496,503,505
+internal/server/templates.go
+  s_4c4f501febf796::t_93493d502d9b4e 10,23-27,32-35,139,144-152
+internal/server/templates_durability_test.go
+  s_4c4f501febf796::t_895b71b06a2dc1 61
+internal/server/templates_provenance_test.go
+  s_4c4f501febf796::t_69ce87c0116fd0 1-270
+internal/server/templates_readiness_test.go
+  s_4c4f501febf796::t_8edd1e2953307c 467-469,695-696
+internal/server/templates_v3.go
+  s_4c4f501febf796::t_90ff97d74b60dd 29-30,138,150-264,322,409,634
+internal/server/templates_v3_test.go
+  s_4c4f501febf796::t_924c34cde65f54 184,204-211
+internal/store/managed_template_provenance_test.go
+  s_4c4f501febf796::t_5cb45701941eb3 1-472
+internal/store/managed_templates.go
+  s_4c4f501febf796::t_bd0448afa01270 8-9,218-423,451,467,475-481,492-496,530-531,561,599,604-611,622,627-631,636-672,684,708,715,731,857,859
+internal/store/managed_templates_test.go
+  s_4c4f501febf796::t_b8e3005d7115b9 56,101-177
+internal/store/postgres_migration_test.go
+  s_4c4f501febf796::t_afc2d3f8e9ecb5 215-217,465-499
+internal/store/schema.go
+  s_4c4f501febf796::t_4e51dfa07cadad 147-166,173
+internal/store/sqlite.go
+  s_4c4f501febf796::t_370e40fb1986f5 126-127,238-243,249,263-290
+internal/templatebuild/builder.go
+  s_4c4f501febf796::t_91aebdbd457e87 189,192,215,333,364-365,367-372,385,388,395-432,434,442,445-446
+internal/templatebuild/builder_server.go
+  s_4c4f501febf796::t_0579745755c4f6 20,442-443,445,451-453,476,508,529,531-534
+internal/templatebuild/builder_server_test.go
+  s_4c4f501febf796::t_3bdef47e917ac3 4,15,148-181,277,341
+internal/templatebuild/manager.go
+  s_4c4f501febf796::t_d5e85a9aa1bc9a 194-197,205-206,214,218,249,261-264,281,321,326-327,330,360-366,406,414-416,424,430,485,497,504,508,512,517-521,538,556-561,613
+internal/templatebuild/manager_logs.go
+  s_4c4f501febf796::t_4192a176a4b822 44,66-73,82-86,109,230-231,309-313
+internal/templatebuild/manager_logs_test.go
+  s_4c4f501febf796::t_14977909632870 10,271-351
+internal/templatebuild/manager_test.go
+  s_4c4f501febf796::t_c3e6abc536cf8a 223-225,251-254,262,265,294
+internal/templatebuild/metadata_memory.go
+  s_4c4f501febf796::t_16169e159c4f8e 20,62-65,85-87
+internal/templatebuild/provenance_test.go
+  s_4c4f501febf796::t_a3605dec034d2b 1-154
+internal/templatebuild/redact.go
+  s_4c4f501febf796::t_bf7dae7445f147 1-172
+internal/templatebuild/remote_profile_test.go
+  s_4c4f501febf796::t_07cf22fac8418d 7,13-43
+internal/templatebuild/store_logs.go
+  s_4c4f501febf796::t_133a6225b92505 25-31,113,130-138,182-183
+internal/templatebuild/store_logs_test.go
+  s_4c4f501febf796::t_13481bb454556f 133-136
+internal/templatebuild/types.go
+  s_4c4f501febf796::t_6c4c42dd15950e 7-8,115-158
+internal/vmm/firecracker/uffd_hotset_linux.go
+  s_4c4f501febf796::t_c956524db49f90 242-256,260-261,274-275,284-287,293-309,315-324,331-352,370-375,378,410-420,445-451
+internal/vmm/firecracker/uffd_linux.go
+  s_4c4f501febf796::t_0a2ae3c4a40f5e 605-607,832,990-992,1136-1142,1310-1311,1313-1321,1624,1726-1730
+internal/vmm/firecracker/uffd_linux_test.go
+  s_4c4f501febf796::t_4b3acf4322d92b 700-701,780-788,791,801,807
+internal/vmm/firecracker/uffd_prefill_linux_test.go
+  s_4c4f501febf796::t_856e3afc8aed56 18-174
+internal/worker/bootstrap.go
+  s_4c4f501febf796::t_ac7ca81a488a27 225-228,258-260
+internal/worker/bootstrap_test.go
+  s_4c4f501febf796::t_39315061148b51 49-96
+internal/worker/config.go
+  s_4c4f501febf796::t_2bc6027bb595f0 59-63,81-83,152
+internal/worker/config_test.go
+  s_4c4f501febf796::t_241fcfc63a5ee5 58-74
+internal/worker/fc_diff_snapshot.go
+  s_4c4f501febf796::t_5840a42f60395f 34-55,319-325,327-330,332,338,805-806,1294-1298,1301,1339-1342,1346,1348-1350,1352,1371-1385,1388-1396,1408-1417,1419,1426-1430,1432,1443-1447,1449,1451,1460-1464,1484-1491,1493-1494,1516-1521,1526-1527,1538,1551,1571-1572,1578-1584,1615-1616,1628,1722,1873,2196-2210
+internal/worker/fc_diff_snapshot_hot_test.go
+  s_4c4f501febf796::t_545492205401bc 150-155,574,576-581
+internal/worker/fc_engine.go
+  s_4c4f501febf796::t_f4847f8b4e6638 1393
+internal/worker/fc_hibernation_perf_linux_test.go
+  s_4c4f501febf796::t_3f5f189eb47bf2 1-326
+internal/worker/fc_snapshot.go
+  s_4c4f501febf796::t_f6c4e37a024876 5,293-299
+internal/worker/fc_suspension.go
+  s_4c4f501febf796::t_80de8a4e9fd9b5 422
+internal/worker/fc_uffd_batch_linux_test.go
+  s_4c4f501febf796::t_030279b3640bae 1-257
+internal/worker/fc_uffd_hybrid_linux_test.go
+  s_4c4f501febf796::t_519062d1767e28 106-107,110,126,137,141,259
+internal/worker/fc_uffd_linux.go
+  s_4c4f501febf796::t_f1cc184fe2ee10 230-244,258-260,285-286,304-306,323-338,367,398-400,404-424,435,451,465,484,486,496,541,570,584,611,714-718,781-809,832,837-842,844,869,888,895,923,1200-1203
+internal/worker/fc_uffd_linux_test.go
+  s_4c4f501febf796::t_1e5723ca9fc7f7 412-413,684,778-779,782-784,786-789,877,1160,1162,1911
+internal/worker/fc_uffd_prefetch.go
+  s_4c4f501febf796::t_52d0bddc54e39e 7,13,21-22,114,116-186,229,243,247-256,264,267-274,278-307
+internal/worker/fc_uffd_prefetch_test.go
+  s_4c4f501febf796::t_5a09bd6c71d872 65,91-92,150,154,189,225
+internal/worker/fc_uffd_prefill_test.go
+  s_4c4f501febf796::t_49daca71d2b8a5 43
+internal/worker/fc_uffd_range_linux_test.go
+  s_4c4f501febf796::t_f857eaf77dbdf2 1078,1106,1108-1113,1120
+internal/worker/fc_uffd_shared_cache.go
+  s_4c4f501febf796::t_469f5c99a4a23d 78-83
+internal/worker/fc_uffd_shared_cache_test.go
+  s_4c4f501febf796::t_d5db181e21671c 155,170-173,175-184
+internal/worker/s3fifo_cache.go
+  s_4c4f501febf796::t_58137edd7e1bc2 111-127
+scripts/check-versions.py
+  s_4c4f501febf796::t_169dcbef83fc1a 1-47
+scripts/fc-template/init.sh
+  s_4c4f501febf796::t_225df226478112 53-56
+scripts/merge-gate.sh
+  s_4c4f501febf796::t_3a970eec1b72fd 37
+scripts/test_check_versions.py
+  s_4c4f501febf796::t_51fa9060eeca15 1-53
+sdk/python/LICENSE
+  s_4c4f501febf796::t_abd58836b92f1d 1-202
+sdk/python/README.md
+  s_4c4f501febf796::t_77a32f1fe1e0ab 57-77,96
+sdk/python/pyproject.toml
+  s_4c4f501febf796::t_cc072907297e03 2,11-26,29-34
+sdk/python/src/cellglen/__init__.py
+  s_4c4f501febf796::t_0797de645466cd 11,39,44,47,49
+sdk/python/src/cellglen/_http.py
+  s_4c4f501febf796::t_df067f26df738d 7,12-13,48-56,121-185,239-268,270,276-290,294-304,307-315,333-334,336-337,344,353,379-380,382-383,390,398
+sdk/python/src/cellglen/async_client.py
+  s_4c4f501febf796::t_87477b75c0e56d 25,29,69-71,137-138,245-248,252-256
+sdk/python/src/cellglen/client.py
+  s_4c4f501febf796::t_0187bdd5cbb4e2 26,29,69-71,136-137,244-247,251-255
+sdk/python/src/cellglen/models.py
+  s_4c4f501febf796::t_f30ac2c765cdaf 201-212
+sdk/python/src/cellglen/sandbox.py
+  s_4c4f501febf796::t_1b4b1b201ab79f 11,16,65-74,83-104,229-231,370-372
+sdk/python/src/cellglen/spawn.py
+  s_4c4f501febf796::t_6a4ffdb0fa2e98 1-136
+sdk/python/tests/test_contract.py
+  s_4c4f501febf796::t_1da8d2a7c4a121 55-61,201-217
+sdk/python/tests/test_primitives.py
+  s_4c4f501febf796::t_d277a14617bad5 19,104-113,120,125,127,129-234
+sdk/python/tests/test_spawn.py
+  s_4c4f501febf796::t_c0eeeae1f54d0c 1-285
+validation/benchmarks/README.md
+  s_4c4f501febf796::t_57476ef9bd3b5c 4,6-8,12,21,64
+validation/test_helm_chart.py
+  s_4c4f501febf796::t_ba97a182e84e6a 246-248,295-368,540,739-769,1003-1004
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "14cc3140c0bc9c8738d54480a4ea36685b106ebb",
+  "prompts": {},
+  "sessions": {
+    "s_4c4f501febf796": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "6cf1ed25-d43b-4100-8cd9-f6cc82d30c5d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
