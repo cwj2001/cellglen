@@ -8,6 +8,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Further release plans are tracked in [ROADMAP.md](ROADMAP.md).
 
+## [0.9.8] - 2027-01-02
+
+CellGlen `v0.9.8` extends warm standby to networked sandboxes, makes terminal failures visible to native clients, and reduces wake latency across repeated hibernations.
+
+### Added
+
+- **Terminal failure visibility ([PR #81](https://github.com/cwj2001/cellglen/pull/81)):** Native `GET /v2/sandboxes/{id}` reports `state: "failed"` with `errorCode` and structured `exit` details when available. Use `?state=failed` to list failures or `?includeTerminal=true` to include them alongside live sandboxes. Legacy `GET /sandboxes/{id}` returns `404` after abnormal runtime termination; asynchronous startup failures remain visible for readiness polling.
+- **Failure handling:** New lifecycle mutations, connect, and exec requests against failed sandboxes return `410 Gone` (Python SDK: `GoneError`). `DELETE` dismisses the record without immediately removing the exit evidence from `/logs`.
+- **Networked warm standby ([PR #82](https://github.com/cwj2001/cellglen/pull/82)):** Eligible direct-peer `bare` and static `hardened` creates can claim paused, default-deny VMs. Live `PUT /network` updates advance the policy generation without interrupting auditing. Bursts spill over to cold starts when the pool runs out, and foreground pressure evicts idle standbys. Helm values and schema expose `nodeAgent.config.standbyPool`, disabled by default.
+
+### Changed
+
+- **Hibernation and fork ([PR #80](https://github.com/cwj2001/cellglen/pull/80)):** `capture-copy` combines capture and copy in one execution; `adopt --ephemeral` applies only to temporary staging. Merging `FCSDC1` RAM parents in memory and routing hibernation restores and forks through `hybrid` UFFD eliminated the upward wake-latency drift in the 50-turn benchmark.
+- **Host performance:** `teardownVM` runs independent cleanup steps in parallel after VM exit. The `jailNS` launcher scales with concurrency, and cgroup v2 `cpu.max.burst` caps CPU bursts.
+
+### Fixed
+
+- **Interrupted helper polls ([PR #83](https://github.com/cwj2001/cellglen/pull/83)):** `vmm-helper` bounds `EINTR` retries in `pollImmediateWith` and rechecks `ctx.Err()` so interrupted polls do not fail healthy connections or mask cancellation.
+- **Cgroup retirement and qualification:** `runtimeCPUProcessCount` counts a canonical `"0"` in `cgroup.procs` as occupied so retirement retries rather than fencing node admission. `retirementPopulated` rejects `frozen > 1`. The OOM qualification helper verifies `PF_KTHREAD` before accepting a KVM worker.
+
+### Live KVM qualification and benchmarks
+
+The [two-node qualification and single-host benchmarks](docs/operations/benchmarks.md#v098-live-kvm) used separate release candidates. The two-node run verified `168/168` sandboxes absent (`passed_with_skips`); hardened standby reduced Ready P50 from `310.2 ms` to `148.5 ms` (`-52.1%`). All `7/7` Compute and `4/4` HighMem `agent-sandbox-bench` suites passed same-host validation with no residue. HighMem 50-turn Wake P50 fell `25.6%` vs. `v0.9.6`.
+
 ## [0.9.7] - 2026-12-31
 
 CellGlen `v0.9.7` adds an opt-in local pool of paused Firecracker standbys so eligible fresh creates can skip cold startup. See the [configuration reference](docs/reference/configuration.md#local-warm-standby-pool).
@@ -614,7 +638,8 @@ Initial open-source release of CellGlen: self-hosted, E2B-compatible Firecracker
 - **Documentation & repeatable verification suites**:
   - Full operator and integration documentation under [`docs/`](docs/index.md), benchmark baselines in [`docs/operations/benchmarks.md`](docs/operations/benchmarks.md), repeatable harnesses in [`validation/benchmarks/`](validation/benchmarks/README.md), and the zero-trust demo in [`examples/zero-trust-demo/`](examples/zero-trust-demo/README.md).
 
-[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.9.7...HEAD
+[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.9.8...HEAD
+[0.9.8]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.8
 [0.9.7]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.7
 [0.9.6]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.6
 [0.9.2]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.2
