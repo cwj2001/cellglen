@@ -13,6 +13,35 @@ func hasPassingDensityCheck(res doctorResult) bool {
 	})
 }
 
+func TestControllerDoctorRejectsDuplicateTemplateAliases(t *testing.T) {
+	const path = "/install/config/controller.json"
+	for _, tc := range []struct{ name, aliases string }{
+		{"duplicate field", `"templateAliases":null,"templateAlias\u0065s":{"base":"test"}`},
+		{"duplicate key", `"templateAliases":{"base":"one","b\u0061se":"two"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := doctorEnv{
+				readFile: func(name string) ([]byte, error) {
+					if name != path {
+						t.Fatalf("unexpected probe: %s", name)
+					}
+					return []byte(`{"dataDir":"/install/data",` + tc.aliases + `}`), nil
+				},
+				lstat: func(name string) (fileMeta, error) {
+					t.Fatalf("invalid configuration reached a filesystem probe: %s", name)
+					return fileMeta{}, os.ErrNotExist
+				},
+			}
+			result := executeControllerDoctor("/install", path, "cellglen-controller.service", env)
+			if len(result.Checks) != 1 || result.Checks[0].Name != "controller_config" ||
+				result.Checks[0].Status != "fail" || !result.Checks[0].Required ||
+				!strings.Contains(result.Checks[0].Detail, "failed strict JSON decode") {
+				t.Fatalf("doctor did not reject duplicate aliases at decode: %+v", result.Checks)
+			}
+		})
+	}
+}
+
 func TestDoctorNestedKVMDensity(t *testing.T) {
 	const nested = "processor : 0\nflags\t: fpu vmx\thypervisor sse\n"
 	for _, tc := range []struct {

@@ -41,10 +41,23 @@ func onboardingKeyDir(t *testing.T) string {
 	return dir
 }
 
+func writeOnboardingCA(t *testing.T, path string) []byte {
+	t.Helper()
+	pki, err := generateLocalPKI(initOptions{clusterID: "sdk", controllerIdentity: "controller", certDays: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, pki.caCertPEM, 0644); err != nil {
+		t.Fatal(err)
+	}
+	return pki.caCertPEM
+}
+
 func TestEnvProfileAndShellFormats(t *testing.T) {
 	dir := onboardingKeyDir(t)
 	keyPath := filepath.Join(dir, "key")
 	caPath := filepath.Join(dir, "CA 'certs'\n$.pem")
+	writeOnboardingCA(t, caPath)
 	const key = `-cg_secret' "\$HOME $(exit 97) ${HOME} ; # ‘quote’`
 	if err := os.WriteFile(keyPath, []byte(key+"\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -80,6 +93,34 @@ func TestEnvProfileAndShellFormats(t *testing.T) {
 		t.Fatalf("env did not omit the unconfigured domain or fall back to the management origin: %v", err)
 	}
 
+	for _, format := range []struct{ shell, unsetLine string }{
+		{"sh", "unset E2B_DOMAIN\n"},
+		{"fish", "set -e E2B_DOMAIN\n"},
+		{"powershell", "Remove-Item Env:E2B_DOMAIN -ErrorAction SilentlyContinue\n"},
+		{"dotenv", ""},
+	} {
+		t.Run("no-domain/"+format.shell, func(t *testing.T) {
+			settings, diag, exit := runOnboardingCommand(t, config, "env", "--shell", format.shell)
+			if exit != 0 || diag != "" {
+				t.Fatalf("env: exit=%d diag=%q", exit, diag)
+			}
+			if format.unsetLine == "" {
+				if strings.Contains(settings, "E2B_DOMAIN") {
+					t.Fatal("dotenv must not define a domain absent from the profile")
+				}
+			} else if !strings.Contains(settings, format.unsetLine) {
+				t.Fatal("shell settings did not clear a previously configured domain")
+			}
+			if format.shell == "sh" {
+				script := "export E2B_DOMAIN=previous.example\n" + settings + `printf '%s' "${E2B_DOMAIN+set}"`
+				out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", script).Output()
+				if err != nil || len(out) != 0 {
+					t.Fatalf("E2B_DOMAIN remained set after switching profiles: %v", err)
+				}
+			}
+		})
+	}
+
 	sh, diag, exit := runOnboardingCommand(t, config, "env", "--profile", "chosen")
 	if exit != 0 || diag != "" || strings.Contains(sh, "SSL_CERT_DIR") {
 		t.Fatalf("env sh: exit=%d diag=%q", exit, diag)
@@ -109,6 +150,7 @@ func TestEnvProfileAndShellFormats(t *testing.T) {
 func TestEnvRejectsInvalidOrInsecureKeysBeforeOutput(t *testing.T) {
 	keyPath := filepath.Join(onboardingKeyDir(t), "api-key")
 	p := profile{ClusterID: "sdk", ManagementOrigin: "https://api.example.test", ManagementKeyFile: keyPath, CAFile: filepath.Join(t.TempDir(), "ca.pem")}
+	writeOnboardingCA(t, p.CAFile)
 	config := writeOnboardingProfiles(t, p, p)
 	for _, tc := range []struct {
 		name    string
@@ -136,6 +178,74 @@ func TestEnvRejectsInvalidOrInsecureKeysBeforeOutput(t *testing.T) {
 	}
 	if out, diag, exit := runOnboardingCommand(t, config, "env", "--shell=unknown"); exit != 2 || out != "" || !strings.Contains(diag, "--shell must be") {
 		t.Fatalf("unsupported format did not fail before key access: exit=%d diag=%q", exit, diag)
+	}
+}
+
+func TestEnvRejectsInvalidTrustBeforeOutput(t *testing.T) {
+	dir := onboardingKeyDir(t)
+	keyPath := filepath.Join(dir, "key")
+	if err := os.WriteFile(keyPath, []byte("test-secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	caPath := filepath.Join(dir, "valid.pem")
+	cert := writeOnboardingCA(t, caPath)
+	if err := os.Symlink(caPath, filepath.Join(dir, "link.pem")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "invalid.pem"), []byte("-----BEGIN CERTIFICATE-----\neA==\n-----END CERTIFICATE-----\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	writable := filepath.Join(dir, "writable.pem")
+	if err := os.WriteFile(writable, cert, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(writable, 0664); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ file, why string }{
+		{"missing.pem", "file not found"},
+		{"link.pem", "refusing symlink"},
+		{"invalid.pem", "no valid PEM certificate"},
+		{"writable.pem", "group/world writable"},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			p := profile{ClusterID: "sdk", ManagementOrigin: "https://api.example.test", ManagementKeyFile: keyPath, CAFile: filepath.Join(dir, tc.file)}
+			config := writeOnboardingProfiles(t, p, p)
+			out, diag, exit := runOnboardingCommand(t, config, "env")
+			if exit != 2 || out != "" || !strings.Contains(diag, "invalid_credentials_or_trust") ||
+				!strings.Contains(diag, tc.why) || strings.Contains(diag, "test-secret") {
+				t.Fatalf("unsafe export: exit=%d stdout length=%d diag=%q", exit, len(out), diag)
+			}
+		})
+	}
+}
+
+func TestEnvRejectsInvalidOriginsBeforeOutput(t *testing.T) {
+	dir := onboardingKeyDir(t)
+	p := profile{
+		ClusterID: "sdk", ManagementOrigin: "https://localhost:8443",
+		ManagementKeyFile: filepath.Join(dir, "key"), CAFile: filepath.Join(dir, "ca.pem"),
+	}
+	writeOnboardingCA(t, p.CAFile)
+	if err := os.WriteFile(p.ManagementKeyFile, []byte("test-secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ management, data string }{
+		{"https://:8443", ""},
+		{"https://api..example.test", ""},
+		{p.ManagementOrigin, "https://data.example.test:"},
+		{p.ManagementOrigin, "https://data.example.test:0"},
+		{p.ManagementOrigin, "https://data.example.test:65536"},
+	} {
+		t.Run(tc.management+"/"+tc.data, func(t *testing.T) {
+			bad := p
+			bad.ManagementOrigin, bad.DataOrigin = tc.management, tc.data
+			config := writeOnboardingProfiles(t, p, bad)
+			out, diag, exit := runOnboardingCommand(t, config, "env", "--shell=json")
+			if exit != 2 || out != "" || !strings.Contains(diag, "invalid_profile") || strings.Contains(diag, "test-secret") {
+				t.Fatalf("invalid origin accepted: exit=%d stdout length=%d diag=%q", exit, len(out), diag)
+			}
+		})
 	}
 }
 

@@ -6,9 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/cwj2001/cellglen/internal/controlstreams"
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/imagespec"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 )
 
@@ -79,6 +86,169 @@ func TestUserTemplateAliasPrecedence(t *testing.T) {
 	}}
 	spawnRequest(t, s, "POST", "/sandboxes", `{"templateID":"code-interpreter-v1"}`, 503, "X-API-KEY", spawnTestAPIKey)
 	spawnRequest(t, s, "GET", "/templates/aliases/"+sdk, "", 503, "X-API-KEY", spawnTestAPIKey)
+}
+
+func TestUserTemplateAliasRequiresCompleteCatalog(t *testing.T) {
+	s, _ := newSpawnFixture(t)
+	s.cfg.TemplateAliases = map[string]string{"base": "test"}
+	d := s.router
+	known := d.nodes()[0]
+	unknown := &executionNode{
+		config:     core.NodeConfig{ID: "registered"},
+		info:       nodeagent.NodeInfo{RouteTag: "registered-route"},
+		service:    &capacityTestService{err: errors.New("not yet observed")},
+		draining:   true,
+		registered: true,
+	}
+	if err := d.install(unknown); err != nil {
+		t.Fatal(err)
+	}
+	admin := func(method, path, body string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		return spawnRequest(t, s, method, path, body, status, "X-API-KEY", spawnTestAPIKey, "Content-Type", "application/json")
+	}
+	admin("POST", "/sandboxes", `{"templateID":"base"}`, 503)
+	admin("GET", "/templates/aliases/base", "", 503)
+	w := admin("POST", batchTestPath, `{"items":[{"op":"create","templateID":"base"}]}`, 200)
+	var batch batchResponse
+	if json.Unmarshal(w.Body.Bytes(), &batch) != nil || len(batch.Results) != 1 || batch.Results[0].Status != 503 {
+		t.Fatalf("batch substituted on incomplete observations: %s", w.Body)
+	}
+
+	// A known exact static template, as well as pinned resolution, is not gated.
+	s.cfg.TemplateAliases = map[string]string{"test": "other"}
+	admin("POST", "/sandboxes", `{"templateID":"test"}`, 201)
+	admin("GET", "/templates/aliases/test", "", 200)
+	s.cfg.TemplateAliases = map[string]string{"base": "test"}
+	if id, _, _, err := s.resolveTemplate(t.Context(), "base"); err != nil || id != "base" {
+		t.Fatalf("pinned ID changed to %q: %v", id, err)
+	}
+
+	const sdk = "code-interpreter-v1"
+	managed := templatebuild.BuildRecord{
+		BuildID: "build", Status: templatebuild.StatusReady, ManifestSHA256: strings.Repeat("a", 64),
+		Spec: templatebuild.BuildSpec{TemplateID: "code-interpreter", Alias: sdk, CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256},
+	}
+	s.templateMetadata = templateCacheTestMetadata{records: []templatebuild.BuildRecord{managed}}
+	if id, _, build, err := s.resolveUserTemplateAlias(t.Context(), sdk); err != nil || id != managed.Spec.TemplateID || build != managed.BuildID {
+		t.Fatalf("exact managed template did not win: id=%q build=%q err=%v", id, build, err)
+	}
+	managed.Spec.Alias = "ci"
+	s.templateMetadata = templateCacheTestMetadata{records: []templatebuild.BuildRecord{managed}}
+	admin("GET", "/templates/aliases/"+sdk, "", 503)
+
+	// An installed managed entry is not a static reservation without metadata.
+	d.mu.Lock()
+	profile := imagespec.Profile{CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256}
+	known.info.TemplateCatalog = []nodeagent.TemplateInfo{
+		{TemplateID: "base", Managed: new(true), Profile: profile, ManifestSHA256: strings.Repeat("b", 64), Ready: true},
+		{TemplateID: "test", Managed: new(false), Profile: profile, Ready: true},
+	}
+	d.mu.Unlock()
+	admin("GET", "/templates/aliases/base", "", 503)
+
+	// A degraded static entry owns the exact name, even if another node is
+	// unobserved. Discovery keeps it unavailable rather than finding the alias.
+	d.mu.Lock()
+	known.info.TemplateCatalog[0] = nodeagent.TemplateInfo{TemplateID: "base", Managed: new(false), Profile: profile, LoadError: nodeagent.TemplateArtifactsInvalid}
+	d.mu.Unlock()
+	admin("GET", "/templates/aliases/base", "", 404)
+
+	d.mu.Lock()
+	known.info.TemplateCatalog = nil
+	unknown.capabilityObserved = true
+	d.mu.Unlock()
+	w = admin("POST", "/sandboxes", `{"templateID":"base"}`, 201)
+	var created struct{ TemplateID string }
+	if json.Unmarshal(w.Body.Bytes(), &created) != nil || created.TemplateID != "test" {
+		t.Fatalf("complete catalog did not permit fallback: %s", w.Body)
+	}
+	admin("GET", "/templates/aliases/base", "", 200)
+	admin("GET", "/templates/aliases/"+sdk, "", 200)
+}
+
+func TestControllerTemplateAliasesReload(t *testing.T) {
+	cfg := registryControllerConfig(t, newControllerCA(t))
+	cfg.TemplateAliases = map[string]string{"base": "boot"}
+	path := filepath.Join(t.TempDir(), "controller.json")
+	writeReloadConfig(t, path, cfg)
+	if _, err := NewServerHotReloader(path, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	check := func(want string) {
+		t.Helper()
+		if got, _, _, err := s.resolveUserTemplateAlias(t.Context(), "base"); err != nil || got != want {
+			t.Fatalf("base resolved to %q, %v; want %q", got, err, want)
+		}
+	}
+	cfg.TemplateAliases["base"] = "updated"
+	check("boot")
+	writeReloadConfig(t, path, cfg)
+	if err := s.ReloadCredentials(); err != nil {
+		t.Fatal(err)
+	}
+	check("boot")
+	boot := s.liveConfig()
+	if err := s.ReloadLocalConfig(); err != nil {
+		t.Fatal(err)
+	}
+	check("updated")
+	if got := boot.TemplateAliases["base"]; got != "boot" {
+		t.Fatalf("reload modified previous generation: %q", got)
+	}
+
+	publish := func(seconds int) {
+		t.Helper()
+		if _, _, err := s.commitPolicy(t.Context(), controlstreams.PolicyBundle{
+			SchemaVersion: 1,
+			ClusterID:     cfg.ClusterID,
+			Scope:         controlstreams.PolicyScope{Kind: controlstreams.ScopeCluster},
+			Governance:    &controlstreams.GovernancePolicy{DefaultTimeoutSeconds: &seconds},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish(15)
+	check("updated")
+
+	// An invalid reload may not replace the last good map; omitting the field
+	// in a valid subsequent reload removes the aliases completely.
+	cfg.TemplateAliases = nil
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, aliases := range []string{
+		`"templateAliases":{"base":"bad","b\u0061se":"overwrite"}`,
+		`"templateAliases":null,"templateAlias\u0065s":{"base":"overwrite"}`,
+	} {
+		bad := []byte("{" + aliases + "," + string(raw[1:]))
+		if err := os.WriteFile(path, bad, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if s.ReloadLocalConfig() == nil {
+			t.Fatal("reload accepted duplicate aliases")
+		}
+		check("updated")
+	}
+	writeReloadConfig(t, path, cfg)
+	if err := s.ReloadLocalConfig(); err != nil {
+		t.Fatal(err)
+	}
+	publish(20)
+	check("base")
+
+	cfg.TemplateAliases = map[string]string{"base": "owned"}
+	if err := s.reloadLocalPolicy(t.Context(), &cfg, true); err != nil {
+		t.Fatal(err)
+	}
+	cfg.TemplateAliases["base"] = "caller-mutated"
+	check("owned")
 }
 
 func TestE2BConnectResumeAndCredentialScope(t *testing.T) {

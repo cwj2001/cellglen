@@ -464,6 +464,24 @@ func (s *Server) installBrokerCA(caPEM []byte, extraEnvs map[string]string) erro
 	return nil
 }
 
+// copyBrokerEnvs returns only values currently installed by the guest broker,
+// excluding image defaults and all other /init configuration.
+func (s *Server) copyBrokerEnvs() map[string]string {
+	s.defaultsMu.RLock()
+	defer s.defaultsMu.RUnlock()
+	if s.brokerEnvKeys == nil {
+		return nil
+	}
+	envs := make(map[string]string, len(s.brokerEnvKeys)+len(brokerCAEnvKeys))
+	for k := range s.brokerEnvKeys {
+		envs[k] = s.defEnvs[k]
+	}
+	for _, k := range brokerCAEnvKeys {
+		envs[k] = s.defEnvs[k]
+	}
+	return envs
+}
+
 func (s *Server) removeBrokerCA() error {
 	caPath := filepath.Join(s.brokerCADir, "ca.pem")
 	bundlePath := filepath.Join(s.brokerCADir, "ca-bundle.pem")

@@ -46,16 +46,12 @@ Provision a separate caller-owned `0600` CLI config pointing to a readable CA bu
 | Input | Meaning | Default single-host value |
 | --- | --- | --- |
 | `apiUrl` | Management HTTPS origin (`X-API-KEY`) | `https://127.0.0.1:8443` |
-| `sandboxUrl` | Data-proxy or gateway HTTPS origin (`X-Access-Token`) | `https://127.0.0.1:8443` |
+| `sandboxUrl` | Data-proxy or gateway HTTPS origin ([sandbox credentials](../operations/security.md#what-each-credential-permits)) | `https://127.0.0.1:8443` |
 | `apiKey` | Raw management key (not `apiKeySha256`) | Contents of `$HOME/cellglen-local/client/api-key` |
 | `templateID` | Prepared template ID | `python` after `up --preset python` |
 | CA trust | Deployment CA bundle | `$HOME/cellglen-local/tls/ca.crt` |
 
-Keep TLS verification enabled. Load both SDK origins, credentials and CA trust from the CLI profile in the shell that will run the examples:
-
-```sh
-cellglen config check && eval "$(cellglen env)"
-```
+Keep TLS verification enabled. The SDK commands below use **CellGlen v0.9.9+** for `cellglen env` and `cellglen ca`. If you installed v0.9.8, upgrade before using these commands. After installing the SDK, load the profile and run the client in the same `&&` chain so a failed export cannot run it against stale settings.
 
 **`cellglen env` writes the management API key to stdout.** Disable shell tracing first. Do not log its output, share it, or commit it. Use `--profile NAME` to select another profile and `--shell fish|powershell|dotenv|json` for other formats. Read dotenv output with interpolation disabled. `cellglen ca path` prints the bundle path; `cellglen ca print` prints PEM certificates without the API key.
 
@@ -98,10 +94,14 @@ try {
 }
 ```
 
-Run in the shell configured above:
+Check the profile and run:
 
 ```sh
-CELLGLEN_TEMPLATE_ID=python node first-sandbox.mjs
+cellglen config check &&
+  settings=$(cellglen env) &&
+  eval "$settings" &&
+  CELLGLEN_TEMPLATE_ID=python node first-sandbox.mjs
+unset settings
 ```
 
 For a production-guarded example with local run markers, explicit `storageMode: "none"`, byte-level readback checks, and `--cleanup` recovery, see [`docs/examples/first-sandbox.mjs`](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.mjs) and [`client.example.json`](https://github.com/cwj2001/cellglen/blob/main/docs/examples/client.example.json).
@@ -142,10 +142,13 @@ finally:
     print("Sandbox deleted:", sandbox.sandbox_id)
 ```
 
-In the configured shell, set `E2B_CONNECTION_RETRIES=0` **before** importing `e2b`:
+Set `E2B_CONNECTION_RETRIES=0` **before** importing `e2b`:
 
 ```sh
-E2B_CONNECTION_RETRIES=0 CELLGLEN_TEMPLATE_ID=python python first_sandbox.py
+settings=$(cellglen env) &&
+  eval "$settings" &&
+  E2B_CONNECTION_RETRIES=0 CELLGLEN_TEMPLATE_ID=python python first_sandbox.py
+unset settings
 ```
 
 - See the repository's full [sync](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.py) and [async](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox-async.py) clients.
@@ -153,14 +156,16 @@ E2B_CONNECTION_RETRIES=0 CELLGLEN_TEMPLATE_ID=python python first_sandbox.py
 
 ### Optional: stateful code cells
 
-Use a **new** deployment prepared with `cellglen up --preset code-interpreter` instead of `python` in the installation instructions. For manual deployments, build the `code-interpreter` preset and declare `--http-port 49999` at `init` (or set `httpPorts` on each remote execution node). Never add this code execution port to `publicAppPorts`. Existing images without the service need a rebuild.
+The port-49999 server requires a `code-interpreter` template built with **CellGlen v0.9.9+**. On a new deployment, substitute `--preset code-interpreter` for `--preset python` in the installation instructions. For manual deployments, declare `--http-port 49999` at `init` (or set `httpPorts` on each remote execution node). Never add this code execution port to `publicAppPorts`. Rebuild older images; updating the CLI alone does not install the guest service.
 
 Install packages **before** loading the deployment CA into your shell. From the repository root in a fresh Python environment:
 
 ```sh
 python -m pip install e2b==2.55.0 e2b-code-interpreter==2.10.3
-eval "$(cellglen env)"
-python examples/e2b-code-interpreter/run.py --offline-model
+settings=$(cellglen env) &&
+  eval "$settings" &&
+  python examples/e2b-code-interpreter/run.py --offline-model
+unset settings
 ```
 
 The two cells share state and print `21.0`. `--offline-model` avoids a model provider, **not** the sandbox: these examples create and delete a real sandbox. See the [smolagents CodeAgent](https://github.com/cwj2001/cellglen/tree/main/examples/smolagents-code-agent) and [LangGraph](https://github.com/cwj2001/cellglen/tree/main/examples/langgraph-sandbox-agent) examples for agent workflows.

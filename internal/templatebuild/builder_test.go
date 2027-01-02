@@ -291,11 +291,12 @@ func TestOnlineStockPresetBuildOptions(t *testing.T) {
 }
 
 func TestInterpreterOnlineReadinessAndOverrides(t *testing.T) {
-	for _, custom := range []bool{false, true} {
-		spec := BuildSpec{TemplateID: "notebook", Preset: "code-interpreter", DiskSizeMB: 1}
-		if custom {
-			spec.StartCmd, spec.ReadyCmd = "exec /custom-app", "test -f /ready"
-		}
+	for _, tc := range []struct{ start, ready, wantProbe string }{
+		{"", "", ""},
+		{"exec /custom-app", "", ":"},
+		{"exec /custom-app", "test -f /ready", "test -f /ready"},
+	} {
+		spec := BuildSpec{TemplateID: "notebook", Preset: "code-interpreter", DiskSizeMB: 1, StartCmd: tc.start, ReadyCmd: tc.ready}
 		spec, err := ValidateSpec(spec, Config{})
 		if err != nil {
 			t.Fatal(err)
@@ -317,11 +318,11 @@ func TestInterpreterOnlineReadinessAndOverrides(t *testing.T) {
 			t.Fatalf("invalid launch plan: %+v", p)
 		}
 		start := "/usr/local/bin/cellglen-code-interpreter"
-		if custom {
-			start = spec.StartCmd
+		if tc.start != "" {
+			start = tc.start
 			if r := p.Readiness; r.Kind != "command" || r.Port != 0 || r.Path != "" ||
-				!slices.Equal(r.Command, []string{"/bin/sh", "-c", spec.ReadyCmd}) {
-				t.Fatalf("explicit readiness command was not preserved: %+v", r)
+				!slices.Equal(r.Command, []string{"/bin/sh", "-c", tc.wantProbe}) {
+				t.Fatalf("custom launch readiness: %+v, want command %q", r, tc.wantProbe)
 			}
 		} else if r := p.Readiness; r.Kind != "http" || r.Port != 49999 || r.Path != "/health" || len(r.Command) != 0 {
 			t.Fatalf("invalid HTTP readiness: %+v", r)

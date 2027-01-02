@@ -70,9 +70,21 @@ func TestStrictProfileJSON(t *testing.T) {
 			t.Fatalf("accepted %s", s)
 		}
 	}
-	for _, origin := range []string{"http://localhost", "https://user:secret@host", "https://host/path", "https://host?token=secret", "https://host#fragment"} {
+}
+
+func TestValidOrigin(t *testing.T) {
+	for _, origin := range []string{
+		"http://localhost", "https://user:secret@host", "https://host/path", "https://host/%2e", "https://host?",
+		"https://host?token=secret", "https://host#fragment", "https://host#", "https://[localhost]", "https://2001:db8::1:443",
+		"https://api..test", "https://-api.test", "https://127.0.0.1:", "https://[::1]:0", "https://[::1]:65536",
+	} {
 		if validOrigin(origin) {
 			t.Fatalf("accepted origin %s", origin)
+		}
+	}
+	for _, origin := range []string{"https://localhost", "https://api.example.test.:8443/", "https://127.0.0.1:65535", "https://[::1]:8443/"} {
+		if !validOrigin(origin) {
+			t.Fatalf("rejected origin %s", origin)
 		}
 	}
 }

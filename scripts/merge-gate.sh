@@ -51,7 +51,8 @@ python3 -B validation/merge_gate.py "$evidence/go-test.jsonl" --exit-code "$go_s
   for suite in scripts/fc-template examples/e2b-code-interpreter \
     examples/smolagents-code-agent examples/langgraph-sandbox-agent examples/zero-trust-demo; do
     echo "Testing $suite"
-    python3 -B - "$suite" <<'PY'
+    "${CELLGLEN_EXAMPLE_PYTHON:-python3}" -B - "$suite" <<'PY'
+import os
 import sys
 import unittest
 
@@ -59,6 +60,8 @@ suite = unittest.defaultTestLoader.discover(sys.argv[1], pattern="test_*.py")
 if not suite.countTestCases():
     sys.exit(f"No tests collected in {sys.argv[1]}")
 result = unittest.TextTestRunner(verbosity=2).run(suite)
+if os.environ.get("CELLGLEN_REQUIRE_EXAMPLE_SDKS") == "1" and result.skipped:
+    sys.exit(f"Required loopback tests skipped in {sys.argv[1]}: {result.skipped}")
 sys.exit(not result.wasSuccessful())
 PY
   done

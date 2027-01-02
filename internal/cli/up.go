@@ -19,12 +19,17 @@ import (
 	"unicode"
 
 	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/imagespec"
+	"github.com/cwj2001/cellglen/internal/server"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 var upPresetNames = slices.DeleteFunc(fctemplate.PresetNames(), func(name string) bool {
 	return name == fctemplate.BrowserPresetName
 })
+
+const upInterpreterPort = 49999
+const upInterpreterReinit = "re-init in an unused directory with 'sudo cellglen up --preset code-interpreter --dir <new-dir>'"
 
 type upOptions struct {
 	dir                string
@@ -509,6 +514,58 @@ func runUpWithEnv(ctx context.Context, args []string, mode string, out, diag io.
 	return emitUp(res, code, hint, exit)
 }
 
+func upRegularFile(env upEnv, path string) bool {
+	m, err := env.lstat(path)
+	return err == nil && m.Exists && m.IsReg && !m.IsLink
+}
+
+func validateUpInterpreterConfig(env upEnv, path, templateID, templateDir string) error {
+	raw, err := env.readSafeConfig(path, 1<<20)
+	if err != nil {
+		return errors.New("cannot read a safe sandboxd.json")
+	}
+	cfg, err := server.DecodeConfig(raw)
+	if err != nil {
+		return errors.New("invalid sandboxd.json")
+	}
+	if !slices.Contains(cfg.HTTPPorts, upInterpreterPort) || slices.Contains(cfg.PublicAppPorts, upInterpreterPort) {
+		return fmt.Errorf("declare authenticated port %d in sandboxd.json httpPorts, never in publicAppPorts", upInterpreterPort)
+	}
+	if len(cfg.Worker.Templates) == 0 && cfg.TemplateID == templateID && cfg.Worker.TemplateDir == templateDir {
+		return nil
+	}
+	for _, t := range cfg.Worker.Templates {
+		if t.ID == templateID && t.Dir == templateDir {
+			return nil
+		}
+	}
+	return fmt.Errorf("sandboxd.json does not configure template %q at %s", templateID, safePathForDiag(templateDir))
+}
+
+func validateUpInterpreterTemplate(env upEnv, templateDir string) error {
+	path := filepath.Join(templateDir, "manifest.json")
+	raw, err := env.readSafeConfig(path, 1<<16)
+	if err != nil {
+		return fmt.Errorf("cannot read a safe application manifest at %s", safePathForDiag(path))
+	}
+	var app imagespec.Manifest
+	if err := json.Unmarshal(raw, &app); err != nil {
+		return fmt.Errorf("invalid application manifest at %s", safePathForDiag(path))
+	}
+	var build fctemplate.BuildOptions
+	fctemplate.ApplyPresetDefaults(&build, fctemplate.CodeInterpreterPresetName)
+	plan := app.Launch
+	if app.Version == 2 && plan != nil && plan.Mode == imagespec.ApplicationMode && plan.User == "user" &&
+		plan.WorkingDir == "/" && slices.Equal(plan.Command, []string{"/bin/sh", "-c", build.StartCmd}) {
+		r := plan.Readiness
+		if r != nil && r.Kind == "http" && r.Port == upInterpreterPort && r.Path == "/health" &&
+			len(r.Command) == 0 && r.TimeoutSeconds >= 1 && r.TimeoutSeconds <= 120 {
+			return nil
+		}
+	}
+	return fmt.Errorf("application manifest at %s does not launch the code interpreter with HTTP readiness on port %d", safePathForDiag(path), upInterpreterPort)
+}
+
 func executeUp(ctx context.Context, opts upOptions, mode string, diag io.Writer, env upEnv) (upResult, string, string, int) {
 	var res upResult
 	targetUser, code, hint, exit := resolveUpServiceUser(opts.user, env)
@@ -551,9 +608,8 @@ func executeUp(ctx context.Context, opts upOptions, mode string, diag io.Writer,
 		initArgs = append(initArgs, "--http-port", strconv.Itoa(port))
 	}
 	if preset.withCodeInterpreter {
-		const codeInterpreterPort = 49999
-		if !slices.Contains(opts.httpPorts, codeInterpreterPort) {
-			initArgs = append(initArgs, "--http-port", strconv.Itoa(codeInterpreterPort))
+		if !slices.Contains(opts.httpPorts, upInterpreterPort) {
+			initArgs = append(initArgs, "--http-port", strconv.Itoa(upInterpreterPort))
 		}
 		initArgs = append(initArgs, "--memory-mb", strconv.Itoa(preset.memory), "--disk-mb", strconv.Itoa(preset.diskSizeMiB))
 	}
@@ -646,7 +702,14 @@ func executeUp(ctx context.Context, opts upOptions, mode string, diag io.Writer,
 		}
 	}
 	sandboxdCfgPath := filepath.Join(deployDir, "config", "sandboxd.json")
-	if m, statErr := env.lstat(sandboxdCfgPath); statErr == nil && m.Exists && m.IsReg && !m.IsLink {
+	if upRegularFile(env, sandboxdCfgPath) {
+		if preset.withCodeInterpreter {
+			if err := validateUpInterpreterConfig(env, sandboxdCfgPath, templateID, templateDir); err != nil {
+				detail := err.Error() + "; " + upInterpreterReinit
+				res.Steps = append(res.Steps, upStepResult{Step: "init", RunAs: targetUser.Username, Status: "failed", Detail: detail, Command: initCmd})
+				return res, "incompatible_code_interpreter_config", detail, 2
+			}
+		}
 		res.Steps = append(res.Steps, upStepResult{Step: "init", RunAs: targetUser.Username, Status: "skipped", Detail: sandboxdCfgPath + " already exists", Command: initCmd})
 	} else {
 		if err := env.runAsUser(ctx, targetUser, exePath, initArgs, stepOut, stepDiag); err != nil {
@@ -655,6 +718,16 @@ func executeUp(ctx context.Context, opts upOptions, mode string, diag io.Writer,
 		}
 		res.Steps = append(res.Steps, upStepResult{Step: "init", RunAs: targetUser.Username, Status: "applied", Detail: "initialized local deployment in " + deployDir, Command: initCmd})
 		res.MemoryPoolMB, res.SandboxDomain = opts.memoryPoolMB, opts.sandboxDomain
+	}
+
+	tplManifestPath := filepath.Join(templateDir, "template.json")
+	reuseTemplate := preset.withCodeInterpreter && upRegularFile(env, tplManifestPath)
+	if reuseTemplate {
+		if err := validateUpInterpreterTemplate(env, templateDir); err != nil {
+			detail := err.Error() + "; rebuild the code-interpreter template in its configured directory or " + upInterpreterReinit
+			res.Steps = append(res.Steps, upStepResult{Step: "template_build", RunAs: "root+" + targetUser.Username, Status: "failed", Detail: detail, Command: templateCmd})
+			return res, "incompatible_code_interpreter_template", detail, 2
+		}
 	}
 
 	// Host setup installs the deployment's helper policy. Inspect that exact
@@ -713,8 +786,7 @@ func executeUp(ctx context.Context, opts upOptions, mode string, diag io.Writer,
 	// Step 5: template build — build rootfs directly as root (no sudo -n for
 	// docker/podman/tar/mkfs.ext4), hand off 0600 ext4 to targetUser, and drop
 	// to targetUser for VM snapshot capture (which uses ONLY sudo -n vmm-helper).
-	tplManifestPath := filepath.Join(templateDir, "template.json")
-	if m, statErr := env.lstat(tplManifestPath); statErr == nil && m.Exists && m.IsReg && !m.IsLink {
+	if reuseTemplate || (!preset.withCodeInterpreter && upRegularFile(env, tplManifestPath)) {
 		res.Steps = append(res.Steps, upStepResult{Step: "template_build", RunAs: "root+" + targetUser.Username, Status: "skipped", Detail: tplManifestPath + " already exists", Command: templateCmd})
 	} else {
 		diskPath, cleanupRootfs, err := env.buildRootfs(ctx, exePath, deployDir, preset, opts.withS3FS, targetUser, stepOut, stepDiag)

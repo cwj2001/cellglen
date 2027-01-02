@@ -144,7 +144,7 @@ def test_wait_refreshes_handle_and_guest_credentials(mode, source, clock):
             assert req.method == "POST" and req.headers["Prefer"] == "respond-async"
             accepted = {"sandboxID": SID, "state": "queued"}
             if source == "admission":
-                accepted["envdAccessToken"] = "retained"
+                accepted.update(envdAccessToken="retained", trafficAccessToken="retained-app")
             return httpx.Response(202, json=accepted)
         if req.url.path == V2:
             assert req.method == "GET" and req.headers["X-API-KEY"] == "key"
@@ -158,7 +158,7 @@ def test_wait_refreshes_handle_and_guest_credentials(mode, source, clock):
         if req.url.path == V2 + "/connect":
             connects.append(req.method)
             assert json.loads(req.content) == {}  # no lease extension
-            return httpx.Response(200, json=DESCRIPTOR)
+            return httpx.Response(200, json={**DESCRIPTOR, "trafficAccessToken": "connected-app"})
         assert str(req.url) == DATA + "/files?path=log"
         assert req.headers["X-Access-Token"] == {"admission": "retained", "get": "refreshed",
                                                  "connect": "guest-token"}[source]
@@ -167,6 +167,8 @@ def test_wait_refreshes_handle_and_guest_credentials(mode, source, clock):
     async def run():
         async with async_client(handler) as cg:
             box = await cg.create("base", respond_async=True)
+            observed = await box.refresh()
+            assert observed.envd_access_token is None and observed.traffic_access_token is None
             info = await box.wait_ready(poll_interval=0.25)
             assert info is box.info and await box.get_file("log") == b"up"
             return info
@@ -176,10 +178,13 @@ def test_wait_refreshes_handle_and_guest_credentials(mode, source, clock):
     else:
         with client(handler) as cg:
             box = cg.create("base", respond_async=True)
+            observed = box.refresh()
+            assert observed.envd_access_token is None and observed.traffic_access_token is None
             info = box.wait_ready(poll_interval=0.25)
             assert info is box.info and box.get_file("log") == b"up"
     assert info.state == "running" and info.envd_version == "ready" and info.metadata == {"stage": "test"}
-    assert clock == [0.25, 0.25] and connects == (["POST"] if source == "connect" else [])
+    assert info.traffic_access_token == {"admission": "retained-app", "connect": "connected-app", "get": None}[source]
+    assert clock == [0.25] and connects == (["POST"] if source == "connect" else [])
 
 
 @pytest.mark.parametrize("details,message", [

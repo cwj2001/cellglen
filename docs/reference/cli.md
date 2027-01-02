@@ -12,6 +12,12 @@ cellglen sandbox list -o json
 cellglen --config /private/config.json template list
 ```
 
+### SDK environment and CA (v0.9.9+)
+
+`cellglen env [--profile NAME] [--shell sh|fish|powershell|dotenv|json]` prints SDK origins, **the management API key**, optional sandbox domain and TLS trust settings. Disable tracing and never log stdout. Use the [status-checked quickstart](../getting-started/quickstart.md). Shell formats clear a stale `E2B_DOMAIN` when switching to a profile without a domain; JSON and dotenv omit it. `cellglen ca path` and `cellglen ca print` show the selected CA path or PEM certificates.
+
+The API key is not a sandbox token. The master `X-Access-Token` works on `envd` and declared `httpPorts`; `E2b-Traffic-Access-Token` is application-only and always returns `401` on `49983`. Both must match when sent together. See [what each credential permits](../operations/security.md#what-each-credential-permits).
+
 ## Bootstrap, cluster, host, and service commands
 
 Operate on local files, PostgreSQL, or systemd (no remote client profile required). Host/service writes require root; preview supported changes with `--dry-run`.
@@ -19,6 +25,8 @@ Operate on local files, PostgreSQL, or systemd (no remote client profile require
 <a id="version-guided-bootstrap-up-daemon-roles-serve-artifacts-and-init"></a>
 
 ### Bootstrap and foreground services
+
+`init` and `up` accept repeatable `--http-port PORT`. `init` also accepts repeatable `--template-alias NAME=ID`. `up --preset code-interpreter` adds authenticated port `49999` and checks the port and launch manifest before reusing an installation. Rebuild pre-v0.9.9 interpreter images; do not use `publicAppPorts` to work around a missing declaration.
 
 | Command | Behavior |
 | --- | --- |

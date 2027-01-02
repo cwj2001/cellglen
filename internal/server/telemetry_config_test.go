@@ -66,6 +66,32 @@ func TestTemplateAliasesConfig(t *testing.T) {
 	}
 }
 
+func TestDecodeTemplateAliasesRejectsDuplicates(t *testing.T) {
+	for _, tc := range []struct{ name, data string }{
+		{"repeated key", `{"templateAliases":{"base":"one","base":"two"}}`},
+		{"escaped key", `{"templateAliases":{"base":"one","b\u0061se":"two"}}`},
+		{"repeated field", `{"templateAliases":{"base":"one"},"templateAliases":{"other":"two"}}`},
+		{"escaped field", `{"templateAliases":null,"templateAlias\u0065s":{"base":"one"}}`},
+		{"folded field", `{"TemplateAliases":{"base":"one"},"templateAliases":null}`},
+		{"repeated null", `{"templateAliases":null,"templateAliases":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(tc.data)
+			if _, err := server.DecodeConfig(data); err == nil || !strings.Contains(err.Error(), "duplicate") {
+				t.Fatalf("DecodeConfig did not reject duplicate aliases: %v", err)
+			}
+			if _, err := server.Load(persistTelemetryConfig(t, data)); err == nil || !strings.Contains(err.Error(), "duplicate") {
+				t.Fatalf("Load did not reject duplicate aliases: %v", err)
+			}
+		})
+	}
+	cfg, err := server.DecodeConfig([]byte(`{"templateAliases":{"b\u0061se":"one","other":"two"},"templateID":"test"}`))
+	if err != nil || len(cfg.TemplateAliases) != 2 || cfg.TemplateAliases["base"] != "one" ||
+		cfg.TemplateAliases["other"] != "two" || cfg.TemplateID != "test" {
+		t.Fatalf("valid aliases not decoded: %v, %v", cfg.TemplateAliases, err)
+	}
+}
+
 func TestUnexpectedExitSweepConfig(t *testing.T) {
 	for _, tc := range []struct{ input, want int }{{-2, 0}, {-1, -1}, {0, 5}, {1, 1}, {300, 300}, {301, 0}} {
 		controller, node := telemetryConfigFixtures()

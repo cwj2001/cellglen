@@ -17,12 +17,15 @@ const envHelp = `Usage: cellglen env [--shell sh|fish|powershell|dotenv|json] [-
 Print E2B, CellGlen, and TLS environment variables for the selected profile.
 
 Examples:
-  sh:         eval "$(cellglen env)"
+  sh:         settings=$(cellglen env) && eval "$settings"; unset settings
   fish:       cellglen env --shell fish | source
   PowerShell: cellglen env --shell powershell | Out-String | Invoke-Expression
 
 Use --shell dotenv with a .env reader that disables variable interpolation
 (e.g. python-dotenv with interpolate=False). Do not source it as shell code.
+
+Shell output unsets E2B_DOMAIN if the profile has no sandbox domain.
+The dotenv and JSON formats omit it instead.
 
 Stdout contains the management API key in every format. Do not log, share,
 or write it to a file readable by others.
@@ -60,16 +63,16 @@ func runEnv(args []string, gf globalFlags, out, diag io.Writer) int {
 	if f.NArg() != 0 {
 		return onboardingError(diag, "invalid_arguments", hintErr("env takes no positional arguments"))
 	}
-	var line string
+	var line, unsetDomain string
 	var escape func(string) string
 	switch *shell {
 	case "sh":
-		line = "export %s='%s'\n"
+		line, unsetDomain = "export %s='%s'\n", "unset E2B_DOMAIN\n"
 		escape = func(s string) string { return strings.ReplaceAll(s, "'", `'"'"'`) }
 	case "fish":
-		line, escape = "set -gx -- %s '%s'\n", fishEnvEscaper.Replace
+		line, unsetDomain, escape = "set -gx -- %s '%s'\n", "set -e E2B_DOMAIN\n", fishEnvEscaper.Replace
 	case "powershell":
-		line, escape = "$env:%s = '%s'\n", powershellEnvEscaper.Replace
+		line, unsetDomain, escape = "$env:%s = '%s'\n", "Remove-Item Env:E2B_DOMAIN -ErrorAction SilentlyContinue\n", powershellEnvEscaper.Replace
 	case "dotenv":
 		line, escape = "%s=\"%s\"\n", dotenvEnvEscaper.Replace
 	case "json":
@@ -86,6 +89,9 @@ func runEnv(args []string, gf globalFlags, out, diag io.Writer) int {
 	}
 	if !utf8.ValidString(key) || strings.IndexByte(p.CAFile, 0) >= 0 {
 		return onboardingError(diag, "invalid_credentials_or_trust", hintErr("management API key or CA path cannot be exported as text"))
+	}
+	if err := readCACertificates(p.CAFile, nil); err != nil {
+		return onboardingError(diag, "invalid_credentials_or_trust", err)
 	}
 	api := strings.TrimRight(p.ManagementOrigin, "/")
 	data := strings.TrimRight(cmp.Or(p.DataOrigin, p.ManagementOrigin), "/")
@@ -113,6 +119,11 @@ func runEnv(args []string, gf globalFlags, out, diag io.Writer) int {
 		}
 		return 0
 	}
+	if p.SandboxDomain == "" && unsetDomain != "" {
+		if _, err := io.WriteString(out, unsetDomain); err != nil {
+			return 1
+		}
+	}
 	for _, v := range variables {
 		if v.value != "" {
 			if _, err := fmt.Fprintf(out, line, v.name, escape(v.value)); err != nil {
@@ -137,13 +148,23 @@ func runCA(args []string, gf globalFlags, out, diag io.Writer) int {
 		}
 		return 0
 	}
-	data, err := trustRead(p.CAFile)
-	if err != nil {
+	var certs bytes.Buffer
+	if err := readCACertificates(p.CAFile, &certs); err != nil {
 		return onboardingError(diag, "invalid_credentials_or_trust", err)
 	}
-	// A misconfigured CA bundle may include a private key or other PEM blocks.
-	// Print only parsed certificates, with original certificate DER intact.
-	var certs bytes.Buffer
+	if _, err := certs.WriteTo(out); err != nil {
+		return 1
+	}
+	return 0
+}
+
+// A misconfigured CA bundle may contain other PEM blocks. Return only parsed
+// certificates. With no output buffer, verify that at least one is present.
+func readCACertificates(path string, certs *bytes.Buffer) error {
+	data, err := trustRead(path)
+	if err != nil {
+		return err
+	}
 	for len(data) != 0 {
 		block, rest := pem.Decode(data)
 		if block == nil {
@@ -156,15 +177,15 @@ func runCA(args []string, gf globalFlags, out, diag io.Writer) int {
 		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
 			continue
 		}
-		if err := pem.Encode(&certs, block); err != nil {
-			return 1
+		if certs == nil {
+			return nil
+		}
+		if err := pem.Encode(certs, block); err != nil {
+			return err
 		}
 	}
-	if certs.Len() == 0 {
-		return onboardingError(diag, "invalid_credentials_or_trust", hintErr("CA file contains no valid PEM certificate: "+safePathForDiag(p.CAFile)))
+	if certs == nil || certs.Len() == 0 {
+		return hintErr("CA file contains no valid PEM certificate: " + safePathForDiag(path))
 	}
-	if _, err := certs.WriteTo(out); err != nil {
-		return 1
-	}
-	return 0
+	return nil
 }

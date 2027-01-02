@@ -69,7 +69,7 @@ class LoopbackCase(unittest.TestCase):
         self.assertNotIn("error", [e["type"] for e in events])
         return events
 
-    def run_sdk(self, script, expected):
+    def run_sdk(self, script, expected, *args):
         api = ThreadingHTTPServer(("127.0.0.1", 0), Management)
         api.events = []
         host, port = self.serve(api)
@@ -77,14 +77,17 @@ class LoopbackCase(unittest.TestCase):
             env = {k: os.environ[k] for k in ("PATH", "PYTHONPATH", "TMPDIR") if k in os.environ}
             env.update(HOME=home, HF_HUB_OFFLINE="1", LANGSMITH_TRACING="false", E2B_API_KEY="loopback-only",
                        E2B_API_URL=f"http://{host}:{port}", E2B_SANDBOX_URL="http://%s:%d" % self.address)
-            result = subprocess.run([sys.executable, "-B", script, "--offline-model"], cwd=home, env=env,
+            result = subprocess.run([sys.executable, "-B", script, *(args or ("--offline-model",))], cwd=home, env=env,
                                     timeout=30, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertEqual(result.stdout.strip().splitlines()[-1], expected)
+        self.assertEqual(result.stdout.rstrip("\n").rsplit("\n", 1)[-1], expected)
         self.assertEqual(api.events, ["create", "delete"])
 
 
 def requires_sdk(*modules):
     packages = ("e2b_code_interpreter", *modules)
-    return unittest.skipUnless(all(importlib.util.find_spec(name) is not None for name in packages),
-                               "install " + ", ".join(packages) + " for the full SDK lifecycle")
+    missing = [name for name in packages if importlib.util.find_spec(name) is None]
+    message = "Missing example SDKs: " + ", ".join(missing)
+    if missing and os.environ.get("CELLGLEN_REQUIRE_EXAMPLE_SDKS") == "1":
+        raise ImportError(message)
+    return unittest.skipIf(bool(missing), message)

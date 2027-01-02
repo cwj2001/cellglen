@@ -132,6 +132,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	if err != nil {
 		return nil, err
 	}
+	cfg.TemplateAliases = maps.Clone(cfg.TemplateAliases)
 	var certExpiry time.Time
 	if cfg.TLS != nil {
 		if err := cfg.BindControllerTLS(); err != nil {

@@ -5,11 +5,14 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import socket
+import sys
 import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import codeinterp_server as server
@@ -184,6 +187,18 @@ class InterpreterTests(unittest.TestCase):
             self.assertLessEqual(event["timestamp"], after)
         self.assertEqual(text_of(events, "result"), "10")
 
+    def test_ndjson_escapes_unicode_line_and_paragraph_separators(self):
+        text = "line\u2028paragraph\u2029end"
+        code = f"print({text!r}); display({text!r}); raise ValueError({text!r})"
+        with self.client.request("POST", "/execute", {"code": code}) as response:
+            self.assertEqual(response.status, 200)
+            lines = response.read().decode().splitlines()
+        events = [json.loads(line) for line in lines]
+        self.assertEqual(text_of(events, "stdout"), text + "\n")
+        self.assertEqual(text_of(events, "result"), text)
+        self.assertEqual(events_of(events, "error")[0]["value"], text)
+        self.assertEqual(events[-1]["type"], "end_of_execution")
+
     def test_python_environment_restored_after_exception(self):
         self.client.execute("import os; os.environ['CI_EXISTING'] = 'original'")
         original = os.environ.get("CI_EXISTING")
@@ -244,6 +259,13 @@ class InterpreterTests(unittest.TestCase):
             self.assertEqual(new[0]["execution_count"], 1)
             self.assertEqual(text_of(new, "stdout"), cwd + "\n")
 
+    def test_bash_reads_its_script_from_procfs(self):
+        events = self.client.execute(
+            '[[ -p "$0" ]] && printf "%s\\n" "${0%/*}"', language="bash"
+        )
+        self.assertEqual(text_of(events, "stdout"), "/proc/self/fd\n")
+        self.assertFalse(events_of(events, "error"))
+
     def test_flat_rich_results_and_display(self):
         events = self.client.execute(
             "class Rich:\n"
@@ -295,6 +317,45 @@ class InterpreterTests(unittest.TestCase):
                 for result in events_of(self.client.execute("2"), "result")
             )
         )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("matplotlib"), "optional matplotlib is not installed"
+    )
+    def test_matplotlib_snapshots_figures_before_rendering(self):
+        events = self.client.execute(
+            "import matplotlib.pyplot as plt\n"
+            "first = plt.figure(1); second = plt.figure(2)\n"
+            "save_first = first.savefig\n"
+            "def unexpected(*args, **kwargs):\n"
+            "    raise AssertionError('rendered replacement figure')\n"
+            "def change_registry(*args, **kwargs):\n"
+            "    plt.close(second)\n"
+            "    plt.figure(2).savefig = unexpected\n"
+            "    save_first(*args, **kwargs)\n"
+            "first.savefig = change_registry"
+        )
+        self.assertFalse(events_of(events, "error"))
+        plots = [event for event in events_of(events, "result") if event.get("png")]
+        self.assertEqual(len(plots), 2)
+        followup = self.client.execute("plt.get_fignums()")
+        self.assertEqual(text_of(followup, "result"), "[]")
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("matplotlib"), "optional matplotlib is not installed"
+    )
+    def test_matplotlib_closes_unrendered_figures_after_a_save_error(self):
+        events = self.client.execute(
+            "import matplotlib.pyplot as plt\n"
+            "first = plt.figure(1); second = plt.figure(2)\n"
+            "def broken(*args, **kwargs):\n"
+            "    raise RuntimeError('broken figure')\n"
+            "first.savefig = broken"
+        )
+        self.assertEqual(events_of(events, "error")[0]["value"], "broken figure")
+        followup = self.client.execute("plt.get_fignums()")
+        self.assertEqual(followup[0]["execution_count"], 2)
+        self.assertEqual(text_of(followup, "result"), "[]")
+        self.assertFalse(any("png" in event for event in events_of(followup, "result")))
 
     def test_request_validation_and_body_limit(self):
         for payload, status in (
@@ -350,6 +411,29 @@ class InterpreterTests(unittest.TestCase):
                     text_of([json.loads(line) for line in response], "result"), "12"
                 )
 
+    def test_rejects_invalid_retirement_bodies_before_mutating_context(self):
+        status, context = self.client.json("POST", "/contexts", {})
+        self.assertEqual(status, 200)
+        path = f"/contexts/{context['id']}"
+        options = {"context_id": context["id"]}
+        self.client.execute("preserved = 42", **options)
+        for method, url in (("POST", path + "/restart"), ("DELETE", path)):
+            for body in ({"unexpected": True}, b"{", b"[]", b"null", b" "):
+                with (
+                    self.subTest(method=method, body=body),
+                    self.client.request(method, url, body) as response,
+                ):
+                    self.assertEqual(response.status, 400)
+        events = self.client.execute("preserved", **options)
+        self.assertEqual(events[0]["execution_count"], 2)
+        self.assertEqual(text_of(events, "result"), "42")
+        self.assertEqual(self.client.json("POST", path + "/restart", {}), (200, None))
+        restarted = self.client.execute("'preserved' in globals()", **options)
+        self.assertEqual(restarted[0]["execution_count"], 1)
+        self.assertEqual(text_of(restarted, "result"), "False")
+        self.assertEqual(self.client.json("DELETE", path, {}), (200, None))
+        self.assertNotIn(context, self.client.json("GET", "/contexts")[1])
+
     def test_context_limit_counts_defaults_and_releases_deletion(self):
         for _ in range(server.MAX_CONTEXTS - len(server.LANGUAGES)):
             status, context = self.client.json("POST", "/contexts", {})
@@ -401,6 +485,52 @@ class InterpreterTests(unittest.TestCase):
                 tail = list(stream)
                 self.assertEqual(text_of(tail, "result"), "19")
                 self.assertEqual(tail[-1]["type"], "end_of_execution")
+
+    def test_late_subprocess_output_cannot_reach_the_next_cell(self):
+        child = (
+            "from pathlib import Path\n"
+            "import os, sys, time\n"
+            "gate, done = map(Path, sys.argv[1:])\n"
+            "while not gate.exists(): time.sleep(0.01)\n"
+            "for fd in (1, 2):\n"
+            "    try: os.write(fd, b'output from previous cell\\n')\n"
+            "    except BrokenPipeError: pass\n"
+            "done.touch()"
+        )
+        for language in server.LANGUAGES:
+            with (
+                self.subTest(language=language),
+                tempfile.TemporaryDirectory() as root,
+                patch.object(server, "EXECUTION_TIMEOUT", 4),
+            ):
+                gate, done = (str(Path(root) / name) for name in ("gate", "done"))
+                argv = [sys.executable, "-c", child, gate, done]
+                if language == "python":
+                    first = (
+                        "from pathlib import Path\nimport subprocess, time, sys\n"
+                        f"saved = 42\nchild = subprocess.Popen({argv!r})\n"
+                        "print('first')"
+                    )
+                    second = (
+                        f"Path({gate!r}).touch()\n"
+                        f"while not Path({done!r}).exists(): time.sleep(0.01)\n"
+                        "child.wait()\nprint(saved)\nprint('current stderr', file=sys.stderr)"
+                    )
+                else:
+                    first = f"saved=42\n{shlex.join(argv)} &\nprintf 'first\\n'"
+                    second = (
+                        f": > {shlex.quote(gate)}\n"
+                        f"while [[ ! -e {shlex.quote(done)} ]]; do sleep 0.01; done\n"
+                        "printf '%s\\n' \"$saved\"; printf 'current stderr\\n' >&2"
+                    )
+                initial_events = self.client.execute(first, language=language)
+                self.assertEqual(text_of(initial_events, "stdout"), "first\n")
+                self.assertFalse(events_of(initial_events, "error"))
+                events = self.client.execute(second, language=language)
+                self.assertFalse(events_of(events, "error"))
+                self.assertEqual(events[0]["execution_count"], 2)
+                self.assertEqual(text_of(events, "stdout"), "42\n")
+                self.assertEqual(text_of(events, "stderr"), "current stderr\n")
 
     def test_disconnecting_a_queued_run_does_not_cancel_the_active_run(self):
         with (
@@ -486,6 +616,47 @@ class InterpreterTests(unittest.TestCase):
         self.assertEqual(events[-1]["type"], "end_of_execution")
         self.assertEqual(text_of(self.client.execute("9", **options), "result"), "9")
 
+    def test_split_utf8_counts_raw_and_rendered_bytes_independently(self):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(server, "MAX_OUTPUT", 64),
+            patch.object(server, "EXECUTION_TIMEOUT", 4),
+        ):
+            gate = Path(root) / "gate"
+            code = (
+                "import os, time\n"
+                "os.write(1, b'a' * 61 + b'\\xe2')\n"
+                f"while not os.path.exists({str(gate)!r}): time.sleep(0.01)\n"
+                "os.write(1, b'\\x98\\x83')\n"
+                "os.write(2, b'\\xe2')\nNone"
+            )
+            with self.client.stream(code) as (_, stream):
+                self.assertEqual(next(stream)["type"], "number_of_executions")
+                self.assertEqual(next(stream)["text"], "a" * 61)
+                gate.touch()
+                events = list(stream)
+            self.assertEqual(text_of(events, "stdout"), "☃")
+            self.assertEqual(text_of(events, "stderr"), "�")
+            self.assertFalse(events_of(events, "error"))
+            self.assertEqual(events[-1]["type"], "end_of_execution")
+
+    def test_raw_and_rendered_utf8_each_enforce_their_own_limit(self):
+        with (
+            patch.object(server, "MAX_OUTPUT", 64),
+            patch.object(server, "EXECUTION_TIMEOUT", 2),
+        ):
+            for data in ("b'a' * 64 + b'\\xe2'", "b'\\xff' * 22"):
+                with self.subTest(data=data):
+                    # The incomplete byte exceeds the raw limit before it is
+                    # decoded; invalid characters expand past the rendered limit.
+                    events = self.client.execute(
+                        f"import os, time\nos.write(1, {data})\ntime.sleep(10)"
+                    )
+                    self.assertEqual(
+                        events_of(events, "error")[0]["name"], "OutputLimitExceeded"
+                    )
+                    self.assertEqual(events[-1]["type"], "end_of_execution")
+
     def test_output_limit_and_frame_count_are_enforced(self):
         with patch.object(server, "MAX_OUTPUT", 2048):
             for code in (
@@ -510,6 +681,33 @@ class InterpreterTests(unittest.TestCase):
 
 
 class ConnectionTests(unittest.TestCase):
+    def test_home_uses_passwd_or_server_cwd_only_when_unset(self):
+        passwd = SimpleNamespace(pw_dir="/passwd-home")
+        for home, lookup, expected in (
+            (None, {"return_value": passwd}, passwd.pw_dir),
+            (None, {"side_effect": KeyError}, None),
+            ("/explicit-home", {"side_effect": KeyError}, "/explicit-home"),
+            ("", {"side_effect": KeyError}, ""),
+        ):
+            with (
+                self.subTest(home=home, lookup=lookup),
+                patch.dict(os.environ),
+                patch.object(server.pwd, "getpwuid", **lookup),
+            ):
+                if home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = home
+                with loopback() as address:
+                    client = Client(address)
+                    status, contexts = client.json("GET", "/contexts")
+                    self.assertEqual(status, 200)
+                    wanted = contexts[0]["cwd"] if expected is None else expected
+                    python = client.execute("import os\nprint(os.environ['HOME'])")
+                    bash = client.execute('printf "%s\\n" "$HOME"', language="bash")
+                    self.assertEqual(text_of(python, "stdout"), wanted + "\n")
+                    self.assertEqual(text_of(bash, "stdout"), wanted + "\n")
+
     def test_connection_limit_rejects_before_spawning_handler(self):
         with patch.object(server, "MAX_CONNECTIONS", 2), loopback() as address:
             client = Client(address)

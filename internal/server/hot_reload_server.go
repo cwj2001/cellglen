@@ -5,9 +5,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/x509"
-	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"slices"
 	"sync"
@@ -250,10 +248,8 @@ func (h *ServerHotReloader) reload(ctx context.Context, rotateRoles bool, reload
 		return errors.New("cannot read private controller configuration")
 	}
 	defer clear(data)
-	var cfg Config
-	d := json.NewDecoder(bytes.NewReader(data))
-	d.DisallowUnknownFields()
-	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF || cfg.ClusterID != h.cluster || (cfg.TLS != nil) != (h.Cert != nil) {
+	cfg, err := decodeControllerJSON(bytes.NewReader(data))
+	if err != nil || cfg.ClusterID != h.cluster || (cfg.TLS != nil) != (h.Cert != nil) {
 		return errors.New("invalid controller reload configuration")
 	}
 	// Normalize validates both hashes before any credential is published.

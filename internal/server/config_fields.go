@@ -39,17 +39,32 @@ func DecodeConfig(data []byte) (Config, error) {
 	return decodeConfig(bytes.NewReader(data))
 }
 
-func decodeConfig(source io.Reader) (Config, error) {
+// Keep Config a plain struct for callers that embed it or supply maps in Go.
+// The wire-only field shadows the map so it can reject even repeated nulls.
+func decodeControllerJSON(source io.Reader) (Config, error) {
 	var cfg Config
+	wire := struct {
+		*Config
+		TemplateAliases templateAliasesJSON `json:"templateAliases"`
+	}{Config: &cfg}
+
 	decoder := json.NewDecoder(source)
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&cfg); err != nil {
+	if err := decoder.Decode(&wire); err != nil {
 		return cfg, err
 	}
 	if err := decoder.Decode(&struct{}{}); err != io.EOF {
 		return cfg, errors.New("configuration must contain one JSON object")
 	}
-	var err error
+	cfg.TemplateAliases = wire.TemplateAliases.values
+	return cfg, nil
+}
+
+func decodeConfig(source io.Reader) (Config, error) {
+	cfg, err := decodeControllerJSON(source)
+	if err != nil {
+		return cfg, err
+	}
 	if cfg.ManagementBodyTimeoutSeconds, err = managementjson.NormalizeAllowanceSeconds(cfg.ManagementBodyTimeoutSeconds); err != nil {
 		return cfg, err
 	}

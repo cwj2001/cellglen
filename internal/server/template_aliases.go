@@ -1,12 +1,42 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 )
+
+type templateAliasesJSON struct {
+	seen   bool
+	values map[string]string
+}
+
+func (a *templateAliasesJSON) UnmarshalJSON(data []byte) error {
+	if a.seen {
+		return errors.New("duplicate templateAliases field")
+	}
+	a.seen = true
+	if bytes.Equal(data, []byte("null")) {
+		return nil
+	}
+	fields, err := decodeStrictJSONObject(data)
+	if err != nil {
+		return err
+	}
+	a.values = make(map[string]string, len(fields))
+	for name, raw := range fields {
+		var target string
+		if err := json.Unmarshal(raw, &target); err != nil {
+			return err
+		}
+		a.values[name] = target
+	}
+	return nil
+}
 
 // ValidateTemplateAliases keeps operator aliases single-hop and separate from
 // snapshot IDs, which select restore rather than fresh admission.
@@ -25,10 +55,12 @@ func ValidateTemplateAliases(aliases map[string]string) error {
 	return nil
 }
 
+var errTemplateCatalogIncomplete = errors.New("template catalog is incomplete")
+
 // Only fresh user creates (including batch items) and alias discovery may
 // substitute a name. Recovery, create intents and failover use resolveTemplate.
 func (s *sandboxGateway) resolveUserTemplateAlias(ctx context.Context, requested string) (id, manifest, buildID string, err error) {
-	target, configured := s.cfg.TemplateAliases[requested]
+	target, configured := s.liveConfig().TemplateAliases[requested]
 	if !configured {
 		if requested != "code-interpreter-v1" {
 			return s.resolveTemplate(ctx, requested)
@@ -39,7 +71,7 @@ func (s *sandboxGateway) resolveUserTemplateAlias(ctx context.Context, requested
 	// A reservation, even an unfinished one, masks the fallback. Require
 	// authoritative absence rather than interpreting a stale cache or an
 	// unavailable metadata service as permission to run a different image.
-	for _, name := range [...]string{requested, target} {
+	for index, name := range [...]string{requested, target} {
 		rec, err := s.lookupCachedTemplateFresh(ctx, name)
 		if err == nil {
 			return rec.templateID, rec.manifestSHA256, rec.buildID, rec.publicationError()
@@ -49,8 +81,12 @@ func (s *sandboxGateway) resolveUserTemplateAlias(ctx context.Context, requested
 		}
 		// A degraded static entry still owns its name. Readiness is a
 		// placement decision, not a reason to select a fallback.
-		if s.router.hasTemplateName(name, "") {
+		exactStaticExists, catalogComplete := s.router.staticTemplateStatus(name)
+		if exactStaticExists {
 			return name, "", "", nil
+		}
+		if index == 0 && !catalogComplete {
+			return "", "", "", errTemplateCatalogIncomplete
 		}
 	}
 	// Keep normal placement's distinction between absent and unobserved.

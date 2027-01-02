@@ -76,6 +76,8 @@ Controller, node-agent and data-gateway configs accept `managementBodyTimeoutSec
 
 ## Controller: `server.Config`
 
+**Application authentication:** the master `X-Access-Token` remains valid on `envd` and declared `httpPorts`. `E2b-Traffic-Access-Token` is limited to application HTTP ports and always returns `401` on `49983`. Both headers must match when present together. `allowPublicTraffic: false` asserts authenticated-only access; it does not modify the separate operator opt-in `publicAppPorts`. Keep `49999` private. See the [credential matrix](../operations/security.md#what-each-credential-permits).
+
 | JSON field | Required / default | Purpose and constraints |
 | --- | --- | --- |
 | `listen` | Required | Listener in `host:port` form. Without `tls`, only an explicit loopback IP is allowed. Use HTTPS for normal deployments and SDK clients. |
@@ -87,6 +89,7 @@ Controller, node-agent and data-gateway configs accept `managementBodyTimeoutSec
 | `postgresMaxIdleConns` | `4` | Maximum idle connections in that pool (`1`–`postgresMaxOpenConns`). Requires `postgresDsnFile`. Leave both pool settings unset until all controllers support them. |
 | PostgreSQL failover | Explicit URI hosts | A private DSN can list multiple hosts, e.g. `postgres://operator@pg-a:5432,pg-b:5432/cellglen?sslmode=verify-full&target_session_attrs=read-write`. Every host must satisfy the TLS policy. Replace the file atomically to rotate the password for new connections; endpoint or policy changes require reconfiguration. |
 | `templateId` | Required for local single-template mode; optional default in remote or multi-template mode | Logical default template ID in the controller's bounded identifier form. Requests to `POST /v2/sandboxes` that omit `templateID` use this default when configured, and are refused with `400` when omitted and no default is set. In local multi-template mode, a nonempty `templateId` must appear in `worker.templates` with matching baseline `worker` geometry. |
+| `templateAliases` | Empty map | Up to 64 unique name-to-ID mappings, e.g. `{"base":"python"}`. No self-maps or chains. Exact managed or static names take precedence. Fresh creates and discovery return `503` rather than substitute an alias when a node catalog has not been observed. Pinned restores and failover do not use this map. |
 | `managementBodyTimeoutSeconds` | `10` when omitted or zero | Whole-second management JSON [input allowance](#management-json-input-allowance). |
 | `defaultTimeoutSeconds` | Required, positive | Default lifetime for requests that start a new sandbox and omit `timeout`. Must not exceed `maxTimeoutSeconds`. |
 | `maxTimeoutSeconds` | Required, at most `86400` | Maximum **per-request** timeout in seconds, not a command deadline or a total age limit. Repeated lease extensions can keep a sandbox running longer than this interval from creation. Must be positive and at least `defaultTimeoutSeconds`. |
@@ -104,7 +107,7 @@ Controller, node-agent and data-gateway configs accept `managementBodyTimeoutSec
 | `egress` | Deny | Additional network ceiling for [scoped orchestrators](api.md#scoped-orchestrators), using the helper ceiling format. Grant named credentials explicitly. PostgreSQL-backed controllers share quota counts; single-process memory quotas reset on restart. |
 | `tcpTlsListen`, `tcpDomain`, `tcpTls` | Local listener disabled without `tcpTlsListen` | Separate `host:port` listener for [native TLS endpoints](api.md#native-tls-endpoints). `tcpDomain` defaults to `sandboxDomain`. Provide wildcard DNS and a matching certificate for that suffix. Use `tcpTls: {"certFile":"/path/to/cert.pem","keyFile":"/path/to/key.pem"}` for a dedicated reloadable identity. |
 | `tcpPublicPort` | Local `tcpTlsListen` port if configured | Controller-advertised TCP TLS port (`1..65535`); does not start a listener. Without `tcpTlsListen` on the controller, **you must set `tcpDomain` explicitly** to match the standalone data gateway. `sandboxDomain` is not a fallback in this mode. |
-| `publicAppPorts` | Empty (all require `X-Access-Token`) | Optional operator opt-in list of distinct application ports (`1..65535`, excluding `49983`) accessible without `X-Access-Token`. In local mode, every port must be declared in `httpPorts`. |
+| `publicAppPorts` | Empty (authentication required) | Optional operator opt-in list of distinct application ports (`1..65535`, excluding `49983`) accessible anonymously. In local mode, every port must be declared in `httpPorts`. |
 | `worker` | Required | Worker profile described below. CPU/RAM/disk and operation-timeout metadata are checked in both modes; local mode also opens the native files and runtime home. |
 | `nodeResources` | Required for local execution | Local resource pool. Remote execution nodes manage their own pools. |
 | `apiKeySha256` | Required | SHA-256 hex digest that decodes to 32 bytes. Clients send the original key in a single `X-API-KEY` header, never the digest. |
@@ -173,7 +176,7 @@ The controller learns and pins the incarnation of an initialized node; you do no
 | `nodeResources` | Required | Persistent resource pool shared by every template on this node. |
 | `storageBindings` | May be empty | Catalog of unique trusted bindings. Every entry is validated, even if the first request selects no binding. |
 | `httpPorts` | Empty: envd only | Default guest application ports in `1..65535`, excluding `49983` and duplicates. On direct-peer nodes the [live node policy](api.md#internal-operator-and-transport-routes) can override this list. |
-| `publicAppPorts` | Empty (all require `X-Access-Token`) | Optional subset of `httpPorts` (excluding `49983`) allowing unauthenticated application traffic on this node. |
+| `publicAppPorts` | Empty (authentication required) | Optional subset of `httpPorts` (excluding `49983`) allowing unauthenticated application traffic on this node. |
 | `checkpointStore` | Omitted | Optional private host-side artifact backend. |
 | `volumes` | Omitted | Use `{"backend":"object","catalogMode":"controller"}` with the controller's object prefix and `checkpointStore`. The node uses role mTLS to manage its leases, not the controller's database credentials. This mode is the default for remote object storage without a DSN. Only the controller runs shared cleanup. Remote object storage cannot use `local-sqlite`. `maxTotalBytes` is a local-backend quota; omit it or use `0` for object storage. |
 | `templateStore`, `templateCacheDir` | Omitted | `templateStore` selects the shared bundle store (`{localDir\|s3, prefix?}`) for live mTLS sync. New bundles are installed under `worker.home/snapshots/template-<identity>`. `templateCacheDir` is used only for legacy recovery and migration. |
@@ -548,7 +551,7 @@ Firecracker checkpoints store either self-contained `manifest v1` (`FCSPRS2`) sp
 | `listen` | Required public HTTPS listener in `host:port` form. |
 | `sandboxDomain` | Optional DNS suffix enabling `getHost` subdomain routing (`<port>-<sandboxID>.<sandboxDomain>`). |
 | `allowScopedPortCookie`, `scopedPortCookieSameSite` | Enable [browser previews](../guides/application-http.md#browser-previews) on this gateway. Disabled by default; `lax` is the default, `none` requires public TLS. |
-| `publicAppPorts` | Optional operator opt-in list of distinct application ports (`1..65535`, excluding `49983`) forwarded without `X-Access-Token` (must also be permitted on the target execution node). |
+| `publicAppPorts` | Optional operator opt-in list of distinct application ports (`1..65535`, excluding `49983`) forwarded without authentication (must also be permitted on the target execution node). |
 | `publicTls.certFile`, `publicTls.keyFile` | Public server certificate and private `0600` key. Uses TLS 1.3 without requiring public client certificates. |
 | `clusterId` | Required bounded cluster identifier matching the nodes and controller. |
 | `gatewayIdentity` | Required distinct bounded data-role identity. Must match the private client certificate and appear in node `dataGatewayIdentities`. |

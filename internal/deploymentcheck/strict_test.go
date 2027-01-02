@@ -34,6 +34,12 @@ func TestStrictConfigurationInputs(t *testing.T) {
 		{"escaped duplicate field", func(_ *testing.T, raw string) []byte {
 			return []byte(raw[:len(raw)-1] + `,"li\u0073ten":"0.0.0.0:8443"}`)
 		}},
+		{"escaped duplicate templateAliases field", func(_ *testing.T, raw string) []byte {
+			return []byte(raw[:len(raw)-1] + `,"templateAliases":null,"templateAlias\u0065s":{"base":"test"}}`)
+		}},
+		{"escaped duplicate templateAliases key", func(_ *testing.T, raw string) []byte {
+			return []byte(raw[:len(raw)-1] + `,"templateAliases":{"base":"one","b\u0061se":"two"}}`)
+		}},
 		{"nested duplicate field", func(t *testing.T, raw string) []byte {
 			return []byte(replaceOnce(t, raw, `"cpuCount":1`, `"cpuCount":1,"cpuCount":2`))
 		}},

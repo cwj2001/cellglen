@@ -992,10 +992,8 @@ func executeControllerDoctor(dir, cfgPath, unitName string, env doctorEnv) docto
 		})
 		return summarizeDoctor(dir, "controller", checks)
 	}
-	var cfg server.Config
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&cfg); err != nil {
+	cfg, err := server.DecodeConfig(raw)
+	if err != nil {
 		add(doctorCheck{
 			Name:     "controller_config",
 			Status:   "fail",
@@ -1289,7 +1287,7 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 			}
 		} else {
 			if raw, err := env.readFile(filepath.Join(opts.dir, "config", "sandboxd.json")); err == nil {
-				if json.Unmarshal(raw, &initSandboxd) == nil {
+				if initSandboxd, err = server.DecodeConfig(raw); err == nil {
 					hasInitSandboxd = true
 					if isCanonicalAbs(initSandboxd.Worker.Helper) {
 						helperPath = initSandboxd.Worker.Helper

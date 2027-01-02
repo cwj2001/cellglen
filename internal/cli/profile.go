@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -325,8 +327,31 @@ func exactObjectNames(fields map[string]json.RawMessage, typ reflect.Type, wireT
 }
 
 func validOrigin(s string) bool {
-	u, e := url.Parse(s)
-	return e == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.RawQuery == "" && u.Fragment == "" && (u.Path == "" || u.Path == "/") && u.Opaque == ""
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" ||
+		strings.Contains(s, "#") || (u.EscapedPath() != "" && u.EscapedPath() != "/") {
+		return false
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return false
+		}
+	}
+	host := u.Hostname()
+	ip, err := netip.ParseAddr(host)
+	if strings.HasPrefix(u.Host, "[") {
+		return err == nil && ip.Is6() && ip.Zone() == ""
+	}
+	if err == nil {
+		return ip.Is4()
+	}
+	host = strings.TrimSuffix(host, ".")
+	_, err = guestproxy.NormalizeSandboxDomain(host)
+	return host != "" && err == nil
 }
 func defaultConfigPath() (string, error) {
 	base := os.Getenv("XDG_CONFIG_HOME")

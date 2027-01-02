@@ -1,11 +1,13 @@
 # Plan, execute and verify with LangGraph
 
-Use Python 3.11+ and a CellGlen profile with the new `code-interpreter` preset and authenticated HTTP port 49999 (for example, a fresh `cellglen up --preset code-interpreter`). In this directory with a virtual environment active:
+Use Python 3.11+ and **CellGlen v0.9.9+** for both `cellglen env` and the `code-interpreter` guest service. Keep HTTP port 49999 authenticated (for example, a fresh `cellglen up --preset code-interpreter`). In this directory with a virtual environment active:
 
 ```sh
 python -m pip install langgraph==1.3.6 e2b==2.55.0 e2b-code-interpreter==2.10.3
-eval "$(cellglen env)"
-python run.py --offline-model
+settings=$(cellglen env) &&
+  eval "$settings" &&
+  python run.py --offline-model
+unset settings
 ```
 
 A deterministic planner writes Python to compute the range of four readings. The execution node creates a **live sandbox**, runs the code, then deletes it. A separate graph node verifies the answer, `42`, by sorting the inputs locally. The planner needs no model key. Disable shell tracing: `cellglen env` prints the management API key.

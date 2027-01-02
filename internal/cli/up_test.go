@@ -12,6 +12,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/imagespec"
+	"github.com/cwj2001/cellglen/internal/server"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 type fakeUpState struct {
@@ -458,6 +463,122 @@ func TestUpPassesPresetOnboardingToInitAndCapture(t *testing.T) {
 			if len(state.userCalls) != 3 || !strings.Contains(state.userCalls[2], ":template build --preset "+tc.preset+" ") ||
 				!strings.Contains(state.userCalls[2], "--rootfs ") {
 				t.Fatalf("preset or prebuilt rootfs missing from capture: %v", state.userCalls)
+			}
+		})
+	}
+}
+
+func TestUpReusesOnlyCompatibleCodeInterpreterDeployment(t *testing.T) {
+	for _, tc := range []struct {
+		name, want       string
+		config           func(*server.Config)
+		app              func(*imagespec.Manifest)
+		noApp, tableMode bool
+	}{
+		{name: "compatible"},
+		{
+			name: "missing port", want: "authenticated port 49999", tableMode: true,
+			config: func(c *server.Config) { c.HTTPPorts = []int{8080} },
+		},
+		{
+			name: "public port", want: "never in publicAppPorts",
+			config: func(c *server.Config) { c.PublicAppPorts = []int{49999} },
+		},
+		{
+			name: "unused template directory", want: `does not configure template "code-interpreter"`,
+			config: func(c *server.Config) { c.Worker.Templates[0].Dir += "-old" },
+		},
+		{name: "legacy template without application", want: "cannot read a safe application manifest", noApp: true},
+		{
+			name: "other application", want: "does not launch the code interpreter",
+			app: func(m *imagespec.Manifest) { m.Launch.Command[2] = "/usr/local/bin/other-app" },
+		},
+		{
+			name: "wrong readiness port", want: "HTTP readiness on port 49999",
+			app: func(m *imagespec.Manifest) { m.Launch.Readiness.Port = 8080 },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			const preset = fctemplate.CodeInterpreterPresetName
+			templateDir := filepath.Join(dir, "templates", preset)
+			configPath := filepath.Join(dir, "config", "sandboxd.json")
+			appPath := filepath.Join(templateDir, "manifest.json")
+			for _, path := range []string{templateDir, filepath.Dir(configPath)} {
+				if err := os.MkdirAll(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeJSON := func(path string, v any) {
+				t.Helper()
+				data, err := json.Marshal(v)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := server.Config{
+				TemplateID: preset, HTTPPorts: []int{49999, 8080},
+				Worker: worker.Config{Templates: []worker.TemplateConfig{{ID: preset, Dir: templateDir, CPUCount: 1, MemoryMB: 1024, DiskSizeMB: 2048}}},
+			}
+			if tc.config != nil {
+				tc.config(&cfg)
+			}
+			writeJSON(configPath, cfg)
+			if !tc.noApp {
+				build := fctemplate.BuildOptions{Out: templateDir}
+				fctemplate.ApplyPresetDefaults(&build, preset)
+				if err := fctemplate.WriteAppManifest(build); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.app != nil {
+				data, err := os.ReadFile(appPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var app imagespec.Manifest
+				if err := json.Unmarshal(data, &app); err != nil {
+					t.Fatal(err)
+				}
+				tc.app(&app)
+				writeJSON(appPath, app)
+			}
+
+			env, state := newFakeUpEnv(0, "alice")
+			state.metas[configPath] = fileMeta{Exists: true, IsReg: true}
+			state.metas[filepath.Join(templateDir, "template.json")] = fileMeta{Exists: true, IsReg: true}
+			readSafeConfig := env.readSafeConfig
+			env.readSafeConfig = func(path string, limit int64) ([]byte, error) {
+				if path == configPath || path == appPath {
+					return osReadSafeConfigFile(path, limit)
+				}
+				return readSafeConfig(path, limit)
+			}
+			mode := "json"
+			if tc.tableMode {
+				mode = "table"
+			}
+			var out, diag bytes.Buffer
+			exit := runUpWithEnv(t.Context(), []string{"--dir", dir, "--preset", preset}, mode, &out, &diag, env)
+			started := slices.Contains(state.rootCalls, "service:start")
+			if tc.want == "" {
+				if exit != 0 || !started || len(state.userCalls) != 1 || !strings.Contains(state.userCalls[0], ":doctor ") {
+					t.Fatalf("compatible deployment was not reused: exit=%d stdout=%s stderr=%s calls=%v", exit, &out, &diag, state.userCalls)
+				}
+				return
+			}
+			result := out.String() + diag.String()
+			want := tc.want
+			if mode == "json" {
+				want = strings.ReplaceAll(want, `"`, `\"`)
+			}
+			if exit == 0 || started || strings.Contains(result, "bootstrap ready") ||
+				!strings.Contains(result, want) || !strings.Contains(result, "re-init in an unused directory") ||
+				(tc.noApp && !strings.Contains(result, "rebuild the code-interpreter template")) {
+				t.Fatalf("incompatible deployment was not rejected with instructions: exit=%d stdout=%s stderr=%s", exit, &out, &diag)
 			}
 		})
 	}

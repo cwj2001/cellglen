@@ -5,9 +5,11 @@ import ast
 import base64
 import codecs
 import ctypes
+import fcntl
 import io
 import json
 import os
+import pwd
 import re
 import select
 import selectors
@@ -17,10 +19,12 @@ import socket
 import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
 import traceback
 import uuid
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -40,6 +44,8 @@ CHUNK = 16 * 1024
 LANGUAGES = ("python", "bash")
 SCRIPT = os.path.abspath(__file__)
 LENGTH = struct.Struct("!I")
+LOG_STREAMS = ("stdout", "stderr")
+LOG_FDS = struct.Struct("ii")
 BASH_NAME = re.compile(r"[a-zA-Z_][a-zA-Z_0-9]*")
 SURROGATE = re.compile("[\ud800-\udfff]")
 MIME_FIELDS = {
@@ -80,6 +86,15 @@ def encode(value):
     return json.dumps(
         value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
     ).encode("utf-8", "backslashreplace")
+
+
+def encode_event(event):
+    # Some SDKs split NDJSON with str.splitlines(), not just on ASCII LF.
+    return (
+        encode(event)
+        .replace(b"\xe2\x80\xa8", b"\\u2028")
+        .replace(b"\xe2\x80\xa9", b"\\u2029")
+    )
 
 
 def unique_keys(pairs):
@@ -151,8 +166,8 @@ class Worker:
                     ],
                     cwd=cwd,
                     stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
                     pass_fds=(child.fileno(),),
                     start_new_session=True,
                 )
@@ -160,17 +175,12 @@ class Worker:
             self.channel.close()
             raise
         self.channel.setblocking(False)
-        self.logs = {"stdout": self.process.stdout, "stderr": self.process.stderr}
-        for pipe in self.logs.values():
-            os.set_blocking(pipe.fileno(), False)
 
     def close(self):
         try:
             stop_group(self.process)
         finally:
             self.channel.close()
-            for pipe in self.logs.values():
-                pipe.close()
 
 
 class Context:
@@ -209,6 +219,12 @@ class InterpreterServer(ThreadingHTTPServer):
         self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         self.registry_lock = threading.Lock()
         self.cwd = "/home/user" if os.path.isdir("/home/user") else os.getcwd()
+        if "HOME" not in os.environ:
+            try:
+                home = pwd.getpwuid(os.getuid()).pw_dir
+            except KeyError:
+                home = self.cwd
+            os.environ.setdefault("HOME", home or self.cwd)
         self.contexts = {}
         self.defaults = {}
         for language in LANGUAGES:
@@ -408,7 +424,7 @@ class Handler(BaseHTTPRequestHandler):
             raise RequestError(413, "Request body is too large")
         return int(length)
 
-    def body(self, *allowed, empty=False):
+    def body(self, *allowed, empty=False, invalid_status=422):
         length = self.content_length()
         if length == 0 and empty:
             return {}
@@ -427,9 +443,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             obj = decode(data)
         except (ValueError, RecursionError) as exc:
-            raise RequestError(422, "Invalid JSON") from exc
+            raise RequestError(invalid_status, "Invalid JSON") from exc
         if not isinstance(obj, dict) or obj.keys() - allowed:
-            raise RequestError(422, "Unexpected request fields")
+            raise RequestError(invalid_status, "Unexpected request fields")
         return obj
 
     def headers_for(self, status, media_type, length=None):
@@ -485,6 +501,7 @@ class Handler(BaseHTTPRequestHandler):
                 delete = self.command == "DELETE" and len(parts) == 3
                 if not (restart or delete) or parts[1] != "contexts" or not parts[2]:
                     raise RequestError(404, "Not found")
+                self.body(empty=True, invalid_status=400)
                 self.server.retire(parts[2], restart)
                 self.respond(200, None)
         except RequestError as exc:
@@ -510,7 +527,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload + b"\n")
 
     def send_event(self, event):
-        self.send_frame(encode(event))
+        self.send_frame(encode_event(event))
 
     def execute(self):
         body = self.body("code", "context_id", "language", "env_vars")
@@ -587,9 +604,10 @@ class Execution:
         self.client = select.poll()
         self.client.register(handler.connection, select.POLLIN)
         self.sizes = {"stdout": 0, "stderr": 0, "result": 0, "error": 0}
+        self.raw_sizes = dict.fromkeys(LOG_STREAMS, 0)
         self.decoders = {
             name: codecs.getincrementaldecoder("utf-8")("replace")
-            for name in ("stdout", "stderr")
+            for name in LOG_STREAMS
         }
 
     def check(self):
@@ -628,33 +646,70 @@ class Execution:
         if self.sizes[stream] > MAX_OUTPUT:
             raise output_limit()
 
-    def log(self, stream, pipe, *, finishing=False):
-        try:
-            data = os.read(pipe.fileno(), CHUNK)
-        except BlockingIOError:
-            data = b""
-        text = self.decoders[stream].decode(data, final=finishing and not data)
-        size = len(text) if text.isascii() else len(text.encode("utf-8"))
-        self.charge(stream, max(len(data), size))
+    def emit_log(self, stream, data, *, final=False):
+        self.raw_sizes[stream] += len(data)
+        if self.raw_sizes[stream] > MAX_OUTPUT:
+            raise output_limit()
+        text = self.decoders[stream].decode(data, final=final)
         if text:
+            rendered = len(text) if text.isascii() else len(text.encode("utf-8"))
+            self.charge(stream, rendered)
             self.frame(
-                encode({"type": stream, "text": text, "timestamp": time.time_ns()})
+                encode_event({"type": stream, "text": text, "timestamp": time.time_ns()})
             )
-        return bool(data)
+
+    def log(self, stream, pipe, size=CHUNK):
+        try:
+            data = os.read(pipe, size)
+        except BlockingIOError:
+            return None
+        self.emit_log(stream, data)
+        return len(data)
+
+    def finish_logs(self, logs):
+        # Deliver everything already written without waiting for descendants
+        # to exit, or chasing writes that arrive after cell completion.
+        pending = {
+            stream: struct.unpack("i", fcntl.ioctl(pipe, termios.FIONREAD, b"\0" * 4))[0]
+            for stream, pipe in logs.items()
+        }
+        for stream, size in pending.items():
+            while size:
+                self.check()
+                read = self.log(stream, logs[stream], min(CHUNK, size))
+                if not read:
+                    break
+                size -= read
+            self.emit_log(stream, b"", final=True)
 
     def pump(self, worker, command):
         # A nonblocking selector keeps client disconnects and deadlines visible
         # during both command delivery and silent execution in the worker.
         pending = iter((memoryview(LENGTH.pack(len(command))), memoryview(command)))
         outgoing = next(pending)
-        reader = FrameReader(worker.channel)
-        with selectors.DefaultSelector() as ready:
+        channel = worker.channel
+        reader = FrameReader(channel)
+        with (
+            ExitStack() as reads,
+            ExitStack() as writes,
+            selectors.DefaultSelector() as ready,
+        ):
+            # Each command gets new pipes. Closing their read ends at completion
+            # discards late writes; inherited descriptors can never target a new cell.
+            logs = {}
+            fds = []
+            for stream in LOG_STREAMS:
+                read, write = os.pipe()
+                reads.callback(os.close, read)
+                writes.callback(os.close, write)
+                os.set_blocking(read, False)
+                ready.register(read, selectors.EVENT_READ, stream)
+                logs[stream] = read
+                fds.append(write)
             ready.register(self.handler.connection, selectors.EVENT_READ, "client")
             ready.register(
-                worker.channel, selectors.EVENT_READ | selectors.EVENT_WRITE, "worker"
+                channel, selectors.EVENT_READ | selectors.EVENT_WRITE, "worker"
             )
-            for stream, pipe in worker.logs.items():
-                ready.register(pipe, selectors.EVENT_READ, stream)
             while True:
                 self.check()
                 self.keepalive()
@@ -662,7 +717,7 @@ class Execution:
                 events = ready.select(max(0, min(wait, POLL_INTERVAL)))
                 # Drain pipes first when log output and a result become ready together.
                 for key, _ in events:
-                    if key.data in worker.logs and not self.log(key.data, key.fileobj):
+                    if key.data in logs and self.log(key.data, key.fileobj) == 0:
                         ready.unregister(key.fileobj)
                 for key, actions in events:
                     if key.data == "client":
@@ -670,7 +725,14 @@ class Execution:
                     elif key.data == "worker":
                         if actions & selectors.EVENT_WRITE:
                             try:
-                                outgoing = outgoing[worker.channel.send(outgoing) :]
+                                if fds:
+                                    sent = socket.send_fds(channel, [outgoing], fds)
+                                    if sent:
+                                        writes.close()
+                                        fds.clear()
+                                else:
+                                    sent = channel.send(outgoing)
+                                outgoing = outgoing[sent:]
                             except BlockingIOError:
                                 pass
                             except OSError as exc:
@@ -679,16 +741,14 @@ class Execution:
                                 outgoing = next(pending, None)
                                 if outgoing is None:
                                     ready.modify(
-                                        worker.channel, selectors.EVENT_READ, "worker"
+                                        channel, selectors.EVENT_READ, "worker"
                                     )
                         if actions & selectors.EVENT_READ:
                             payload = reader.read()
                             if payload is not None:
                                 event = child_event(payload)
                                 if event == "done":
-                                    for stream, pipe in worker.logs.items():
-                                        while self.log(stream, pipe, finishing=True):
-                                            self.check()
+                                    self.finish_logs(logs)
                                     return
                                 self.charge(event, len(payload))
                                 self.frame(payload)
@@ -729,7 +789,7 @@ class FrameReader:
 
 def child_event(payload):
     # Only data crosses the process boundary, including when a worker is hostile.
-    if b"\n" in payload or b"\r" in payload:
+    if any(sep in payload for sep in (b"\n", b"\r", b"\xe2\x80\xa8", b"\xe2\x80\xa9")):
         raise worker_exit()
     try:
         obj = decode(payload)
@@ -760,7 +820,7 @@ class ChildOutput:
         self.channel = channel
 
     def send(self, event):
-        payload = encode(event)
+        payload = encode_event(event)
         if len(payload) > MAX_OUTPUT:
             raise output_limit()
         self.channel.sendall(LENGTH.pack(len(payload)))
@@ -818,9 +878,9 @@ class ChildOutput:
         pyplot = sys.modules.get("matplotlib.pyplot")
         if pyplot is None:
             return
-        for number in pyplot.get_fignums():
-            fig = pyplot.figure(number)
-            try:
+        try:
+            figures = [pyplot.figure(number) for number in pyplot.get_fignums()]
+            for fig in figures:
                 data = io.BytesIO()
                 fig.savefig(data, format="png")
                 view = data.getbuffer()
@@ -834,8 +894,8 @@ class ChildOutput:
                         "png": base64.b64encode(view).decode("ascii"),
                     }
                 )
-            finally:
-                pyplot.close(fig)
+        finally:
+            pyplot.close("all")
 
     def exception(self, exc):
         if isinstance(exc, ExecutionError):
@@ -906,7 +966,7 @@ class BashKernel:
         try:
             env = {key: value for key, value in os.environ.items() if key != "BASH_ENV"}
             self.shell = subprocess.Popen(
-                ["/bin/bash", "--noprofile", "--norc", f"/dev/fd/{script_read}"],
+                ["/bin/bash", "--noprofile", "--norc", f"/proc/self/fd/{script_read}"],
                 stdin=subprocess.DEVNULL,
                 pass_fds=(script_read, status_write),
                 env=env,
@@ -918,12 +978,12 @@ class BashKernel:
         self.status = os.fdopen(self.status_read, "rb")
         self.status_fd = status_write
 
-    def run(self, code, env):
+    def run(self, code, env, stdout, stderr):
         tag = "_cg_" + uuid.uuid4().hex
         saved, key, declaration, status = (
             tag + suffix for suffix in ("_saved", "_key", "_decl", "_status")
         )
-        lines = []
+        lines = ["{"]
         if env:
             names = " ".join(env)
             values = " ".join(
@@ -952,8 +1012,12 @@ class BashKernel:
             )
         else:
             lines.extend((f"builtin eval -- {shlex.quote(code)}", f"{status}=$?"))
+        # The shell stays alive; only this block and the jobs it starts get
+        # this command's descriptors. The worker keeps them open until status.
+        fd_root = f"/proc/{os.getpid()}/fd"
         lines.extend(
             (
+                f"}} >|{fd_root}/{stdout} 2>|{fd_root}/{stderr}",
                 f'builtin printf "%s\\n" "${status}" >&{self.status_fd}',
                 f"builtin unset -v -- {status}",
             )
@@ -987,20 +1051,43 @@ def worker_main(fd, language):
         output = ChildOutput(channel)
         kernel = PythonKernel(output) if language == "python" else BashKernel(output)
         while True:
-            header = requests.read(LENGTH.size)
-            if len(header) != LENGTH.size:
+            # The first bytes of the header carry the command's two pipe
+            # writers. Receive them atomically close-on-exec, even if user
+            # threads from previous Python cells are still spawning processes.
+            header, rights, _, _ = channel.recvmsg(
+                LENGTH.size, socket.CMSG_SPACE(LOG_FDS.size), socket.MSG_CMSG_CLOEXEC
+            )
+            if not header:
                 return
-            (size,) = LENGTH.unpack(header)
-            if not 0 < size <= MAX_BODY:
-                return
-            payload = requests.read(size)
-            if len(payload) != size:
-                return
-            request = decode(payload)
-            try:
-                kernel.run(request["code"], request.get("env_vars", {}))
-            except BaseException as exc:
-                output.exception(exc)
+            ((_, _, descriptors),) = rights
+            pipes = LOG_FDS.unpack(descriptors)
+            with ExitStack() as run:
+                for pipe in pipes:
+                    run.callback(os.close, pipe)
+                if len(header) < LENGTH.size:
+                    header += requests.read(LENGTH.size - len(header))
+                if len(header) != LENGTH.size:
+                    return
+                (size,) = LENGTH.unpack(header)
+                if not 0 < size <= MAX_BODY:
+                    return
+                payload = requests.read(size)
+                if len(payload) != size:
+                    return
+                request = decode(payload)
+                args = ()
+                if language == "python":
+                    for target, pipe in enumerate(pipes, 1):
+                        previous = os.dup(target)
+                        run.callback(os.close, previous)
+                        run.callback(os.dup2, previous, target)
+                        os.dup2(pipe, target)
+                else:
+                    args = pipes
+                try:
+                    kernel.run(request["code"], request.get("env_vars", {}), *args)
+                except BaseException as exc:
+                    output.exception(exc)
             output.send({"type": "done"})
 
 

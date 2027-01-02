@@ -98,8 +98,8 @@ func ApplyPresetDefaults(o *BuildOptions, presetName string) {
 	}
 	if o.StartCmd == "" {
 		o.StartCmd = "/usr/local/bin/cellglen-code-interpreter"
+		o.readiness = imagespec.Probe{Kind: "http", Port: 49999, Path: "/health", TimeoutSeconds: 30}
 	}
-	o.readiness = imagespec.Probe{Kind: "http", Port: 49999, Path: "/health", TimeoutSeconds: 30}
 }
 
 func PresetNames() []string {

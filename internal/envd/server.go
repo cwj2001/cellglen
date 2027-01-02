@@ -94,8 +94,8 @@ type Server struct {
 	defUser             string
 	defWorkdir          string
 	defEnvs             map[string]string
-	brokerEnvKeys       map[string]struct{}
-	brokerCAEnvDefaults map[string]string // inherited values restored when no broker CA is installed
+	brokerEnvKeys       map[string]struct{} // nil when no broker CA is installed
+	brokerCAEnvDefaults map[string]string   // inherited values restored when no broker CA is installed
 
 	users    userDB
 	cgroups  *cgroupManager

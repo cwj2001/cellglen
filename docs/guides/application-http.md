@@ -2,12 +2,12 @@
 
 # Access an HTTP application in a sandbox
 
-Use the deployment's HTTPS data origin (`sandboxUrl`) — via explicit routing headers or `<port>-<sandboxID>.<sandboxDomain>` (`getHost`) — to reach an HTTP or RFC 6455 WebSocket service on an allowed guest port. By default, only the guest agent (`envd`, port `49983`) is accessible. Application ports require `X-Access-Token` unless listed in `publicAppPorts`. For non-HTTP applications, opt in with `tcpPorts` and use [TCP forwarding or native TLS](../reference/cli.md#raw-tcp-forwarding). HTTP `CONNECT` remains unsupported (`403`).
+Use the deployment's HTTPS data origin (`sandboxUrl`) — via explicit routing headers or `<port>-<sandboxID>.<sandboxDomain>` (`getHost`) — to reach an HTTP or RFC 6455 WebSocket service on an allowed guest port. By default, only the guest agent (`envd`, port `49983`) is accessible. Application ports require authentication unless listed in `publicAppPorts`. For non-HTTP applications, opt in with `tcpPorts` and use [TCP forwarding or native TLS](../reference/cli.md#raw-tcp-forwarding). HTTP `CONNECT` remains unsupported (`403`).
 
 ## Prerequisites
 
 - The sandbox's execution node allows the guest application port, for example `8080`.
-- The sandbox is running, your application is listening on that port, and you have its `sandboxID` and current `envdAccessToken`.
+- The sandbox is running, your application is listening on that port, and you have its `sandboxID` and a suitable [sandbox credential](../operations/security.md#what-each-credential-permits).
 - Your client trusts the CA for the data origin, whether you use the controller's data proxy or a standalone data gateway.
 
 ## Operator declaration (`httpPorts`)
@@ -30,15 +30,18 @@ In a single-host deployment, add `httpPorts` at the top level of `sandboxd.json`
   <img src="../public/diagrams/application-http-path-dark.svg#gh-dark-mode-only" alt="A client selects a sandbox and guest port over HTTPS. The execution node checks the token, sandbox state, lease, and port before forwarding the request without CellGlen credential and routing headers." />
 </p>
 
-Send one value for each header:
+For explicit routing, send the first two headers and **one** of the two credentials:
 
 | Header | Value |
 | --- | --- |
 | `E2b-Sandbox-Id` | Exact `sandboxID` |
 | `E2b-Sandbox-Port` | Declared guest port as decimal digits without leading zeros, for example `8080` |
-| `X-Access-Token` | Current `envdAccessToken` for that sandbox |
+| `E2b-Traffic-Access-Token` | `trafficAccessToken` for the sandbox's declared application `httpPorts` only |
+| `X-Access-Token` | Master `envdAccessToken` for both `envd` and declared `httpPorts`, or a scoped preview token for one app port |
 
-- Any of these three headers (or a `Host` matching `<port>-<sandboxID>.<sandboxDomain>`) routes the request to the sandbox data path before management/health routes (even if empty/invalid). The owning node validates ownership, token (unless the port is in `publicAppPorts`), running state, `endAt`, and port mapping on every call. Valid traffic wakes auto-paused sandboxes unless traffic wake is disabled.
+- If both headers are present, the **master and traffic tokens must both match**. On `49983`, any traffic header returns `401`, even with a valid master. Traffic tokens cannot authorize TCP tunnels.
+- `allowPublicTraffic: false` asserts authenticated-only access and does not make an application public. Leave `publicAppPorts` empty to avoid operator-granted anonymous access.
+- Any of these headers (or a matching application `Host`) routes the request to the sandbox data path before management/health routes, even if empty or invalid. The node checks ownership, supplied credentials, state, lease and port mapping. Valid traffic wakes auto-paused sandboxes unless traffic wake is disabled.
 - The relay preserves public `Host` and application `Authorization`, strips routing, token, API key and internal headers, and **replaces** `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto` with the immediate peer IP, public authority and ingress scheme. It does not trust an incoming proxy chain. Port `49983` keeps its private host and [restricted `envd` routes](../reference/api.md#envd-target-port-49983).
 - WebSocket upgrades require a valid RFC 6455 handshake. The Origin port may differ from the public listener only for the same `<port>-<sandboxID>.<sandboxDomain>` hostname and scheme. Other subdomains do not get this exception. Use `allowedWebSocketOrigins` to explicitly allow another origin.
 
@@ -49,12 +52,12 @@ Enable `allowScopedPortCookie` on the controller or standalone gateway serving y
 - Prefer `POST /_cellglen/auth` with the token in `X-Access-Token` or a `token` form field. Success returns `204`. Never send the master sandbox token.
 - For a browser link, `GET /_cellglen/auth?token=<encoded-token>&next=/preview` returns `303` to a local path (default `/`). Redact query strings in ingress and access logs; URLs can also persist in browser history. Bootstrap replies use `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
 - The node verifies the live lease, sandbox and port without contacting the guest. The host-only `__Host-cellglen_port_token` cookie uses `HttpOnly; Secure; Path=/; SameSite=Lax`. For cross-site iframes use `scopedPortCookieSameSite: none` with TLS. Browser third-party cookie restrictions may still apply.
-- Subsequent requests use the cookie only when `X-Access-Token` is absent. Its authority ends with the scoped token or sandbox lease. The gateway removes the platform cookie before forwarding and leaves application cookies intact.
+- Subsequent requests use the cookie only when both token headers are absent. Its authority ends with the scoped token or sandbox lease. The gateway removes the platform cookie before forwarding and leaves application cookies intact.
 - For cookie-authenticated methods other than `GET`, `HEAD`, and `OPTIONS`, `Origin` must match the public scheme, host and port. If `Origin` is absent, send `Sec-Fetch-Site: same-origin` or `none`. A sibling sandbox is not the same origin.
 
 ## Example request
 
-Keep `X-Access-Token` out of shell arguments and logs by placing headers in a private `0600` curl config file (replace the origin, CA path, and sandbox values; `/health` is the guest app's own route):
+Keep tokens out of shell arguments and logs by placing headers in a private `0600` curl config file (replace the origin, CA path, and sandbox values; `/health` is the guest app's own route):
 
 ```text
 # app-http.curl (chmod 600)
@@ -64,7 +67,7 @@ proto = "=https"
 cacert = "/path/to/ca.crt"
 header = "E2b-Sandbox-Id: <sandboxID>"
 header = "E2b-Sandbox-Port: 8080"
-header = "X-Access-Token: <envdAccessToken>"
+header = "E2b-Traffic-Access-Token: <trafficAccessToken>"
 ```
 
 ```sh
