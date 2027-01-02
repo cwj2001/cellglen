@@ -13,10 +13,45 @@ from pathlib import Path
 import re
 import sqlite3
 import ssl
+import tempfile
 import time
 import unittest
 from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
+
+
+PF_KTHREAD = 0x00200000
+
+
+def is_kvm_worker(proc):
+    proc_fd = os.open(proc, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        worker = Path(f"/proc/self/fd/{proc_fd}")
+        # Field 9 (flags) is six fields past state; comm can contain spaces and ')'.
+        flags = int((worker / "stat").read_text().rsplit(")", 1)[1].split()[6])
+        return (flags & PF_KTHREAD != 0
+                and (worker / "comm").read_text().startswith("kvm-")
+                and not (worker / "cmdline").read_bytes()
+                and not any(line.startswith("VmRSS:") for line in (worker / "status").read_text().splitlines()))
+    finally:
+        os.close(proc_fd)
+
+
+class KVMWorkerTests(unittest.TestCase):
+    def test_requires_kernel_flag_and_worker_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            files = {"comm": b"kvm-a ) b\n", "cmdline": b"", "status": b"State:\tS\n",
+                     "stat": b"42 (kvm-a ) b) S 1 2 3 0 -1 2097153 0\n"}
+            for name, value in files.items():
+                (proc / name).write_bytes(value)
+            self.assertTrue(is_kvm_worker(proc))
+            for name, value in (("stat", b"42 (kvm-a ) b) S 1 2 3 0 -1 1 2097152\n"),
+                                ("comm", b"other\n"), ("cmdline", b"\0"), ("status", b"State:\tS\nVmRSS:\t0 kB\n")):
+                with self.subTest(name=name):
+                    (proc / name).write_bytes(value)
+                    self.assertFalse(is_kvm_worker(proc))
+                    (proc / name).write_bytes(files[name])
 
 
 @unittest.skipUnless(os.getenv("CELLGLEN_QUALIFY_SUITE_S") == "disposable-node-b",
@@ -108,7 +143,13 @@ class TerminalFailure(unittest.TestCase):
             st = os.fstat(fd)
             self.assertEqual((st.st_dev, st.st_ino), (receipt["Child"]["Device"], receipt["Child"]["Inode"]))
             pinned = Path(f"/proc/self/fd/{fd}")
-            self.assertEqual((pinned / "cgroup.procs").read_text().split(), [str(pid)])
+            procs = (pinned / "cgroup.procs").read_text().split()
+            self.assertIn(str(pid), procs)
+            # KVM can place per-VM kernel workers in the VMM's leaf cgroup.
+            for extra in procs:
+                if extra == str(pid):
+                    continue
+                self.assertTrue(is_kvm_worker(Path("/proc") / extra), extra)
             self.assertFalse(any(child.is_dir() for child in pinned.iterdir()))
             (pinned / "memory.max").write_text("1\n")
         finally:

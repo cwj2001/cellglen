@@ -225,6 +225,93 @@ func holdNetUpSlot(t *testing.T, h *authority) (unlock, awaitLockOpen func()) {
 	}
 }
 
+func TestPollImmediateRetriesEINTR(t *testing.T) {
+	fds := []unix.PollFd{{Fd: 7, Events: unix.POLLIN}, {Fd: 8}}
+	calls := 0
+	n, err := pollImmediateWith(t.Context(), fds, func(fds []unix.PollFd, timeout int) (int, error) {
+		calls++
+		if timeout != 0 || fds[0].Events != unix.POLLIN || fds[0].Revents != 0 || fds[1].Revents != 0 {
+			t.Fatalf("poll %d: timeout=%d fds=%+v", calls, timeout, fds)
+		}
+		if calls <= 2 {
+			fds[0].Revents, fds[1].Revents = unix.POLLERR, unix.POLLHUP
+			return -1, unix.EINTR
+		}
+		fds[0].Revents = unix.POLLIN
+		return 1, nil
+	})
+	if err != nil || calls != 3 || n != 1 || fds[0].Revents != unix.POLLIN || fds[1].Revents != 0 {
+		t.Fatalf("calls=%d n=%d err=%v fds=%+v", calls, n, err, fds)
+	}
+}
+
+func TestPollImmediateInterruptLimit(t *testing.T) {
+	calls := 0
+	_, err := pollImmediateWith(t.Context(), nil, func([]unix.PollFd, int) (int, error) {
+		calls++
+		if calls > maxImmediatePollInterruptions {
+			t.Fatal("exceeded interruption limit")
+		}
+		return -1, unix.EINTR
+	})
+	if err != unix.EINTR || calls != maxImmediatePollInterruptions {
+		t.Fatalf("poll returned %v after %d calls, want EINTR after %d", err, calls, maxImmediatePollInterruptions)
+	}
+}
+
+func TestPollImmediateReturnsError(t *testing.T) {
+	calls := 0
+	n, err := pollImmediateWith(t.Context(), nil, func([]unix.PollFd, int) (int, error) {
+		calls++
+		if calls > 1 {
+			t.Fatal("retried EBADF")
+		}
+		return -1, unix.EBADF
+	})
+	if n != -1 || err != unix.EBADF {
+		t.Fatalf("poll = %d, %v; want -1, EBADF", n, err)
+	}
+}
+
+func TestCheckNetUpPeerCanceledDuringPoll(t *testing.T) {
+	reader, out, err := os.Pipe()
+	uffdMust(t, err)
+	defer reader.Close()
+	defer out.Close()
+	for _, pollErr := range []error{unix.EINTR, nil} {
+		ctx, cancel := context.WithCancel(t.Context())
+		calls := 0
+		err := checkNetUpPeerWith(ctx, out, func([]unix.PollFd, int) (int, error) {
+			calls++
+			cancel()
+			if calls == 1 && pollErr != nil {
+				return -1, pollErr
+			}
+			return 0, nil
+		})
+		cancel()
+		if err != context.Canceled || calls != 1 {
+			t.Fatalf("poll error %v: got %v after %d calls, want cancellation after one poll", pollErr, err, calls)
+		}
+	}
+}
+
+func TestCheckNetUpPeerDisconnected(t *testing.T) {
+	reader, out, err := os.Pipe()
+	uffdMust(t, err)
+	defer reader.Close()
+	defer out.Close()
+	for _, event := range []int16{unix.POLLHUP, unix.POLLERR, unix.POLLNVAL} {
+		err := checkNetUpPeerWith(t.Context(), out, func(fds []unix.PollFd, _ int) (int, error) {
+			fds[0].Revents = event
+			return 1, nil
+		})
+		if err == nil || err.Error() != "net-up peer disconnected" {
+			t.Fatalf("revents=%#x: got %v, want disconnected peer", event, err)
+		}
+	}
+}
+
 func TestCLIQueuedNetUp(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

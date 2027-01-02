@@ -401,6 +401,16 @@ func TestRuntimeCPUModuleRootIdentityDrift(t *testing.T) {
 	}
 }
 
+func TestRuntimeCPUModuleRootRejectsZeroPID(t *testing.T) {
+	_, receipt, _ := runtimeCPURecoveryTestFixture(t)
+	root := runtimeCPUAuthorityRoot(t, receipt)
+	fcMust(t, root.verifyRoot())
+	runtimeCPUTestWrite(t, root.path, "cgroup.procs", "0\n")
+	if _, err := root.validate(); err == nil {
+		t.Fatal("accepted occupied workload root")
+	}
+}
+
 func TestRuntimeCPUModuleRetirementRequiresBothEmptySignals(t *testing.T) {
 	for _, test := range []struct {
 		procs, events string
@@ -410,7 +420,11 @@ func TestRuntimeCPUModuleRetirementRequiresBothEmptySignals(t *testing.T) {
 		{procs: "", events: "populated 1\nfrozen 0\n", busy: true},
 		{procs: "", events: "frozen 0\n"},
 		{procs: "", events: "populated 0\npopulated 1\n"},
-		{procs: "0\n", events: "populated 0\n"},
+		{procs: "0\n", events: "populated 0\n", busy: true},
+		{procs: "0\n", events: "populated 0\npopulated 1\n"},
+		{procs: "0\n", events: "populated 0\nfrozen 2\n"},
+		{procs: "00\n", events: "populated 0\n"},
+		{procs: "+0\n", events: "populated 0\n"},
 		{procs: "+123\n", events: "populated 0\n"},
 	} {
 		run, _, child := runtimeCPUTestObservation(t)
@@ -643,6 +657,8 @@ func TestRuntimeCPUVerifyThreadMembership(t *testing.T) {
 		want          string
 	}{
 		{name: "without status files", threads: "41\n4242\n"},
+		{name: "zero alongside thread", threads: "0\n4242\n"},
+		{name: "zero alone", threads: "0\n", want: errRuntimeCPUThreadOutside.Error()},
 		{name: "exact read limit", threads: "4242\n41\n" + tail},
 		{name: "one byte over limit despite early match", threads: "4242\n411\n" + tail, want: "exceeds read bound"},
 		{name: "missing thread", threads: "42420\n", want: errRuntimeCPUThreadOutside.Error()},
@@ -733,11 +749,20 @@ func TestRuntimeCPUModuleRunRetainsIndependentRootDescriptor(t *testing.T) {
 }
 
 func TestRuntimeCPUModuleStatusRejectsUnknownEventsAndProcesses(t *testing.T) {
+	run, _, child := runtimeCPUTestObservation(t)
+	runtimeCPUTestWrite(t, child, "cgroup.procs", "0\n")
+	if status, err := run.Status(); err != nil || status.ProcessCount != 1 {
+		t.Fatalf("zero PID should count as occupied: status=%+v err=%v", status, err)
+	}
+
 	for _, test := range []struct{ name, value string }{
 		{name: "cgroup.events", value: "populated 0\n"},
 		{name: "cgroup.events", value: "populated 2\nfrozen 0\n"},
 		{name: "cgroup.events", value: "populated 0\nfrozen 2\n"},
 		{name: "cgroup.events", value: "populated 0\nfrozen +0\n"},
+		{name: "cgroup.procs", value: "00\n"},
+		{name: "cgroup.procs", value: "+0\n"},
+		{name: "cgroup.procs", value: "-0\n"},
 		{name: "cgroup.procs", value: "2147483648\n"},
 		{name: "cgroup.procs", value: "pid\n"},
 	} {
@@ -788,6 +813,26 @@ func TestRuntimeCPUModuleRetirementSettlementPolling(t *testing.T) {
 		}
 		if !run.Receipt().Retired || run.Receipt().Configured || sleeps != 3 || removes != 1 {
 			t.Fatalf("unexpected state: receipt=%+v sleeps=%d removes=%d", run.Receipt(), sleeps, removes)
+		}
+	})
+
+	t.Run("transient zero PID settles despite populated zero", func(t *testing.T) {
+		run, _, child := runtimeCPUTestObservation(t)
+		runtimeCPUTestWrite(t, child, "cgroup.procs", "0\n")
+		fcMust(t, os.Remove(filepath.Join(child, "cpu.stat")))
+		allowRuntimeCPURemoval(t, run, child)
+
+		start := time.Unix(1000, 0)
+		cur := start
+		err := run.retire(runtimeCPURetireTimeout, runtimeCPURetirePoll,
+			func() time.Time { return cur },
+			func(d time.Duration) {
+				cur = cur.Add(d)
+				runtimeCPUTestWrite(t, child, "cgroup.procs", "")
+			}, run.removeDir)
+		fcMust(t, err)
+		if _, err := os.Stat(child); !errors.Is(err, os.ErrNotExist) || !run.Receipt().Retired || cur.Sub(start) != 5*time.Millisecond {
+			t.Fatalf("zero PID settlement: stat=%v receipt=%+v elapsed=%v", err, run.Receipt(), cur.Sub(start))
 		}
 	})
 

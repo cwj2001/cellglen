@@ -1301,6 +1301,33 @@ func TestRuntimeCPUConfirmAbsentBusyRetainsAndRefundsFullCharge(t *testing.T) {
 	})
 }
 
+func TestRuntimeCPUConfirmAbsentZeroPID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		claim, run, child := runtimeCPURetirementClaim(t, false)
+		n, sid, owner := claim.node, claim.sid, run.Receipt().Spec.Home
+		fcMust(t, claim.Finish(true, true))
+		runtimeCPUTestWrite(t, child, "cgroup.events", "populated 0\n")
+		runtimeCPUTestWrite(t, child, "cgroup.procs", "0\n")
+		start := time.Now()
+		err := n.ConfirmAbsent(sid, owner)
+		if !errors.Is(err, errRuntimeCPURetireBusy) || time.Since(start) != runtimeCPURetireTimeout {
+			t.Fatalf("zero PID timeout after %v: %v", time.Since(start), err)
+		}
+		checkRuntimeCPURetireBusy(t, n, sid, run)
+
+		allowRuntimeCPURemoval(t, run, child)
+		time.AfterFunc(runtimeCPURetirePoll/2, func() {
+			if err := os.WriteFile(filepath.Join(child, "cgroup.procs"), nil, 0600); err != nil {
+				t.Error(err)
+			}
+		})
+		fcMust(t, n.ConfirmAbsent(sid, owner))
+		if !run.Receipt().Retired || n.runtimeCPU.runs[sid] != nil || n.committed != 0 || n.ledgerErr != nil {
+			t.Fatalf("zero PID did not settle: receipt=%+v committed=%d ledger=%v", run.Receipt(), n.committed, n.ledgerErr)
+		}
+	})
+}
+
 func TestRuntimeCPURetirementRequiresCommittedIntent(t *testing.T) {
 	claim, run, child := runtimeCPUStartupTestClaim(t, 400)
 	n := claim.node
