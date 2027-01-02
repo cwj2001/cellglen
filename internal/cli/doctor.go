@@ -992,7 +992,7 @@ func executeControllerDoctor(dir, cfgPath, unitName string, env doctorEnv) docto
 		})
 		return summarizeDoctor(dir, "controller", checks)
 	}
-	cfg, err := server.DecodeConfig(raw)
+	decoded, err := server.DecodeConfigJSON(raw)
 	if err != nil {
 		add(doctorCheck{
 			Name:     "controller_config",
@@ -1003,7 +1003,7 @@ func executeControllerDoctor(dir, cfgPath, unitName string, env doctorEnv) docto
 		})
 		return summarizeDoctor(dir, "controller", checks)
 	}
-	cfg, err = server.NormalizeConfigFields(cfg)
+	cfg, err := decoded.Normalize()
 	if err != nil {
 		add(doctorCheck{
 			Name:     "controller_config",
@@ -1286,8 +1286,9 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 				}
 			}
 		} else {
-			if raw, err := env.readFile(filepath.Join(opts.dir, "config", "sandboxd.json")); err == nil {
-				if initSandboxd, err = server.DecodeConfig(raw); err == nil {
+			if raw, err := env.readFile(roleCfgPath); err == nil {
+				if cfg, err := server.DecodeConfig(raw); err == nil {
+					initSandboxd = cfg
 					hasInitSandboxd = true
 					if isCanonicalAbs(initSandboxd.Worker.Helper) {
 						helperPath = initSandboxd.Worker.Helper
@@ -1602,7 +1603,7 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 				}
 			}
 		} else {
-			sandboxdPath := filepath.Join(opts.dir, "config", "sandboxd.json")
+			sandboxdPath := roleCfgPath
 			chk := env.checkDeploy(deploymentcheck.Options{Controller: sandboxdPath, Local: true})
 			if chk.OK {
 				detail := sandboxdPath + " passed offline local deployment check"

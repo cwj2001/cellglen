@@ -20,4 +20,4 @@ class InterpreterExample(LoopbackCase):
     @requires_sdk()
     def test_sdk_preserves_unicode_line_separators(self):
         # The SDK consumes each NDJSON frame using HTTPX iter_lines().
-        self.run_sdk(run.__file__, "a\u2028b\u2029c", "--code", r"print('a\u2028b\u2029c')")
+        self.run_sdk(run.__file__, "a\u0085b\u2028c\u2029d", "--code", r"print('a\u0085b\u2028c\u2029d')")

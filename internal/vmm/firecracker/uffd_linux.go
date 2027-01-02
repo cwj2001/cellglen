@@ -382,10 +382,6 @@ func (b *SparseFileUFFDBacking) ReadAt(dst []byte, off int64) error {
 	return err
 }
 
-func (b *SparseFileUFFDBacking) TryReadAt(dst []byte, off int64) (bool, error) {
-	return true, b.ReadAt(dst, off)
-}
-
 func isAllZero(buf []byte) bool {
 	for len(buf) >= 8 {
 		if binary.NativeEndian.Uint64(buf) != 0 {
@@ -606,8 +602,9 @@ type uffdCounters struct {
 type UFFDOptions struct {
 	// KeepPollerWarm reuses an idle shard's descriptors while another
 	// opted-in handler is registered. The last one closes all idle shards.
-	KeepPollerWarm  bool
-	PrefillMaxBytes int64 // Zero disables; negative selects UFFDDefaultPrefillMaxBytes.
+	KeepPollerWarm   bool
+	PrefillMaxBytes  int64 // Zero disables; negative selects UFFDDefaultPrefillMaxBytes.
+	DefaultCopyBytes int   // Backing-specific COPY window; does not limit ZEROPAGE.
 }
 
 type UFFDHandler struct {
@@ -832,6 +829,7 @@ type uffdPoller struct {
 	remoteQueue        []*uffdSession
 	completed          map[*uffdSession]error
 	prefilling         map[*uffdSession]struct{} // poller only
+	sealPending        bool                      // protected by mu; consumed on eventfd wake
 }
 
 func uffdActivePollerShards() int {
@@ -989,6 +987,9 @@ func StartUFFDHandler(sockPath string, backing UFFDBacking, options UFFDOptions,
 	}
 	h := &UFFDHandler{path: sockPath, prefetch: uffdDefaultPrefetch, timeout: 15 * time.Second, ops: linuxUFFDOps{},
 		ready: make(chan struct{}), done: make(chan struct{}), pidFD: -1}
+	if options.DefaultCopyBytes > 0 {
+		h.prefetch = min(max(os.Getpagesize(), options.DefaultCopyBytes), uffdMaxZeroBatch)
+	}
 	for _, opt := range opts {
 		opt(h)
 	}
@@ -1132,7 +1133,13 @@ func (p *uffdPoller) finish(l *uffdSession, err error) bool {
 		uffdWarmMu.Unlock()
 	}
 	if !running {
-		l.complete()
+		if _, async := l.backing.(UFFDReadySource); async {
+			// Joining an in-flight prefetch can wait on disk. Done still
+			// closes only after the backing and its producer have exited.
+			go l.complete()
+		} else {
+			l.complete()
+		}
 	}
 	return last
 }
@@ -1300,7 +1307,18 @@ func (p *uffdPoller) run() {
 					p.retries[l] = struct{}{}
 					delete(p.completed, l)
 				}
+				seal := p.sealPending
+				p.sealPending = false
 				p.mu.Unlock()
+				// Cancellation is control work, not speculation. Drain all
+				// sealed sessions even during retries or node-wide demand.
+				if seal {
+					for l := range p.prefilling {
+						if l.prefill.sealed.Load() {
+							l.stopPrefill()
+						}
+					}
+				}
 				continue
 			}
 			p.mu.Lock()
@@ -1603,7 +1621,7 @@ func (l *uffdSession) invalidate(msg uffdMsg) {
 	start, end := msg.removeRange()
 	// UNMAP cancels faults; REMOVE keeps the mapping but discards its data.
 	unmap := msg.event == UFFD_EVENT_UNMAP
-	if unmap && l.prefill.profile != nil {
+	if unmap && (l.prefill.profile != nil || l.prefill.source != nil) {
 		// UNMAP invalidates the mapping itself. Only a subsequent demand
 		// fault can vouch for the new mapping, not the old startup plan.
 		l.stopPrefill()
@@ -1705,6 +1723,11 @@ func (l *uffdSession) buffer(n int64) []byte {
 }
 
 func (l *uffdSession) inlineRead(off, n int64) ([]byte, error) {
+	// Hydrated range data can still require a local disk read. Let the
+	// worker lane decide whether this request also needs the network.
+	if _, ranged := l.backing.(UFFDRemoteBacking); ranged {
+		return nil, nil
+	}
 	if hot, ok := l.backing.(interface{ hotChunks() uffdHotChunks }); ok {
 		chunks := hot.hotChunks()
 		view, ok := chunks.window(off, n)

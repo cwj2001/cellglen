@@ -4,10 +4,42 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 )
+
+func TestRemotePoolRedactsLegacyBuilderDiagnostics(t *testing.T) {
+	const arg = "remote-argument-long"
+	prefix := strings.Repeat(".", maxBuildLogBytes-4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		enc := json.NewEncoder(w)
+		if r.URL.Path == builderStatusPath {
+			_ = enc.Encode(BuilderStatusResponse{BuilderID: "legacy", TotalSlots: 1, AvailableSlots: 1})
+			return
+		}
+		var req RemoteBuildWireRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Spec.BuildArgs["OPTION"] != arg || req.Spec.BuildArgs["API_KEY"] != "!" {
+			t.Error("remote request did not carry the original arguments")
+		}
+		w.Header().Set("Content-Type", builderContentType)
+		_ = enc.Encode(RemoteBuildStreamEvent{Type: "log", Line: "received " + arg + " ! 42"})
+		_ = enc.Encode(RemoteBuildStreamEvent{Type: "log", Line: prefix + arg[:4]})
+		_ = enc.Encode(RemoteBuildStreamEvent{Type: "error", Code: "legacy_failed", Message: "refused " + arg + " !"})
+	}))
+	t.Cleanup(server.Close)
+	pool := &RemotePoolBuilder{client: server.Client(), endpoints: []string{server.URL}}
+	req := BuildRequest{BuildID: "attempt", Spec: BuildSpec{TemplateID: "legacy", BaseImage: "alpine",
+		BuildArgs: map[string]string{"OPTION": arg, "SHORTER": "remote-argument", "API_KEY": "!", "VERSION": "42"},
+	}}
+	var logs []string
+	_, err := pool.BuildAndPublish(t.Context(), req, func(line string) { logs = append(logs, line) })
+	if err == nil || err.Error() != "remote builder failed (legacy_failed): refused [REDACTED] [REDACTED]" ||
+		!slices.Equal(logs, []string{"received [REDACTED] [REDACTED] 42", prefix + "[REDACTED]"}) {
+		t.Fatalf("unexpected diagnostics from legacy builder: %q, %v", logs, err)
+	}
+}
 
 func TestRemoteOCIProfile(t *testing.T) {
 	base := BuilderStatusResponse{BuilderID: "one", TotalSlots: 1, AvailableSlots: 1, Arch: "amd64", OCINative: true, VolumeSlots: 3, Balloon: true, Vsock: true}

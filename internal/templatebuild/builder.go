@@ -186,10 +186,10 @@ func downBuildNetwork(ctx context.Context, helper string, entry firecracker.List
 }
 
 func (b *FirecrackerBuilder) Build(ctx context.Context, req BuildRequest, logf func(string)) (BuildArtifact, error) {
-	return b.build(ctx, req, buildBaseHolder(req.Spec.TemplateID, req.BuildID), logf)
+	return b.build(ctx, req, buildBaseHolder(req.Spec.TemplateID, req.BuildID), newBuildArgRedactor(req.Spec.BuildArgs), logf)
 }
 
-func (b *FirecrackerBuilder) build(ctx context.Context, req BuildRequest, holder string, logf func(string)) (BuildArtifact, error) {
+func (b *FirecrackerBuilder) build(ctx context.Context, req BuildRequest, holder string, redact *buildArgRedactor, logf func(string)) (BuildArtifact, error) {
 	cfg := b.config
 	o, err := buildOptions(req, cfg, b.ociClient)
 	if err != nil {
@@ -212,7 +212,7 @@ func (b *FirecrackerBuilder) build(ctx context.Context, req BuildRequest, holder
 	if err := ctx.Err(); err != nil {
 		return BuildArtifact{}, err
 	}
-	stdout, stderr := lineWriter{logf: logf}, lineWriter{logf: logf}
+	stdout, stderr := lineWriter{logf: logf, redact: redact}, lineWriter{logf: logf, redact: redact}
 	defer stdout.flush()
 	defer stderr.flush()
 	o.Helper, o.Envd, o.Source = cfg.Helper, cfg.Envd, cfg.Source
@@ -330,8 +330,7 @@ func buildOptions(req BuildRequest, cfg FirecrackerBuildConfig, client *oci.Clie
 		return o, errors.New("shmMiB and chromiumFlags require the browser preset")
 	}
 	if spec.Preset == "" {
-		if client != nil && cfg.OCINative() && spec.BaseImage != "" && spec.Dockerfile == "" &&
-			len(spec.BuildArgs) == 0 && !spec.WithS3FS && spec.StartCmd == "" && spec.ReadyCmd == "" {
+		if client != nil && cfg.OCINative() && spec.IsPureOCI() {
 			o.UseOCI, o.OCIClient = true, client
 		}
 		return o, nil
@@ -362,13 +361,15 @@ func buildOptions(req BuildRequest, cfg FirecrackerBuildConfig, client *oci.Clie
 	return o, nil
 }
 
-// lineWriter retains only the first maxBuildLogBytes bytes of a pending line,
-// including when an external command writes a line in several chunks.
+// lineWriter retains only the first maxBuildLogBytes redacted bytes of a
+// line, including when an external command splits a secret across writes.
 type lineWriter struct {
-	mu   sync.Mutex
-	logf func(string)
-	buf  [maxBuildLogBytes]byte
-	used int
+	mu      sync.Mutex
+	logf    func(string)
+	redact  *buildArgRedactor
+	buf     [maxBuildLogBytes]byte
+	used    int
+	pending []byte
 }
 
 func (w *lineWriter) Write(p []byte) (int, error) {
@@ -381,17 +382,56 @@ func (w *lineWriter) Write(p []byte) (int, error) {
 	for len(p) > 0 {
 		i := bytes.IndexByte(p, '\n')
 		if i < 0 {
-			w.used += copy(w.buf[w.used:], p)
+			w.writeLine(p)
 			break
 		}
-		w.used += copy(w.buf[w.used:], p[:i])
+		w.writeLine(p[:i])
 		w.emit()
 		p = p[i+1:]
 	}
 	return n, nil
 }
 
+func (w *lineWriter) writeLine(p []byte) {
+	if w.redact == nil {
+		w.used += copy(w.buf[w.used:], p)
+		return
+	}
+	for len(p) > 0 && w.used < len(w.buf) {
+		if w.pending == nil {
+			w.pending = make([]byte, 0, len(w.buf)+len(w.redact.patterns[0])-1)
+		}
+		n := min(len(p), cap(w.pending)-len(w.pending))
+		w.pending = append(w.pending, p[:n]...)
+		p = p[n:]
+		w.consumePending(false)
+	}
+}
+
+func (w *lineWriter) consumePending(final bool) {
+	p := w.pending
+	for len(p) > 0 && w.used < len(w.buf) {
+		n, pending := matchBuildArg(w.redact, p, final)
+		if pending {
+			break
+		}
+		if n > 0 {
+			w.used += copy(w.buf[w.used:], w.redact.replacement)
+			p = p[n:]
+		} else {
+			w.buf[w.used] = p[0]
+			w.used++
+			p = p[1:]
+		}
+	}
+	if w.used == len(w.buf) {
+		p = nil
+	}
+	w.pending = w.pending[:copy(w.pending, p)]
+}
+
 func (w *lineWriter) emit() {
+	w.consumePending(true)
 	w.logf(string(bytes.TrimSuffix(w.buf[:w.used], []byte{'\r'})))
 	w.used = 0
 }
@@ -399,9 +439,11 @@ func (w *lineWriter) emit() {
 func (w *lineWriter) flush() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.used > 0 {
+	if w.used > 0 || len(w.pending) != 0 {
 		w.emit()
 	}
+	clear(w.pending[:cap(w.pending)])
+	w.pending, w.redact = nil, nil
 }
 
 // FakeBuilder creates deterministic, sparse template fixtures in-process. The

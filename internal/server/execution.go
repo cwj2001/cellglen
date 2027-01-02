@@ -49,6 +49,7 @@ type executionRouter struct {
 	placementNext       int
 	cluster             string
 	closeOnce           sync.Once
+	closeErr            error
 	closeCh             chan struct{}
 	closed              bool
 }
@@ -938,7 +939,7 @@ func (n *executionNode) recordAppliedPolicy(p nodeagent.NodePolicy) {
 		n.info.TieredDemotionSource = nodeagent.TieredDemotionFile
 	}
 }
-func (d *executionRouter) close() {
+func (d *executionRouter) close() error {
 	d.closeOnce.Do(func() {
 		d.mu.Lock()
 		d.closed = true
@@ -950,13 +951,16 @@ func (d *executionRouter) close() {
 		if ch != nil {
 			close(ch)
 		}
-	})
-	for _, n := range d.nodes() {
-		if n.revokeRoute != nil {
-			n.revokeRoute()
+		for _, n := range d.nodes() {
+			if n.revokeRoute != nil {
+				n.revokeRoute()
+			}
+			if err := n.service.Close(); err != nil {
+				d.closeErr = errors.Join(d.closeErr, err)
+			}
 		}
-		n.service.Close()
-	}
+	})
+	return d.closeErr
 }
 
 type catalogResult struct {

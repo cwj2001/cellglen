@@ -188,12 +188,14 @@ class InterpreterTests(unittest.TestCase):
         self.assertEqual(text_of(events, "result"), "10")
 
     def test_ndjson_escapes_unicode_line_and_paragraph_separators(self):
-        text = "line\u2028paragraph\u2029end"
+        text = "next\u0085line\u2028paragraph\u2029end"
         code = f"print({text!r}); display({text!r}); raise ValueError({text!r})"
         with self.client.request("POST", "/execute", {"code": code}) as response:
             self.assertEqual(response.status, 200)
-            lines = response.read().decode().splitlines()
-        events = [json.loads(line) for line in lines]
+            payload = response.read().decode()
+        self.assertIn(r"\u0085", payload)
+        self.assertNotIn("\u0085", payload)
+        events = [json.loads(line) for line in payload.splitlines()]
         self.assertEqual(text_of(events, "stdout"), text + "\n")
         self.assertEqual(text_of(events, "result"), text)
         self.assertEqual(events_of(events, "error")[0]["value"], text)

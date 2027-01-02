@@ -306,6 +306,7 @@ spec:
 {{- if not $c.enabled -}}
   {{- include "cellglen.retiredWorker" (dict "object" $c.extraConfig.worker "path" "controller.extraConfig.worker") -}}
   {{- include "cellglen.retiredTemplateBuild" (dict "object" $c.extraConfig.templateBuild "path" "controller.extraConfig.templateBuild") -}}
+  {{- include "cellglen.retiredBalloonReclaim" (dict "object" $c.extraConfig.balloonReclaim "path" "controller.extraConfig.balloonReclaim") -}}
 {{- end -}}
 {{- if not $n.enabled -}}
   {{- include "cellglen.retiredWorker" (dict "object" $n.extraConfig.worker "path" "nodeAgent.extraConfig.worker") -}}
@@ -317,7 +318,7 @@ spec:
      A remote controller has only workerProfile, not a local execution socket. */}}
 {{- define "cellglen.worker" -}}
 {{- with (default .workerProfile .worker) -}}
-{{- $w := pick . "firecracker" "kernel" "helper" "home" "cpuCount" "memoryMB" "diskSizeMB" "operationTimeoutSeconds" "baseStoreDir" "memBackend" -}}
+{{- $w := pick . "firecracker" "kernel" "helper" "home" "cpuCount" "memoryMB" "diskSizeMB" "operationTimeoutSeconds" "baseStoreDir" "memBackend" "workloadPidsMax" -}}
 {{- if kindIs "bool" .uffdHotset }}{{- $_ := set $w "uffdHotset" .uffdHotset -}}{{- end -}}
 {{- with $.vmmHelper }}{{- $_ := set $w "helperSocket" .socketPath -}}{{- end -}}
 {{- if .templates -}}
@@ -328,6 +329,30 @@ spec:
 {{- with .balloon }}{{- $_ := set $w "balloon" . -}}{{- end -}}
 {{- if and .sharedFS .sharedFS.enabled }}{{- $_ := set $w "sharedFS" .sharedFS -}}{{- end -}}
 {{- toJson $w -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Validate the effective limit and leave the automatic budget implicit. */}}
+{{- define "cellglen.normalizeWorkloadPidsMax" -}}
+{{- if kindIs "map" .worker -}}
+  {{- $extra := dict -}}
+  {{- if kindIs "map" .extraWorker }}{{- $extra = .extraWorker -}}{{- end -}}
+  {{/* Prefer an explicit override even if its value is zero or null. */}}
+  {{- with pluck "workloadPidsMax" $extra .worker -}}
+    {{- $raw := first . -}}
+    {{- $err := printf "%s: worker.workloadPidsMax must be an integer (0 or 32..1048576)" $.role -}}
+    {{- if not (or (typeIs "json.Number" $raw) (kindIs "float64" $raw) (kindIs "int64" $raw) (kindIs "int" $raw)) -}}
+      {{- fail $err -}}
+    {{- end -}}
+    {{- $limit := float64 $raw -}}
+    {{- if eq $limit 0.0 -}}
+      {{- $_ := unset $.worker "workloadPidsMax" -}}
+    {{- else if and (ge $limit 32.0) (le $limit 1048576.0) (eq $limit (floor $limit)) -}}
+      {{- $_ := set $.worker "workloadPidsMax" (int $limit) -}}
+    {{- else -}}
+      {{- fail $err -}}
+    {{- end -}}
+  {{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -575,6 +600,7 @@ lifecycle:
   {{- $_ := set $out "httpPorts" $n.config.httpPorts -}}
   {{- $_ := set $out "maxConcurrentGuestRequests" $n.config.maxConcurrentGuestRequests -}}
   {{- $_ := set $out "autoPauseRetentionSeconds" $n.config.autoPauseRetentionSeconds -}}
+  {{- include "cellglen.executionPolicies" (dict "cfg" $n.config "out" $out) -}}
 {{- end -}}
 {{- if and $cfg.placementP2C (ne $cfg.placementProfile "capacity-v1") }}{{- fail "placementP2C requires placementProfile: capacity-v1" -}}{{- end -}}
 {{- range $key := list "defaultStorageMode" "placementProfile" "placementP2C" "nodeLabels" "nodeTaints" "phaseTrace" "maxAsyncQueued" "maxConcurrentCreates" -}}
@@ -631,8 +657,10 @@ lifecycle:
 {{- else if and $out.metricsApiKeySha256 $out.metricsTokenFile -}}
   {{- fail "configure only one of controller metricsApiKeySha256 or metricsTokenFile" -}}
 {{- end -}}
+{{- include "cellglen.normalizeWorkloadPidsMax" (dict "worker" $out.worker "extraWorker" $c.extraConfig.worker "role" "controller") -}}
 {{- include "cellglen.retiredWorker" (dict "object" $out.worker "path" "controller.extraConfig.worker" "strip" true) -}}
 {{- include "cellglen.retiredTemplateBuild" (dict "object" $out.templateBuild "path" "controller.extraConfig.templateBuild" "strip" true) -}}
+{{- include "cellglen.retiredBalloonReclaim" (dict "object" $out.balloonReclaim "path" "controller.extraConfig.balloonReclaim" "strip" true) -}}
 {{- if and $out.previousSpawnCapabilityKeyFile (not $out.spawnCapabilityKeyFile) -}}
   {{- fail "controller previousSpawnCapabilityKeyFile requires spawnCapabilityKeyFile" -}}
 {{- end -}}
@@ -691,6 +719,36 @@ lifecycle:
 {{- toPrettyJson $out -}}
 {{- end -}}
 
+{{/* Embedded and standalone execution consume the same nodeAgent.config values. */}}
+{{- define "cellglen.executionPolicies" -}}
+{{- $cfg := .cfg -}}
+{{- $out := .out -}}
+{{- with $cfg.enableRangeUffdRestore }}{{- $_ := set $out "enableRangeUffdRestore" . -}}{{- end -}}
+{{- if kindIs "map" $cfg.tieredDemotion -}}
+  {{- $_ := set $out "tieredDemotion" $cfg.tieredDemotion -}}
+{{- end -}}
+{{- if kindIs "map" $cfg.balloonReclaim -}}
+  {{- $_ := set $out "balloonReclaim" (omit $cfg.balloonReclaim "enableFreePageReporting") -}}
+{{- end -}}
+{{- with $cfg.standbyPool -}}
+  {{- if .enabled -}}
+    {{- $seen := dict -}}
+    {{- $remaining := int64 .maxTotalStandbys -}}
+    {{- range .templates -}}
+      {{- if hasKey $seen .templateId -}}
+        {{- fail (printf "nodeAgent.config.standbyPool has duplicate templateId %q" .templateId) -}}
+      {{- end -}}
+      {{- $_ := set $seen .templateId true -}}
+      {{- $remaining = sub $remaining .targetCount -}}
+      {{- if lt $remaining 0 -}}
+        {{- fail "nodeAgent.config.standbyPool total targetCount exceeds maxTotalStandbys" -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $_ := set $out "standbyPool" . -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "cellglen.nodeAgent.configJson" -}}
 {{- $n := .Values.nodeAgent -}}
 {{- $cfg := $n.config -}}
@@ -738,32 +796,13 @@ lifecycle:
   {{- end -}}
   {{- $_ := set $out "publicAppPorts" . -}}
 {{- end -}}
-{{- range $key := list "httpPorts" "maxAsyncQueued" "sharedChunkCacheBytes" "enableRangeUffdRestore" "autoPauseRetentionSeconds" "maxConcurrentGuestRequests" -}}
+{{- range $key := list "httpPorts" "maxAsyncQueued" "sharedChunkCacheBytes" "autoPauseRetentionSeconds" "maxConcurrentGuestRequests" -}}
   {{- with index $cfg $key }}{{- $_ := set $out $key . -}}{{- end -}}
 {{- end -}}
-{{- range $key := list "psi" "tieredDemotion" "conditions" "eventSink" -}}
+{{- range $key := list "psi" "conditions" "eventSink" -}}
   {{- if kindIs "map" (index $cfg $key) }}{{- $_ := set $out $key (index $cfg $key) -}}{{- end -}}
 {{- end -}}
-{{- if kindIs "map" $cfg.balloonReclaim -}}
-  {{- $_ := set $out "balloonReclaim" (omit $cfg.balloonReclaim "enableFreePageReporting") -}}
-{{- end -}}
-{{- with $cfg.standbyPool -}}
-  {{- if .enabled -}}
-    {{- $seen := dict -}}
-    {{- $remaining := int64 .maxTotalStandbys -}}
-    {{- range .templates -}}
-      {{- if hasKey $seen .templateId -}}
-        {{- fail (printf "nodeAgent.config.standbyPool has duplicate templateId %q" .templateId) -}}
-      {{- end -}}
-      {{- $_ := set $seen .templateId true -}}
-      {{- $remaining = sub $remaining .targetCount -}}
-      {{- if lt $remaining 0 -}}
-        {{- fail "nodeAgent.config.standbyPool total targetCount exceeds maxTotalStandbys" -}}
-      {{- end -}}
-    {{- end -}}
-    {{- $_ := set $out "standbyPool" . -}}
-  {{- end -}}
-{{- end -}}
+{{- include "cellglen.executionPolicies" (dict "cfg" $cfg "out" $out) -}}
 {{- if kindIs "map" $cfg.volumes -}}
   {{- $vol := pick $cfg.volumes "backend" "catalogMode" "maxTotalBytes" "objectPrefix" -}}
   {{- if eq $vol.backend "object" -}}
@@ -787,6 +826,7 @@ lifecycle:
 {{- if $n.dynamicRulesKey.existingSecret }}{{- $_ := set $out "dynamicRulesKeyFile" "/run/cellglen-runtime/private/rules.key" -}}{{- end -}}
 {{- include "cellglen.validatePostgresPoolKeys" (dict "name" "nodeAgent" "extraConfig" $n.extraConfig) -}}
 {{- $out = mustMergeOverwrite $out (deepCopy $n.extraConfig) -}}
+{{- include "cellglen.normalizeWorkloadPidsMax" (dict "worker" $out.worker "extraWorker" $n.extraConfig.worker "role" "nodeAgent") -}}
 {{- include "cellglen.retiredWorker" (dict "object" $out.worker "path" "nodeAgent.extraConfig.worker" "strip" true) -}}
 {{- include "cellglen.retiredBalloonReclaim" (dict "object" $out.balloonReclaim "path" "nodeAgent.extraConfig.balloonReclaim" "strip" true) -}}
 {{- with $out.nodeResources -}}

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import time
 from typing import Any
-from urllib.parse import quote_plus, urlencode
 from warnings import warn
 
 import httpx
@@ -24,8 +23,10 @@ from .models import (
 from .sandbox import (
     Sandbox,
     create_body,
+    fork_step,
     ready_deadline,
     ready_delay,
+    sandbox_list_params,
     sandbox_page,
     segment,
 )
@@ -65,11 +66,9 @@ class CellGlenClient:
              state: str | None = None, metadata: dict[str, str] | None = None,
              template: str | None = None, order: str | None = None,
              started_after: str | None = None, include_terminal: bool = False) -> Page[SandboxInfo]:
-        # The server unescapes each filter again after parsing the nested query.
-        filters = urlencode([(quote_plus(k), quote_plus(v)) for k, v in metadata.items()]) if metadata else None
-        params = _present(limit=limit, nextToken=next_token, state=state, metadata=filters,
-                          template=template, order=order, startedAfter=started_after,
-                          includeTerminal="true" if include_terminal else None)
+        params = sandbox_list_params(limit=limit, next_token=next_token, state=state, metadata=metadata,
+                                     template=template, order=order, started_after=started_after,
+                                     include_terminal=include_terminal)
         r = self._http.request("GET", "/v2/sandboxes", params=params)
         return sandbox_page(r)
 
@@ -134,11 +133,8 @@ class CellGlenClient:
                   rollback_on_error: bool | None = None, deterministic: JSON | None = None,
                   timeout: float | None = None) -> ForkStepResult:
         """Fork a named step. timeout limits the HTTP request, not the branch leases."""
-        path = f"/v2/sandboxes/{segment(sandbox_id)}/checkpoints/step/fork"
-        body = _present(step=step, count=count, concurrency=concurrency,
-                        rollbackOnError=rollback_on_error, deterministic=deterministic)
-        r = self._http.request("POST", path, json=body, **_present(timeout=timeout))
-        return ForkStepResult.from_dict(json_body(r))
+        return fork_step(self._http, sandbox_id, step, count=count, concurrency=concurrency,
+                         rollback_on_error=rollback_on_error, deterministic=deterministic, timeout=timeout)
 
     def create_secret(self, name: str, value: str, *, metadata: dict[str, str] | None = None) -> Secret:
         body = _present(name=name, value=value, metadata=metadata)
@@ -245,8 +241,16 @@ class CellGlenClient:
         r = self._http.request("GET", "/v3/templates" if managed else "/v2/templates")
         return [TemplateInfo.from_dict(item) for item in json_body(r)]
 
-    def get_template(self, alias: str) -> TemplateInfo:
+    def get_template(self, alias: str, *, managed: bool = False) -> TemplateInfo:
+        """Resolve an alias, or look up a template ID when managed=True."""
+        if managed:
+            return self.inspect_template(alias)
         r = self._http.request("GET", f"/templates/aliases/{segment(alias)}")
+        return TemplateInfo.from_dict(json_body(r))
+
+    def inspect_template(self, template_id: str) -> TemplateInfo:
+        """Get catalog details and any available build provenance by template ID."""
+        r = self._http.request("GET", f"/v3/templates/{segment(template_id)}")
         return TemplateInfo.from_dict(json_body(r))
 
     def create_template(self, **spec: Any) -> TemplateInfo:

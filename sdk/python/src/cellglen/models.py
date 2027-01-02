@@ -198,6 +198,18 @@ class TemplateInfo(Model):
     tags: list[str] | None = None
     synced_nodes: list[str] | None = wire("syncedNodes")
     sync_errors: dict[str, str] | None = wire("syncErrors")
+    managed: bool | None = None
+    base_image: str | None = wire("baseImage")
+    preset: str | None = None
+    dockerfile: str | None = None
+    dockerfile_sha256: str | None = wire("dockerfileSHA256")
+    has_dockerfile: bool | None = wire("hasDockerfile")
+    has_build_args: bool | None = wire("hasBuildArgs")
+    with_s3fs: bool | None = wire("withS3FS")
+    start_cmd: str | None = wire("startCmd")
+    ready_cmd: str | None = wire("readyCmd")
+    shm_mib: int | None = wire("shmMiB")
+    chromium_flags: list[str] | None = wire("chromiumFlags")
 
 
 @dataclass(frozen=True)

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -94,6 +95,32 @@ func (p *StandbyPoolConfig) validate() error {
 			return errors.New("standbyPool total targetCount exceeds maxTotalStandbys")
 		}
 		remaining -= t.TargetCount
+	}
+	return nil
+}
+
+// RequiresRestart reports whether a reload would change an active standby
+// pool. Standby settings have no effect while both configurations disable it.
+func (p *StandbyPoolConfig) RequiresRestart(next *StandbyPoolConfig) bool {
+	return (p != nil && p.Enabled || next != nil && next.Enabled) && !reflect.DeepEqual(p, next)
+}
+
+// ValidateExecutionTuning checks execution settings shared by standalone
+// nodes and embedded controllers without opening runtime resources.
+func (c Config) ValidateExecutionTuning() error {
+	if err := c.StandbyPool.validate(); err != nil {
+		return err
+	}
+	if c.TieredDemotion != nil {
+		if err := c.TieredDemotion.Validate(); err != nil {
+			return fmt.Errorf("tieredDemotion: %w", err)
+		}
+	}
+	if c.BalloonReclaim != nil {
+		cfg := *c.BalloonReclaim
+		if err := cfg.normalize(); err != nil {
+			return fmt.Errorf("balloonReclaim: %w", err)
+		}
 	}
 	return nil
 }
@@ -275,15 +302,7 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 			return c, errors.New("PSI cgroupRoot must be a canonical absolute path")
 		}
 	}
-	if c.TieredDemotion != nil {
-		if err := c.TieredDemotion.Validate(); err != nil {
-			return c, err
-		}
-	}
-	if c.BalloonReclaim != nil && (c.BalloonReclaim.SweepIntervalSeconds < 0 || c.BalloonReclaim.SweepIntervalSeconds > (1<<63-1)/1_000_000_000) {
-		return c, errors.New("invalid balloon reclaim sweep interval")
-	}
-	if err := c.StandbyPool.validate(); err != nil {
+	if err := c.ValidateExecutionTuning(); err != nil {
 		return c, err
 	}
 	if pool := c.StandbyPool; pool != nil && pool.Enabled {

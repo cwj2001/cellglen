@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -438,17 +439,18 @@ func (b *BuilderServer) serveBuild(w http.ResponseWriter, r *http.Request) {
 	}()
 	go func() {
 		defer close(done)
-		manifest, err := b.build(ctx, BuildRequest{BuildID: wire.BuildID, Spec: spec}, func(line string) {
+		redact := newBuildArgRedactor(spec.BuildArgs)
+		manifest, err := b.build(ctx, BuildRequest{BuildID: wire.BuildID, Spec: spec}, redact, func(line string) {
 			select {
-			case events <- RemoteBuildStreamEvent{Type: "log", Line: strings.Clone(line[:min(len(line), maxBuildLogBytes)])}:
+			case events <- RemoteBuildStreamEvent{Type: "log", Line: truncateUTF8Bytes(line, maxBuildLogBytes)}:
 			case <-ctx.Done():
 			}
 		})
 		event := RemoteBuildStreamEvent{Type: "result", Manifest: &manifest}
 		if err != nil {
-			slog.Warn("remote template build failed", "buildID", wire.BuildID, "error", err)
-			msg := err.Error()
-			event = RemoteBuildStreamEvent{Type: "error", Code: "build_failed", Message: msg[:min(len(msg), maxBuildLogBytes)]}
+			msg := redact.replace(err.Error())
+			slog.Warn("remote template build failed", "buildID", wire.BuildID, "error", msg)
+			event = RemoteBuildStreamEvent{Type: "error", Code: "build_failed", Message: truncateUTF8Bytes(msg, maxBuildLogBytes)}
 		}
 		select {
 		case events <- event:
@@ -471,7 +473,7 @@ func (b *BuilderServer) serveBuild(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (b *BuilderServer) build(ctx context.Context, req BuildRequest, logf func(string)) (_ BundleManifest, err error) {
+func (b *BuilderServer) build(ctx context.Context, req BuildRequest, redact *buildArgRedactor, logf func(string)) (_ BundleManifest, err error) {
 	if err := ctx.Err(); err != nil {
 		return BundleManifest{}, err
 	}
@@ -503,7 +505,7 @@ func (b *BuilderServer) build(ctx context.Context, req BuildRequest, logf func(s
 			// Only this daemon used the pin. Execution hosts must provision
 			// their matching shared base independently of the builder's disk.
 			if pinErr := b.baseStore.clearPins(map[string]struct{}{templateBuildPinPrefix + holder: {}}); pinErr != nil {
-				slog.Error("cannot release remote builder base pin", "buildID", req.BuildID, "error", pinErr)
+				slog.Error("cannot release remote builder base pin", "buildID", req.BuildID, "error", redact.replace(pinErr.Error()))
 				return // Leave recovery evidence for the next start.
 			}
 		}
@@ -524,8 +526,12 @@ func (b *BuilderServer) build(ctx context.Context, req BuildRequest, logf func(s
 	req.OutDir = filepath.Join(workspace, "template")
 	var artifact BuildArtifact
 	if fc, ok := b.builder.(*FirecrackerBuilder); ok {
-		artifact, err = fc.build(ctx, req, holder, logf)
+		artifact, err = fc.build(ctx, req, holder, redact, logf)
 	} else {
+		if redact != nil && logf != nil {
+			sink := logf
+			logf = func(line string) { sink(redact.replacePrefix(line, maxBuildLogBytes+utf8.UTFMax-1)) }
+		}
 		artifact, err = b.builder.Build(ctx, req, logf)
 	}
 	if err != nil {

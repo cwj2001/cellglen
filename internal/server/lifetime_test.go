@@ -270,7 +270,11 @@ func lifetimeReaderGatewayFixture(t *testing.T, wrap func(int, http.Handler) htt
 	if err = gateway.router.install(&executionNode{config: nodeConfig, info: info, service: client, heartbeat: info.Heartbeat, seen: time.Now(), policyVersion: 1, maxSnapshots: 4, capabilityObserved: true}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(gateway.router.close)
+	t.Cleanup(func() {
+		if err := gateway.router.close(); err != nil {
+			t.Error(err)
+		}
+	})
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v2/sandboxes", gateway.api(gateway.list))
 	mux.HandleFunc("POST /v1/create-intents", gateway.api(gateway.postCreateIntent))

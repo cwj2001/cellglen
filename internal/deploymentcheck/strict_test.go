@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/deploymentcheck"
+	"github.com/cwj2001/cellglen/internal/server"
 )
 
 func replaceOnce(t *testing.T, text, before, after string) string {
@@ -45,6 +46,9 @@ func TestStrictConfigurationInputs(t *testing.T) {
 		}},
 		{"nested unknown field", func(t *testing.T, raw string) []byte {
 			return []byte(replaceOnce(t, raw, `"cpuCount":1`, `"cpuCount":1,"private-canary-nested":2`))
+		}},
+		{"duplicate execution tuning field", func(_ *testing.T, raw string) []byte {
+			return []byte(raw[:len(raw)-1] + `,"tieredDemotion":{"sweepInterval":"1h","sweepInterval":"1m"}}`)
 		}},
 		{"null pool size", func(_ *testing.T, raw string) []byte {
 			return []byte(raw[:len(raw)-1] + `,"postgresMaxOpenConns":null}`)
@@ -88,6 +92,45 @@ func TestStrictConfigurationInputs(t *testing.T) {
 			}
 			if strings.Contains(string(encoded), "private-canary") || strings.Contains(string(encoded), path) {
 				t.Fatal("rejection disclosed private input or path")
+			}
+		})
+	}
+}
+
+func TestRemoteControllerExecutionTuningPresence(t *testing.T) {
+	for _, topology := range []string{"static", "registry"} {
+		t.Run(topology, func(t *testing.T) {
+			f := fixture(t)
+			if topology == "registry" {
+				f.controller.Nodes = nil
+				f.controller.NodeRegistry = &server.NodeRegistryConfig{Enabled: true}
+				f.nodes, f.gateway = nil, nil
+			}
+			opts := fixtureOptions(t, f)
+			if res := deploymentcheck.Check(opts); !res.OK {
+				t.Fatalf("remote baseline rejected: %+v", res)
+			}
+			data, err := os.ReadFile(opts.Controller)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct{ field, value, code string }{
+				{"standbyPool", "null", "invalid_fields"},
+				{"tieredDemotion", "null", "invalid_fields"},
+				{"balloonReclaim", "null", "invalid_fields"},
+				{"enableRangeUffdRestore", "false", "invalid_fields"},
+				{"enableRangeUffdRestore", "null", "invalid_input"},
+			} {
+				t.Run(tc.field+"="+tc.value, func(t *testing.T) {
+					raw := append([]byte(`{"`+tc.field+`":`+tc.value+`,`), data[1:]...)
+					if err := os.WriteFile(opts.Controller, raw, 0600); err != nil {
+						t.Fatal(err)
+					}
+					res := deploymentcheck.Check(opts)
+					if want := (deploymentcheck.Problem{Role: "controller", Code: tc.code}); res.OK || len(res.Problems) != 1 || res.Problems[0] != want {
+						t.Fatalf("wanted %v, got %+v", want, res)
+					}
+				})
 			}
 		})
 	}

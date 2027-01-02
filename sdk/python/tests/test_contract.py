@@ -52,6 +52,13 @@ VOLUME = {"id": "work", "name": "cache", "state": "available", "size_mib": 8,
           "future": 10}
 RECEIPT = {"id": "cp", "manifestSHA256": "digest", "version": 2, "future": 99}
 TEMPLATE = {"templateID": "base", "readyNodes": 2, "unknown": True}
+TEMPLATE_DOCKERFILE = "FROM debian:stable\n# " + "long recipe " * 900 + "\nRUN echo ready\n"
+TEMPLATE_DETAIL = {
+    **TEMPLATE, "buildID": "b", "managed": True, "baseImage": "debian:stable", "preset": "browser",
+    "dockerfile": TEMPLATE_DOCKERFILE, "dockerfileSHA256": "c" * 64, "hasDockerfile": True, "hasBuildArgs": True,
+    "withS3FS": False, "startCmd": "service browser start", "readyCmd": "test -s /run/browser.pid",
+    "shmMiB": 768, "chromiumFlags": ["--flag"], "buildArgs": {"PRIVATE": "argument-value"},
+}
 ATTACHMENT = {"volumeID": "work", "mountPath": "/mnt/cache", "readOnly": True, "slot": 1}
 TOKEN = {"token": "scoped", "port": 8080, "expiresAt": "tomorrow", "future": "ignored"}
 VAULT = {"secretID": "sec_demo", "name": "service", "currentVersion": 1, "metadata": {"team": "demo"},
@@ -191,7 +198,23 @@ CASES = [
      lambda r: (r[0].template_id, r[0].tags, r[0].synced_nodes, r[0].sync_errors), ("base", None, None, None)),
     ("list_templates", (), {"managed": True}, "GET", "/v3/templates", None, 200, [{**TEMPLATE, "tags": ["v1"]}],
      lambda r: (r[0].ready_nodes, r[0].tags), (2, ["v1"])),
-    ("get_template", ("alias",), {}, "GET", "/templates/aliases/alias", None, 200, TEMPLATE, lambda r: r.template_id, "base"),
+    ("get_template", ("alias",), {}, "GET", "/templates/aliases/alias", None, 200, TEMPLATE,
+     lambda r: (r.template_id, r.managed, r.base_image, r.preset, r.dockerfile, r.dockerfile_sha256,
+                r.has_dockerfile, r.has_build_args, r.with_s3fs, r.start_cmd, r.ready_cmd, r.shm_mib, r.chromium_flags),
+     ("base",) + (None,) * 12),
+    ("get_template", ("team/base",), {"managed": False}, "GET", "/templates/aliases/team%2Fbase", None, 200, TEMPLATE,
+     lambda r: r.template_id, "base"),
+    ("get_template", ("odd/name?+",), {"managed": True}, "GET", "/v3/templates/odd%2Fname%3F%2B", None, 200, TEMPLATE_DETAIL,
+     lambda r: (r.template_id, r.managed, r.build_id), ("base", True, "b")),
+    ("inspect_template", ("odd/name?+",), {}, "GET", "/v3/templates/odd%2Fname%3F%2B", None, 200, TEMPLATE_DETAIL,
+     lambda r: (r.template_id, r.build_id, r.managed, r.base_image, r.preset, r.dockerfile, r.dockerfile_sha256,
+                r.has_dockerfile, r.has_build_args, r.with_s3fs, r.start_cmd, r.ready_cmd, r.shm_mib, r.chromium_flags,
+                hasattr(r, "build_args"), "argument-value" in repr(r)),
+     ("base", "b", True, "debian:stable", "browser", TEMPLATE_DOCKERFILE, "c" * 64, True, True, False,
+      "service browser start", "test -s /run/browser.pid", 768, ["--flag"], False, False)),
+    ("inspect_template", ("base",), {}, "GET", "/v3/templates/base", None, 200,
+     {**TEMPLATE, "managed": False, "hasDockerfile": False, "hasBuildArgs": False},
+     lambda r: (r.managed, r.has_dockerfile, r.has_build_args, r.dockerfile, r.ready_nodes), (False, False, False, None, 2)),
     ("create_template", (), {"templateID": "base", "baseImage": "debian:stable", "memoryMB": 512}, "POST", "/v3/templates",
      {"templateID": "base", "baseImage": "debian:stable", "memoryMB": 512}, 202, {**TEMPLATE, "buildID": "b", "tags": ["v1"]},
      lambda r: (r.build_id, r.tags), ("b", ["v1"])),

@@ -1,6 +1,7 @@
 package templatebuild
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -11,6 +12,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -143,6 +145,40 @@ func TestBuilderServerCloseCancelsAndJoinsAcceptedBuild(t *testing.T) {
 	}
 }
 
+func TestBuilderServerRedactsStreamAndSlog(t *testing.T) {
+	cfg, _ := builderRecoveryFixture(t)
+	const arg = "sample-argument-long"
+	prefix := strings.Repeat(".", maxBuildLogBytes-2)
+	daemon := startRecoveryBuilder(t, cfg, lifecycleBuilderFunc(func(_ context.Context, req BuildRequest, logf func(string)) (BuildArtifact, error) {
+		if req.Spec.BuildArgs["OPTION"] != arg {
+			t.Error("daemon did not give its builder the original argument")
+		}
+		logf(prefix + arg)
+		return BuildArtifact{}, errors.New("cannot build with " + arg)
+	}))
+	var log bytes.Buffer
+	logger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	t.Cleanup(func() { slog.SetDefault(logger) })
+	const request = `{"buildID":"job","spec":{"templateID":"app","baseImage":"alpine","buildArgs":{"OPTION":"sample-argument-long"}}}`
+	resp := httptest.NewRecorder()
+	daemon.ServeHTTP(resp, authorizedBuilderRequest(t.Context(), http.MethodPost, builderBuildsPath, strings.NewReader(request)))
+	dec := json.NewDecoder(resp.Body)
+	var heartbeat, line, failure RemoteBuildStreamEvent
+	for _, event := range []*RemoteBuildStreamEvent{&heartbeat, &line, &failure} {
+		if err := dec.Decode(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if resp.Code != http.StatusOK || heartbeat.Type != "heartbeat" || line.Type != "log" || line.Line != prefix+"[R" ||
+		failure.Type != "error" || failure.Code != "build_failed" || failure.Message != "build template: cannot build with [REDACTED]" {
+		t.Fatalf("unexpected NDJSON diagnostics: HTTP %d, line tail %q, failure %+v", resp.Code, strings.TrimLeft(line.Line, "."), failure)
+	}
+	if got := log.String(); strings.Contains(got, arg) || !strings.Contains(got, failure.Message) {
+		t.Fatalf("unsanitized or missing failure log: %q", got)
+	}
+}
+
 func authorizedBuilderRequest(ctx context.Context, method, path string, body io.Reader) *http.Request {
 	req := httptest.NewRequestWithContext(ctx, method, path, body)
 	peer := &x509.Certificate{Subject: pkix.Name{CommonName: "controller"}}
@@ -238,7 +274,7 @@ func TestBuilderServerRecoversInterruptedWorkspace(t *testing.T) {
 		return BuildArtifact{}, errBuilderSlotCleanup
 	})
 	daemon := startRecoveryBuilder(t, cfg, builder)
-	if _, err := daemon.build(t.Context(), BuildRequest{BuildID: "build-interrupted"}, nil); !errors.Is(err, errBuilderSlotCleanup) {
+	if _, err := daemon.build(t.Context(), BuildRequest{BuildID: "build-interrupted"}, nil, nil); !errors.Is(err, errBuilderSlotCleanup) {
 		t.Fatalf("build did not leave an interrupted workspace: %v", err)
 	}
 	if _, err := os.Stat(path); err != nil {
@@ -302,7 +338,7 @@ func TestBuilderServerStartupProtectsLiveBuild(t *testing.T) {
 	var buildErr error
 	go func() {
 		defer close(done)
-		_, buildErr = daemon.build(ctx, BuildRequest{BuildID: "build-live"}, nil)
+		_, buildErr = daemon.build(ctx, BuildRequest{BuildID: "build-live"}, nil, nil)
 	}()
 	var job liveJob
 	select {

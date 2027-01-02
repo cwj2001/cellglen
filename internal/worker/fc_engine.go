@@ -1390,7 +1390,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		}
 	}
 	if memBackend == firecracker.MemBackendHybrid {
-		if remote != nil || snap != nil && (compact == nil || compact.usesUFFDOverlay(firecracker.MemBackendUffd)) {
+		if remote != nil || compact != nil && compact.usesUFFDOverlay(firecracker.MemBackendUffd) {
 			memBackend = firecracker.MemBackendUffd
 		} else {
 			memBackend = firecracker.MemBackendFile

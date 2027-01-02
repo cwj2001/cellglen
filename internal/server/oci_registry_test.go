@@ -162,6 +162,8 @@ func TestOCIRejectsForeignArchitectureAndApplicationBuilds(t *testing.T) {
 		{"preset", func(s *templatebuild.BuildSpec) { s.Preset = "base" }},
 		{"dockerfile", func(s *templatebuild.BuildSpec) { s.Dockerfile = "FROM scratch" }},
 		{"build args", func(s *templatebuild.BuildSpec) { s.BuildArgs = map[string]string{"A": "value"} }},
+		{"scrubbed build args", func(s *templatebuild.BuildSpec) { s.HasBuildArgs = true }},
+		{"omitted dockerfile", func(s *templatebuild.BuildSpec) { s.HasDockerfile = true }},
 		{"s3fs", func(s *templatebuild.BuildSpec) { s.WithS3FS = true }},
 		{"start command", func(s *templatebuild.BuildSpec) { s.StartCmd = "start" }},
 		{"ready command", func(s *templatebuild.BuildSpec) { s.ReadyCmd = "ready" }},

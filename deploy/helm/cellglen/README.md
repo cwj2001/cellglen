@@ -137,6 +137,13 @@ no registry and a host-systemd helper. This embeds the worker in the controller,
 uses `nodeAgent.worker`, `nodeAgent.resources` and `nodeAgent.nodeResources`,
 and enforces Recreate. Enable persistence and pin the controller to that host.
 
+Configure `standbyPool`, `enableRangeUffdRestore`, `tieredDemotion` and
+`balloonReclaim` under `nodeAgent.config` for either topology. Only the
+execution role receives them: the embedded controller or the standalone agent.
+A controller using static nodes or a registry rejects local execution settings.
+Restart the execution role to change an active pool, enable or disable it, or
+change range restore. SIGHUP reloads the demotion and balloon policies.
+
 **Host namespaces and ports.** Both agent modes, embedded controllers and
 Firecracker template builders use `hostPID: true`, `hostNetwork: true` and
 `dnsPolicy: ClusterFirstWithHostNet`. Remote-only controllers and gateways

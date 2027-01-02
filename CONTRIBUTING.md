@@ -9,9 +9,11 @@
 See [Development and verification](docs/development/contributing.md#build-the-go-binaries) for toolchain requirements and full checks (`unit`, PostgreSQL, live Firecracker, and VitePress builds).
 
 ```sh
-# Build the three executables to build/bin/
-mkdir -p build/bin && CGO_ENABLED=1 go build -o build/bin/ \
+# Build the Go binaries and the C jailer to build/bin/
+mkdir -p build/bin
+CGO_ENABLED=1 go build -o build/bin/ \
   ./cmd/cellglen ./cmd/cellglen-envd ./cmd/vmm-helper
+cc -O2 -Wall -Wextra -Werror -o build/bin/vmm-jailer ./cmd/vmm-jailer/main.c
 
 # Check documentation links (Node.js 22+)
 node docs/scripts/check-links.mjs

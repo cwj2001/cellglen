@@ -63,6 +63,10 @@ type Config struct {
 	PreviousAPIKeySHA256         string                              `json:"previousApiKeySha256,omitempty"`
 	StorageBindings              []core.StorageBinding               `json:"storageBindings"`
 	CheckpointStore              *checkpointstore.Config             `json:"checkpointStore,omitempty"`
+	EnableRangeUFFDRestore       bool                                `json:"enableRangeUffdRestore,omitempty"`
+	TieredDemotion               *nodeagent.TieredDemoterConfig      `json:"tieredDemotion,omitempty"`
+	BalloonReclaim               *nodeagent.BalloonReclaimConfig     `json:"balloonReclaim,omitempty"`
+	StandbyPool                  *nodeagent.StandbyPoolConfig        `json:"standbyPool,omitempty"`
 	CheckpointGC                 *CheckpointGCConfig                 `json:"checkpointGC,omitempty"`
 	TemplateBuild                *templatebuild.Config               `json:"templateBuild,omitempty"`
 	OCIImageResolver             templatebuild.OCIImageResolver      `json:"-"`

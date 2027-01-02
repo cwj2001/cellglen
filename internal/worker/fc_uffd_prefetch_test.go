@@ -62,7 +62,7 @@ func TestFCUFFDHotPrefetchStats(t *testing.T) {
 			b := fcOpenTestChunks(t, base, path, p, fcChunkTestSize, withChunkPrefetchBudget(chunk+page),
 				withHotChunkHint([]uint64{2, 3, 3}), withHotChunkRecorder(&h), withSharedChunkCache(cache))
 			b.wg.Wait()
-			loaded := uint64(chunk + b.layers[0].entries[3].compLen)
+			loaded := uint64(b.layers[0].entries[1].compLen + b.layers[0].entries[3].compLen)
 			s := b.Stats()
 			if s.FaultCount != 0 || s.PagesServed != 0 || s.PagesZeroed != 0 || s.TotalFaultServiceNanos != 0 ||
 				s.PrefetchedChunks != 2 || s.PrefetchHits != 0 || s.CompressedBytesRead != loaded {
@@ -88,8 +88,8 @@ func TestFCUFFDHotPrefetchStats(t *testing.T) {
 			}
 			read(3*chunk, page)
 			read(3*chunk, page)
-			read(0, page+1)
-			if got := h.Seal(); !slices.Equal(got, []uint64{2, 3, 0}) {
+			read(chunk, page+1)
+			if got := h.Seal(); !slices.Equal(got, []uint64{2, 3, 1}) {
 				t.Fatalf("speculation polluted fault history: %v", got)
 			}
 			read(2*chunk, page+1)
@@ -147,11 +147,11 @@ func TestFCUFFDPrefetchYieldsAndJoins(t *testing.T) {
 					var b *fcChunkPager
 					if layered {
 						l, err := NewLayeredChunkUFFDBacking(held, []LayeredDiffLayer{{File: file, Payload: p}}, fcChunkTestSize,
-							gate, withChunkPrefetchBudget(chunk), withSharedChunkCache(NewSharedChunkCache(chunk)))
+							gate, withReadyPrefill, withChunkPrefetchBudget(chunk), withSharedChunkCache(NewSharedChunkCache(chunk)))
 						fcMust(t, err)
 						b = &l.fcChunkPager
 					} else {
-						single, err := NewChunkIndexedUFFDBacking(held, file, p, fcChunkTestSize, gate, withChunkPrefetchBudget(chunk))
+						single, err := NewChunkIndexedUFFDBacking(held, file, p, fcChunkTestSize, gate, withReadyPrefill, withChunkPrefetchBudget(chunk))
 						fcMust(t, err)
 						b = &single.fcChunkPager
 					}
@@ -186,7 +186,7 @@ func TestFCUFFDPrefetchYieldsAndJoins(t *testing.T) {
 					s := b.Stats()
 					if s.FaultCount != 1 || s.TotalFaultServiceNanos != uint64(2*time.Millisecond) ||
 						cancel && (s.PrefetchedChunks != 0 || s.CompressedBytesRead != 0) ||
-						!cancel && (s.PrefetchedChunks != 1 || s.CompressedBytesRead != chunk) {
+						!cancel && (s.PrefetchedChunks != 1 || s.CompressedBytesRead != chunk || len(b.ready) != 1) {
 						t.Fatalf("yield/resume or close accounting: %+v", s)
 					}
 					fcMust(t, b.Close())
@@ -222,7 +222,7 @@ func TestFCUFFDPrefetchCloseDuringSharedFlight(t *testing.T) {
 		synctest.Wait()
 		b := fcOpenTestChunks(t, mem, path, p, fcChunkTestSize, withSharedChunkCache(cache))
 		synctest.Wait()
-		if s := b.Stats(); s.PrefetchedChunks != 1 || s.CompressedBytesRead != fcDiffChunkSize {
+		if s := b.Stats(); s.PrefetchedChunks != 0 || s.CompressedBytesRead != 0 {
 			t.Fatalf("expected prefetch parked on the second chunk: %+v", s)
 		}
 		// Closing this branch must not require a different VM to finish I/O.

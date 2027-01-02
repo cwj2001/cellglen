@@ -8,12 +8,12 @@ from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Se
 from contextlib import aclosing, asynccontextmanager, closing, contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus, urlencode
 from uuid import uuid4
 
 import httpx
 
-from ._http import CellGlenError, ProtocolError, json_body, remaining
+from ._http import AsyncHTTP, CellGlenError, HTTP, ProtocolError, fork_step_errors, json_body, remaining
 from ._tar import TarDownload
 from .models import (
     JSON,
@@ -62,12 +62,44 @@ def _process(argv: Sequence[str], cwd: str | None = None, envs: dict[str, str] |
     return present(cmd=argv[0], args=list(argv[1:]), cwd=cwd, envs=envs)
 
 
+def sandbox_list_params(*, limit: int | None, next_token: str | None, state: str | None,
+                        metadata: dict[str, str] | None, template: str | None, order: str | None,
+                        started_after: str | None, include_terminal: bool) -> JSON:
+    # The server unescapes each filter again after parsing the nested query.
+    filters = urlencode([(quote_plus(k), quote_plus(v)) for k, v in metadata.items()]) if metadata else None
+    return present(limit=limit, nextToken=next_token, state=state, metadata=filters,
+                   template=template, order=order, startedAfter=started_after,
+                   includeTerminal="true" if include_terminal else None)
+
+
 def sandbox_page(response: httpx.Response) -> Page[SandboxInfo]:
     headers = response.headers
     nodes = headers.get("X-CellGlen-Unreachable-Nodes", "").split(",")
     return Page([SandboxInfo.from_dict(item) for item in json_body(response)], headers.get("X-Next-Token"),
                 partial=headers.get("X-CellGlen-Partial", "").strip().lower() in ("true", "1"),
                 unreachable_nodes=tuple(node.strip() for node in nodes if node.strip()))
+
+
+def fork_step(http: HTTP, sandbox_id: str, step: str, *, count: int, concurrency: int | None,
+              rollback_on_error: bool | None, deterministic: JSON | None, timeout: float | None,
+              source_access_token: str | None = None) -> ForkStepResult:
+    path = f"/v2/sandboxes/{segment(sandbox_id)}/checkpoints/step/fork"
+    body = present(step=step, count=count, concurrency=concurrency,
+                   rollbackOnError=rollback_on_error, deterministic=deterministic)
+    with fork_step_errors(sandbox_id, step, count, source_access_token, rollback_on_error=rollback_on_error):
+        response = http.request("POST", path, json=body, **present(timeout=timeout))
+    return ForkStepResult.from_dict(json_body(response))
+
+
+async def async_fork_step(http: AsyncHTTP, sandbox_id: str, step: str, *, count: int, concurrency: int | None,
+                          rollback_on_error: bool | None, deterministic: JSON | None, timeout: float | None,
+                          source_access_token: str | None = None) -> ForkStepResult:
+    path = f"/v2/sandboxes/{segment(sandbox_id)}/checkpoints/step/fork"
+    body = present(step=step, count=count, concurrency=concurrency,
+                   rollbackOnError=rollback_on_error, deterministic=deterministic)
+    with fork_step_errors(sandbox_id, step, count, source_access_token, rollback_on_error=rollback_on_error):
+        response = await http.request("POST", path, json=body, **present(timeout=timeout))
+    return ForkStepResult.from_dict(json_body(response))
 
 
 def ready_deadline(timeout: float, poll_interval: float) -> float:
@@ -194,9 +226,9 @@ class Sandbox(_Sandbox):
     def fork_step(self, step: str, *, count: int = 1, concurrency: int | None = None,
                   rollback_on_error: bool | None = None, deterministic: JSON | None = None,
                   timeout: float | None = None) -> ForkStepResult:
-        return self._client.fork_step(self.id, step, count=count, concurrency=concurrency,
-                                      rollback_on_error=rollback_on_error, deterministic=deterministic,
-                                      timeout=timeout)
+        return fork_step(self._http, self.id, step, count=count, concurrency=concurrency,
+                         rollback_on_error=rollback_on_error, deterministic=deterministic,
+                         timeout=timeout, source_access_token=self._access_token)
 
     def list_steps(self) -> JSON:
         r = self._http.request("GET", f"{self._path}/checkpoints/steps")
@@ -335,9 +367,9 @@ class AsyncSandbox(_Sandbox):
     async def fork_step(self, step: str, *, count: int = 1, concurrency: int | None = None,
                         rollback_on_error: bool | None = None, deterministic: JSON | None = None,
                         timeout: float | None = None) -> ForkStepResult:
-        return await self._client.fork_step(self.id, step, count=count, concurrency=concurrency,
-                                            rollback_on_error=rollback_on_error, deterministic=deterministic,
-                                            timeout=timeout)
+        return await async_fork_step(self._http, self.id, step, count=count, concurrency=concurrency,
+                                     rollback_on_error=rollback_on_error, deterministic=deterministic,
+                                     timeout=timeout, source_access_token=self._access_token)
 
     async def list_steps(self) -> JSON:
         r = await self._http.request("GET", f"{self._path}/checkpoints/steps")

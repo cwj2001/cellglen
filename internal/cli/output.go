@@ -115,6 +115,8 @@ func renderTableData(out io.Writer, command string, data any) (bool, error) {
 		return true, renderSandboxInspect(out, data)
 	case "template list":
 		return renderTemplateListTable(out, data)
+	case "template inspect":
+		return true, renderTemplateInspect(out, data.(templateInspectResult))
 	case "node list":
 		return renderNodeListTable(out, data)
 	case "node explain":

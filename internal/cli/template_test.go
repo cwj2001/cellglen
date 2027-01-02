@@ -225,6 +225,7 @@ func TestTemplateBuildDryRunAndInProcessExecution(t *testing.T) {
 		"--disk-size-mib", "1",
 		"--volume-slots", "2",
 		"--balloon",
+		"--vsock",
 		"--dry-run",
 	}, bytes.NewReader(nil), &out, &diag)
 	if code != 0 {
@@ -241,7 +242,7 @@ func TestTemplateBuildDryRunAndInProcessExecution(t *testing.T) {
 		t.Fatalf("decode dry-run json: %v", err)
 	}
 	if !env.Data.DryRun || env.Data.BaseImage != "python:3.12-alpine" || env.Data.WorkerTemplate.ID != "python-3.12" ||
-		env.Data.VolumeSlots != 2 || !env.Data.Balloon {
+		env.Data.VolumeSlots != 2 || !env.Data.Balloon || !env.Data.Vsock {
 		t.Fatalf("unexpected dry-run result: %+v", env.Data)
 	}
 
@@ -262,6 +263,7 @@ func TestTemplateBuildDryRunAndInProcessExecution(t *testing.T) {
 		"--disk-size-mib", "1",
 		"--volume-slots", "2",
 		"--balloon",
+		"--vsock",
 	}, bytes.NewReader(nil), &out, &diag)
 	if code != 0 {
 		t.Fatalf("template build failed: code=%d out=%s diag=%s", code, out.String(), diag.String())
@@ -273,12 +275,16 @@ func TestTemplateBuildDryRunAndInProcessExecution(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &buildEnv); err != nil {
 		t.Fatalf("decode build json: %v", err)
 	}
-	if buildEnv.Data.ManifestSchema != fctemplate.Schema || len(buildEnv.Data.ManifestIdentity) != sha256.Size*2 {
+	if !buildEnv.Data.Vsock || buildEnv.Data.ManifestSchema != fctemplate.Schema || len(buildEnv.Data.ManifestIdentity) != sha256.Size*2 {
 		t.Fatalf("unexpected verified manifest metadata: %+v", buildEnv.Data)
 	}
 	if !called || captured.BaseImage != "python:3.12-alpine" || captured.Slot != 7 || captured.VCPUs != 2 || captured.WithS3FS ||
-		captured.VolumeSlots != 2 || captured.Balloon == nil || !captured.Balloon.DeflateOnOOM || captured.Balloon.StatsPollingIntervalS == 0 {
+		captured.VolumeSlots != 2 || captured.Balloon == nil || !captured.Balloon.DeflateOnOOM || captured.Balloon.StatsPollingIntervalS == 0 || !captured.Vsock {
 		t.Fatalf("unexpected in-process build opts: %+v", captured)
+	}
+	manifest, err := fctemplate.Read(outDir)
+	if err != nil || !manifest.Vsock {
+		t.Fatalf("built template missing vsock manifest metadata: %+v, %v", manifest, err)
 	}
 
 	// 3. Re-running against existing template.json MUST refuse!
@@ -327,7 +333,7 @@ func TestTemplateBuildManifestVersions(t *testing.T) {
 		t.Run("version="+tc.flag, func(t *testing.T) {
 			dst := filepath.Join(dir, "tpl-"+tc.flag)
 			args := []string{"-o", "json", "template", "build", "--out", dst, "--source", recipe,
-				"--helper", helper, "--envd", envd, "--disk-size-mib", "1"}
+				"--helper", helper, "--envd", envd, "--disk-size-mib", "1", "--vsock"}
 			if tc.flag != "" {
 				args = append(args, "--manifest-version", tc.flag)
 			}
@@ -340,7 +346,7 @@ func TestTemplateBuildManifestVersions(t *testing.T) {
 				return
 			}
 			m, err := fctemplate.Read(dst)
-			if code != 0 || err != nil || m.Schema != tc.schema || !strings.Contains(out.String(), `"manifestSchema":"`+tc.schema+`"`) {
+			if code != 0 || err != nil || !m.Vsock || m.Schema != tc.schema || !strings.Contains(out.String(), `"manifestSchema":"`+tc.schema+`"`) {
 				t.Fatalf("built schema %q, exit=%d, err=%v %s %s", m.Schema, code, err, &out, &diag)
 			}
 		})
@@ -436,6 +442,67 @@ func TestTemplateBuildRejectsTamperedArtifactsAndBadInputs(t *testing.T) {
 		if got != tc.want {
 			t.Fatalf("args %v: got exit %d want %d (out=%s diag=%s)", tc.args, got, tc.want, out.String(), diag.String())
 		}
+	}
+}
+
+func TestTemplateBuildVsockFlag(t *testing.T) {
+	dir, recipe, _, helper, envd := setupTemplateStubFixture(t, "")
+	for _, tc := range []struct {
+		name, flag, wantError string
+		remote                bool
+	}{
+		{name: "default"},
+		{name: "disabled", flag: "--vsock=false"},
+		{name: "malformed", flag: "--vsock=invalid", wantError: "invalid_arguments"},
+		{name: "remote", flag: "--vsock", remote: true, wantError: "flag provided but not defined: -vsock"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"template", "build"}
+			if tc.remote {
+				args = append(args, "--remote")
+			} else {
+				args = append(args, "--out", filepath.Join(dir, tc.name), "--source", recipe, "--helper", helper, "--envd", envd, "--dry-run")
+			}
+			if tc.flag != "" {
+				args = append(args, tc.flag)
+			}
+			var out, diag bytes.Buffer
+			if tc.wantError != "" {
+				if code := Run(t.Context(), args, bytes.NewReader(nil), &out, &diag); code != 2 ||
+					!strings.Contains(diag.String(), tc.wantError) {
+					t.Fatalf("exit=%d out=%s diag=%s", code, &out, &diag)
+				}
+				return
+			}
+			if code := Run(t.Context(), append([]string{"-o", "json"}, args...), bytes.NewReader(nil), &out, &diag); code != 0 {
+				t.Fatalf("exit=%d out=%s diag=%s", code, &out, &diag)
+			}
+			var result struct {
+				Data struct {
+					Vsock *bool `json:"vsock"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &result); err != nil || result.Data.Vsock == nil || *result.Data.Vsock {
+				t.Fatalf("expected an explicit false vsock value: %s, err=%v", &out, err)
+			}
+		})
+	}
+}
+
+func TestTemplateBuildRejectsVsockManifestMismatch(t *testing.T) {
+	dir, recipe, _, helper, envd := setupTemplateStubFixture(t, "")
+	orig := templateBuildFunc
+	t.Cleanup(func() { templateBuildFunc = orig })
+	templateBuildFunc = func(_ context.Context, opts fctemplate.BuildOptions) error {
+		opts.Vsock = false
+		return writeValidSyntheticTemplate(opts)
+	}
+	var out, diag bytes.Buffer
+	args := []string{"-o", "json", "template", "build", "--out", filepath.Join(dir, "mismatch"),
+		"--source", recipe, "--helper", helper, "--envd", envd, "--disk-size-mib", "1", "--vsock"}
+	if code := Run(t.Context(), args, bytes.NewReader(nil), &out, &diag); code != 1 ||
+		!strings.Contains(out.String(), `"invalid_template_manifest"`) {
+		t.Fatalf("reported success without a vsock manifest: exit=%d out=%s diag=%s", code, &out, &diag)
 	}
 }
 
@@ -750,7 +817,7 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("table dry-run failed: code=%d out=%s diag=%s", code, out.String(), diag.String())
 		}
-		for _, want := range []string{`for "node"`, "preset:            node", "base image:        node:22-alpine", "s3fs-fuse:         true", "volume slots:      4"} {
+		for _, want := range []string{`for "node"`, "preset:            node", "base image:        node:22-alpine", "s3fs-fuse:         true", "volume slots:      4", "vsock:             false"} {
 			if !strings.Contains(out.String(), want) {
 				t.Fatalf("table output missing %q:\n%s", want, out.String())
 			}
@@ -884,7 +951,7 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 		if code := Run(context.Background(), args, bytes.NewReader(nil), &out, &diag); code != 0 {
 			t.Fatalf("%v exited %d", args, code)
 		}
-		for _, want := range []string{"--preset", "--with-s3fs", "code-interpreter", "browser (debian:bookworm-slim)"} {
+		for _, want := range []string{"--preset", "--with-s3fs", "--vsock", "without a guest NIC", "code-interpreter", "browser (debian:bookworm-slim)"} {
 			if !strings.Contains(out.String(), want) {
 				t.Fatalf("%v output missing %q:\n%s", args, want, out.String())
 			}
@@ -903,17 +970,24 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 			t.Fatal(err)
 		}
 		var out, diag bytes.Buffer
-		code := Run(context.Background(), []string{
-			"-o", "json", "template", "build",
-			"--preset", "base",
-			"--rootfs", prebuilt,
-			"--out", filepath.Join(dir, "tpl-prebuilt"),
-			"--helper", helperFile,
-			"--envd", envdFile,
-			"--disk-size-mib", "1",
-		}, bytes.NewReader(nil), &out, &diag)
-		if code != 0 || captured.Rootfs != prebuilt {
-			t.Fatalf("--rootfs build failed: code=%d captured=%+v out=%s diag=%s", code, captured, out.String(), diag.String())
+		args := []string{"template", "build", "--preset", "base", "--rootfs", prebuilt, "--vsock",
+			"--out", filepath.Join(dir, "tpl-prebuilt"), "--helper", helperFile, "--envd", envdFile, "--disk-size-mib", "1"}
+		for _, dryRun := range []bool{true, false} {
+			out.Reset()
+			diag.Reset()
+			cmd := args
+			want := "Built and verified template"
+			if dryRun {
+				cmd = append(slices.Clone(args), "--dry-run")
+				want = "Dry-run template build plan"
+			}
+			code := Run(t.Context(), cmd, bytes.NewReader(nil), &out, &diag)
+			if code != 0 || !strings.Contains(out.String(), want) || !strings.Contains(out.String(), "vsock:             true") {
+				t.Fatalf("--rootfs table output: code=%d out=%s diag=%s", code, &out, &diag)
+			}
+		}
+		if captured.Rootfs != prebuilt || !captured.Vsock {
+			t.Fatalf("--rootfs build received unexpected options: %+v", captured)
 		}
 
 		linkPath := filepath.Join(dir, "link.ext4")

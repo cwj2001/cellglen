@@ -92,6 +92,7 @@ def encode_event(event):
     # Some SDKs split NDJSON with str.splitlines(), not just on ASCII LF.
     return (
         encode(event)
+        .replace(b"\xc2\x85", b"\\u0085")
         .replace(b"\xe2\x80\xa8", b"\\u2028")
         .replace(b"\xe2\x80\xa9", b"\\u2029")
     )
@@ -789,7 +790,7 @@ class FrameReader:
 
 def child_event(payload):
     # Only data crosses the process boundary, including when a worker is hostile.
-    if any(sep in payload for sep in (b"\n", b"\r", b"\xe2\x80\xa8", b"\xe2\x80\xa9")):
+    if any(sep in payload for sep in (b"\n", b"\r", b"\xc2\x85", b"\xe2\x80\xa8", b"\xe2\x80\xa9")):
         raise worker_exit()
     try:
         obj = decode(payload)

@@ -46,6 +46,54 @@ func TestInitializeFreshSendsEntropySeed(t *testing.T) {
 	fcMust(t, w.initializeFresh(t.Context(), i))
 }
 
+func TestInitializeFreshWorkloadPidsMaxAcknowledgement(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		limit    int
+		headers  []string
+		accepted bool
+	}{
+		{"unset with older guest", 0, nil, true},
+		{"minimum applied", 32, []string{"applied-v1"}, true},
+		{"maximum applied", 1048576, []string{"applied-v1"}, true},
+		{"configured with older guest", 32, nil, false},
+		{"unknown acknowledgement", 32, []string{"applied-v2"}, false},
+		{"duplicate acknowledgement", 32, []string{"applied-v1", "applied-v1"}, false},
+		{"comma-joined acknowledgements", 32, []string{"applied-v1, applied-v1"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, i := loopbackEnvd(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/init" {
+					t.Errorf("unexpected fresh request: %s %s", r.Method, r.URL.Path)
+				}
+				var req struct {
+					WorkloadPidsMax json.RawMessage `json:"workloadPidsMax"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Errorf("invalid init payload: %v", err)
+				}
+				var want string
+				if tc.limit > 0 {
+					want = strconv.Itoa(tc.limit)
+				}
+				if got := string(req.WorkloadPidsMax); got != want {
+					t.Errorf("init workloadPidsMax=%q, want %q", got, want)
+				}
+				w.Header().Set("X-Envd-Process-Env-Mode", "explicit-v1")
+				for _, value := range tc.headers {
+					w.Header().Add("X-Envd-Workload-Pids-Max", value)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}), nil)
+			w.config.WorkloadPidsMax = tc.limit
+			err := w.initializeFresh(t.Context(), i)
+			if (err == nil) != tc.accepted {
+				t.Fatalf("initializeFresh error=%v, want success=%v", err, tc.accepted)
+			}
+		})
+	}
+}
+
 type runtimeSyncWire struct {
 	TimestampUnixNano int64  `json:"timestampUnixNano"`
 	EntropySeedBase64 string `json:"entropySeedBase64"`

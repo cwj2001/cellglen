@@ -53,7 +53,7 @@ func TestManagedTemplateTransactions(t *testing.T) {
 			t.Fatal(err)
 		}
 		testInterruptedTemplates(t, s, func() *Store { return open(cfg) })
-		if got, err := peer.LookupTemplate(t.Context(), "live"); err != nil || !reflect.DeepEqual(got, live) {
+		if got, err := peer.LookupTemplate(t.Context(), "live"); err != nil || !reflect.DeepEqual(got, templatebuild.SanitizeRecord(live)) {
 			t.Fatalf("another controller's restart interrupted a live build: %+v, %v", got, err)
 		}
 	})
@@ -95,6 +95,83 @@ func TestManagedTemplateAliasOwnership(t *testing.T) {
 	t.Run("PostgreSQL", func(t *testing.T) {
 		s, _ := privateStore(t)
 		check(t, s)
+	})
+}
+
+func TestManagedTemplateLookupWithAliases(t *testing.T) {
+	testTemplateProvenanceBackends(t, func(t *testing.T, open func() *Store, _ int) {
+		ctx := t.Context()
+		s := open()
+		source := templateReservation("source", "source-original")
+		now := source.UpdatedAt.Add(templatebuild.DefaultTemplateLeaseStaleTTL)
+		target := templateReservation("target", "target-original")
+		target.Spec.Dockerfile = "FROM alpine\n"
+		target.CreatedAt, target.UpdatedAt = now, now
+		for _, rec := range []templatebuild.BuildRecord{source, target} {
+			if err := s.ReserveTemplate(ctx, rec); err != nil {
+				t.Fatal(err)
+			}
+		}
+		point := func(alias, id string) {
+			t.Helper()
+			if err := s.UpsertTemplateAlias(ctx, alias, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		point("z-last", source.Spec.TemplateID)
+		point("stable", source.Spec.TemplateID)
+		point("a-first", source.Spec.TemplateID)
+		point("other", target.Spec.TemplateID)
+		check := func(store *Store, name string, want templatebuild.BuildRecord, wantAliases ...string) {
+			t.Helper()
+			got, aliases, err := store.LookupTemplateWithAliases(ctx, name)
+			if err != nil || !reflect.DeepEqual(got, want) || !slices.Equal(aliases, wantAliases) {
+				t.Fatalf("lookup %q: got build %q/status %q and aliases %v (%v), want %q/%q and %v",
+					name, got.BuildID, got.Status, aliases, err, want.BuildID, want.Status, wantAliases)
+			}
+		}
+		check(s, "stable", templatebuild.SanitizeRecord(source), "a-first", "source-original", "stable", "z-last")
+
+		// Reassign the lookup name when its original build is marked stale.
+		// The reread must resolve both the record and aliases of the new target.
+		peer := &Store{db: s.db, local: s.local, controller: "peer", Now: func() time.Time { return now }}
+		peer.OnTemplateChange = func(rec templatebuild.BuildRecord) {
+			if rec.BuildID != source.BuildID || rec.Status != templatebuild.StatusError {
+				t.Fatal("lookup did not reconcile the stale source build")
+			}
+			point("stable", target.Spec.TemplateID)
+		}
+		check(peer, "stable", templatebuild.SanitizeRecord(target), "other", "stable", "target-original")
+		stale := templatebuild.SanitizeRecord(source)
+		stale.Status, stale.Error = templatebuild.StatusError, abandonedTemplateBuild
+		stale.UpdatedAt, stale.FinishedAt = now, now
+		check(s, "source", stale, "a-first", "source-original", "z-last")
+
+		published := target
+		published.Status, published.ManifestSHA256 = templatebuild.StatusReady, strings.Repeat("a", 64)
+		if err := s.UpdateTemplateBuild(ctx, published); err != nil {
+			t.Fatal(err)
+		}
+		deleting, err := s.BeginTemplateDelete(ctx, target.Spec.TemplateID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CompleteTemplateDelete(ctx, deleting); err != nil {
+			t.Fatal(err)
+		}
+		replacement := templateReservation(target.Spec.TemplateID, target.Spec.TemplateID)
+		replacement.BuildID = "replacement"
+		if err := s.ReserveTemplate(ctx, replacement); err != nil {
+			t.Fatal(err)
+		}
+		check(s, target.Spec.TemplateID, templatebuild.SanitizeRecord(replacement))
+		for _, name := range []string{"other", "stable", "target-original"} {
+			if _, _, err := s.LookupTemplateWithAliases(ctx, name); !errors.Is(err, templatebuild.ErrNotFound) {
+				t.Fatalf("recreated template inherited name %q: %v", name, err)
+			}
+		}
+		point("stable", replacement.Spec.TemplateID)
+		check(s, "stable", templatebuild.SanitizeRecord(replacement), "stable")
 	})
 }
 

@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-CellGlen v0.1.0 is the supported release. Security fixes also target the current
-`main` branch. Other releases and pre-releases are not supported.
+Security fixes target the latest stable `v0.9.x` release and the `main` branch.
+Earlier releases and pre-releases are not supported.
 
 ## Report a vulnerability privately
 

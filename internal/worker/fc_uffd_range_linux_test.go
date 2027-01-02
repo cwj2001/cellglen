@@ -1075,7 +1075,7 @@ func fcTriggerUFFDRead(t *testing.T, d *fcUFFDTestDriver) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("pager did not finish the synthetic fault")
 	}
-	if !errors.Is(d.h.Err(), unix.ENOTTY) || d.h.Stats().CopyIoctls != 1 {
+	if stats := d.h.Stats(); !errors.Is(d.h.Err(), unix.ENOTTY) || stats.CopyIoctls-stats.PrefillIoctls != 1 {
 		t.Fatalf("fault failed before copying a RAM page: %v, %+v", d.h.Err(), d.h.Stats())
 	}
 }
@@ -1103,16 +1103,21 @@ func TestFCLifecyclePhaseTrace(t *testing.T) {
 			// A nil remote hook must preserve the local FCSDC1 pager.
 			ctx = WithRemoteRangeReader(ctx, nil)
 			fcMust(t, f.RestoreSuspended(ctx, i, core.Storage{}, snap, SuspensionIntent{Origin: "hibernated", OperationKey: "restore", FreezeKey: pause.FreezeKey}))
+			ready := rec.Breakdown()
 			if state == "enabled" {
-				ready := rec.Breakdown()
-				for _, key := range []string{"faults", "copy_ioctls", "zero_ioctls", "pages_copied", "pages_zeroed", "prefetch_pages"} {
+				// The synthetic fd rejects speculative ioctls too. There
+				// must still be no demand copies at the startup boundary.
+				if copies, ok := ready["count/uffd/copy_ioctls"]; !ok || copies != ready["count/uffd/prefill_ioctls"] {
+					t.Fatalf("unexpected startup copies: %v", ready)
+				}
+				for _, key := range []string{"faults", "zero_ioctls", "pages_copied", "pages_zeroed", "prefetch_pages"} {
 					if count, ok := ready["count/uffd/"+key]; !ok || count != 0 {
 						t.Fatalf("before first fault, missing or nonzero %s: %v", key, ready)
 					}
 				}
 			}
 			fcTriggerUFFDRead(t, d)
-			if rec.Breakdown()["count/uffd/copy_ioctls"] != 0 {
+			if rec.Breakdown()["count/uffd/copy_ioctls"] != ready["count/uffd/copy_ioctls"] {
 				t.Fatal("a post-ready page fault changed the startup snapshot")
 			}
 			fcMust(t, f.Remove(ctx, i))

@@ -1,10 +1,15 @@
 package cli
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/cwj2001/cellglen/internal/server"
 )
 
 func hasPassingDensityCheck(res doctorResult) bool {
@@ -71,6 +76,104 @@ func TestDoctorNestedKVMDensity(t *testing.T) {
 				if !strings.Contains(check.Detail, "shadow-EPT/VMCS") || !strings.Contains(check.Fix, "maxInstances <= 900") || !strings.Contains(check.Fix, "bare-metal") {
 					t.Fatalf("missing density risk or recommendation: %+v", check)
 				}
+			}
+		})
+	}
+}
+
+func TestDoctorRejectsRemoteControllerExecutionTuning(t *testing.T) {
+	for _, topology := range []struct{ name, field string }{
+		{"static", `"nodes":[{}]`},
+		{"registry", `"nodeRegistry":{"enabled":true}`},
+	} {
+		t.Run(topology.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config", "controller.json")
+			for _, tc := range []struct{ field, value string }{
+				{"standbyPool", "null"},
+				{"tieredDemotion", "null"},
+				{"balloonReclaim", "null"},
+				{"enableRangeUffdRestore", "false"},
+				{"enableRangeUffdRestore", "null"},
+			} {
+				t.Run(tc.field+"="+tc.value, func(t *testing.T) {
+					raw := []byte(`{"clusterId":"test","controllerIdentity":"controller","tls":{},` +
+						topology.field + `,"` + tc.field + `":` + tc.value + `}`)
+					env := doctorEnv{
+						lstat: func(string) (fileMeta, error) { return fileMeta{}, nil },
+						readFile: func(p string) ([]byte, error) {
+							if p == path {
+								return raw, nil
+							}
+							return nil, os.ErrNotExist
+						},
+					}
+					res := executeDoctor(doctorOptions{dir: dir}, env)
+					want := path + " failed field validation: configure " + tc.field + " on each remote execution node"
+					if res.OK || res.Role != "controller" || len(res.Checks) != 1 {
+						t.Fatalf("expected controller config rejection: %+v", res)
+					}
+					if got := res.Checks[0]; got.Name != "controller_config" || got.Status != "fail" || !got.Required || got.Detail != want {
+						t.Fatalf("wanted %q, got %+v", want, got)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDoctorSandboxdDoesNotProbeUsingRemoteExecutionTuning(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "local")
+	var out, diag bytes.Buffer
+	if code := Run(t.Context(), []string{"init", "--dir", dir, "--memory-pool-mb", "4096"}, bytes.NewReader(nil), &out, &diag); code != 0 {
+		t.Fatalf("init failed: %s %s", out.String(), diag.String())
+	}
+	env, _, files, _ := healthyDoctorEnv(t, dir)
+	path := filepath.Join(dir, "config", "sandboxd.json")
+	delete(files, filepath.Join(dir, "config", "vmm-helper.json"))
+	var cfg server.Config
+	if err := json.Unmarshal(files[path], &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Worker.Home = filepath.Join(dir, "candidate-home")
+	base, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, topology := range []struct{ name, field string }{
+		{"static", `"nodes":[{}]`},
+		{"registry", `"nodeRegistry":{"enabled":true}`},
+	} {
+		t.Run(topology.name, func(t *testing.T) {
+			for _, tc := range []struct{ field, value, code string }{
+				{"standbyPool", "null", "invalid_fields"},
+				{"tieredDemotion", "null", "invalid_fields"},
+				{"balloonReclaim", "null", "invalid_fields"},
+				{"enableRangeUffdRestore", "false", "invalid_fields"},
+				{"enableRangeUffdRestore", "null", "invalid_input"},
+			} {
+				t.Run(tc.field+"="+tc.value, func(t *testing.T) {
+					raw := append([]byte(`{`+topology.field+`,"`+tc.field+`":`+tc.value+`,`), base[1:]...)
+					files[path] = raw
+					if err := os.WriteFile(path, raw, 0600); err != nil {
+						t.Fatal(err)
+					}
+					var probed string
+					env.probeReflink = func(p string) error {
+						probed = p
+						return nil
+					}
+					res := executeDoctor(doctorOptions{dir: dir, helperConfig: "/etc/cellglen/vmm-helper.json"}, env)
+					want := path + " failed deployment check (controller:" + tc.code + ")"
+					if res.OK || res.Role != "local" || !slices.ContainsFunc(res.Checks, func(c doctorCheck) bool {
+						return c.Name == "deployment_config" && c.Status == "fail" && c.Required && c.Detail == want
+					}) {
+						t.Fatalf("wanted %q, got %+v", want, res)
+					}
+					if probed != filepath.Join(dir, "home") {
+						t.Fatalf("used home from rejected sandboxd.json: %q", probed)
+					}
+				})
 			}
 		})
 	}

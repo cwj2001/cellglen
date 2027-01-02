@@ -5,10 +5,10 @@ Environment variables:
   CELLGLEN_API_URL       HTTPS management origin (e.g. https://127.0.0.1:8443)
   CELLGLEN_SANDBOX_URL   Optional data-plane origin (defaults to CELLGLEN_API_URL)
   CELLGLEN_API_KEY       Deployment management API key
-  CELLGLEN_TEMPLATE_ID   Template ID (defaults to "base")
+  CELLGLEN_TEMPLATE_ID   Template ID (defaults to "python")
 
 For a private/local CA (such as `cellglen init`), set SSL_CERT_FILE=/path/to/ca.pem
-and SSL_CERT_DIR="" before running Python.
+before running Python.
 """
 import os
 import re
@@ -40,7 +40,7 @@ def main(*, env=None, sdk_module=None):
     environ = os.environ if env is None else env
     raw_api_url = environ.get('CELLGLEN_API_URL', '').strip()
     api_key = environ.get('CELLGLEN_API_KEY', '').strip()
-    template_id = environ.get('CELLGLEN_TEMPLATE_ID', '').strip() or 'base'
+    template_id = environ.get('CELLGLEN_TEMPLATE_ID', '').strip() or 'python'
     if not raw_api_url or not api_key:
         print('Set CELLGLEN_API_URL and CELLGLEN_API_KEY before running.', file=sys.stderr)
         return 2

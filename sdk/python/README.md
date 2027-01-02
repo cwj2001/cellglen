@@ -54,7 +54,27 @@ Use `await box.wait_ready()` with `AsyncSandbox`. The handle keeps its admission
 
 On servers supporting image creation, use `cg.create(image="registry.example.org/team/runtime:latest")` **instead of** passing `template_id`. Combining `image` with `template_id` or `templateID` raises `ValueError` before sending a request. Other create options still use the server's JSON names. On a distributed listing, check `page.partial` and `page.unreachable_nodes` before treating missing sandboxes as deleted. Older servers default to `False` and `()`.
 
-When a create response includes a `.spawn_capability` on `box.info`, treat it as a credential. It is not shown in `SandboxInfo`'s representation.
+## Delegated child sandboxes
+
+Use `SpawnClient` or `AsyncSpawnClient` instead of giving an orchestrator the controller API key. A controller administrator can issue a spawn capability for a running parent through the [spawn capability endpoint](https://github.com/cwj2001/cellglen/blob/main/docs/reference/api.md#scoped-orchestrators), or request `spawnCapability` when creating the parent. The returned `box.info.spawn_capability` is a credential: deliver it privately to the orchestrator. It is hidden from `SandboxInfo`'s representation.
+
+```python
+import os
+from cellglen import SpawnClient
+
+with SpawnClient(os.environ["CELLGLEN_URL"], os.environ["CELLGLEN_SPAWN_TOKEN"]) as spawn:
+    child = spawn.create("python", timeout=60, env_vars={"JOB_MODE": "worker"})
+    try:
+        children = spawn.list(limit=20)
+        info = spawn.get(child.sandbox_id)
+        spawn.set_timeout(info.sandbox_id, 30)
+    finally:
+        spawn.delete(child.sandbox_id)
+```
+
+Use `async with AsyncSpawnClient(...)` and `await` each operation in async code. Both clients use `X-CellGlen-Spawn-Token` on the controller only; they never send an API key or Bearer header, follow redirects, or make guest requests. `create` and `get` return `SandboxInfo`, not guest-operation handles. `list` returns direct children and supports `next_token=` for pagination. IDs outside the capability's scope return `404`.
+
+Creation is synchronous on the server and only starts fresh sandboxes from allowed templates. It does not restore snapshots, create from images, or attach storage. Pass `sub_spawn={"depth": 1, "maxChildren": 2, "allowedTemplates": ["python"]}` only if the capability permits further delegation; the child capability is returned in `.spawn_capability`. The parent must stay running within its lease, and the server enforces limits on templates, child count, network access, and child lifetime. Closing the client does not delete children.
 
 ## CellGlen extensions
 
@@ -73,7 +93,7 @@ These examples use an open `cg` and a running `box`. Extensions must be enabled 
 
 `result = box.fork_step("before-change", count=4, concurrency=2)` creates independent branches without rewinding the source. `cg.fork_step(box.id, "before-change", ...)` is equivalent. The count is 1–64; `timeout=` sets the HTTP timeout, not a branch lease. Optionally pass `deterministic={"seed": 1, "fixedClockUnix": 0}`.
 
-Check `result.created`, `result.failed`, and each entry in `result.branches` even after HTTP success. Each branch has `.branch`, `.sandbox_id`, `.access_token`, `.error`, and `.rolled_back`. Clean up live children by ID. With `rollback_on_error=True`, complete rollback returns `409`. A `500` can still contain **live children**: inspect `exc.body["branches"]` when present before retrying. Keep the body private; it can contain credentials.
+Check `result.created`, `result.failed`, and each entry in `result.branches` even after HTTP success. Each branch has `.branch`, `.sandbox_id`, `.access_token`, `.error`, and `.rolled_back`. Clean up live children by ID. With `rollback_on_error=True`, complete rollback raises `ConflictError` (`409`). A validated partial rollback raises `PartialForkError` (`500`), a subclass of `HTTPError`. Use `exc.survivors` (a list of sandbox IDs) to clean up live children before retrying. The original `.response` and `.body` are available for diagnosis; keep them private because they can contain credentials. Other server failures and ordinary `fork()` retain their usual HTTP errors.
 
 ### Vault and running network policy
 

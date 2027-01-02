@@ -8,6 +8,7 @@ from ._http import (
     GoneError,
     HTTPError,
     NotFoundError,
+    PartialForkError,
     PendingOperation,
     ProtocolError,
     RateLimitError,
@@ -35,15 +36,16 @@ from .models import (
     VolumeAttachment,
 )
 from .sandbox import AsyncSandbox, Sandbox
+from .spawn import AsyncSpawnClient, SpawnClient
 
 __version__ = "0.9.8"
 
 __all__ = [
-    "AsyncCellGlenClient", "AsyncSandbox", "AuthenticationError", "BadRequestError",
+    "AsyncCellGlenClient", "AsyncSandbox", "AsyncSpawnClient", "AuthenticationError", "BadRequestError",
     "BatchItemResult", "BatchResult", "CellGlenClient", "CellGlenError", "Checkpoint",
     "ConflictError", "ExecResult", "ForkStepBranch", "ForkStepResult", "GoneError", "HTTPError", "NotFoundError",
-    "Page", "PendingOperation",
+    "Page", "PartialForkError", "PendingOperation",
     "PolicyRevision", "PortToken", "ProtocolError", "RateLimitError", "RestorePlan", "Sandbox",
-    "SandboxInfo", "Secret", "TemplateInfo", "TransportError", "UnavailableError", "UnsupportedError",
+    "SandboxInfo", "Secret", "SpawnClient", "TemplateInfo", "TransportError", "UnavailableError", "UnsupportedError",
     "Volume", "VolumeAttachment",
 ]

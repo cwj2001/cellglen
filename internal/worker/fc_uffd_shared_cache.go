@@ -75,7 +75,12 @@ func (c *SharedChunkCache) shard(key SharedChunkKey) *fcSharedShard {
 	return &c.shards[(uint32(key.CompressedSHA256[0])^key.ChunkIdx)&(fcSharedChunkShards-1)]
 }
 
-// Prepopulate transfers immutable, verified raw bytes from a completed encode.
+// EvictStream discards resident chunks without interfering with live readers.
+func (c *SharedChunkCache) EvictStream(digest [32]byte) {
+	c.s3.RemoveFunc(func(k SharedChunkKey) bool { return k.CompressedSHA256 == digest })
+}
+
+// Prepopulate transfers immutable, verified decoded zstd bytes from an encode.
 // These are demand-ready, not speculative prefetches.
 func (c *SharedChunkCache) Prepopulate(digest [32]byte, chunkIdx uint32, raw []byte) {
 	if len(raw) == 0 || int64(len(raw)) > c.maxBytes {

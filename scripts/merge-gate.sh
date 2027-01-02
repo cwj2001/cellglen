@@ -34,6 +34,7 @@ git rev-parse HEAD > "$evidence/source-sha.txt"
 go version > "$evidence/toolchain.txt"
 python3 --version >> "$evidence/toolchain.txt"
 printf 'helm %s\n' "$helm_version" >> "$evidence/toolchain.txt"
+python3 -B scripts/check-versions.py 2>&1 | tee "$evidence/versions.log"
 go vet -p=1 ./... 2>&1 | tee "$evidence/go-vet.log"
 set +e
 # This is a whole-package budget for the serial combined regression suite, not

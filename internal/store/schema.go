@@ -144,13 +144,33 @@ UPDATE schema_version SET version=7 WHERE singleton=1;`); err != nil {
 	if _, err = tx.ExecContext(ctx, managedTemplateDeletionSchema+managedOCIRefSchema); err != nil {
 		return databaseError(err)
 	}
+	// Additive on PG7. Avoid taking an exclusive table lock once the columns
+	// are present. BeginMigrationTx already bounded the ALTER's lock wait.
+	var provenanceColumns int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM pg_catalog.pg_attribute
+ WHERE attrelid='managed_templates'::regclass AND NOT attisdropped
+   AND attname IN ('base_image','preset','dockerfile','dockerfile_sha256')`).Scan(&provenanceColumns); err != nil {
+		return databaseError(err)
+	}
+	if provenanceColumns < 4 {
+		if _, err = tx.ExecContext(ctx, `ALTER TABLE managed_templates
+ ADD COLUMN IF NOT EXISTS base_image TEXT,
+ ADD COLUMN IF NOT EXISTS preset TEXT,
+ ADD COLUMN IF NOT EXISTS dockerfile TEXT,
+ ADD COLUMN IF NOT EXISTS dockerfile_sha256 TEXT`); err != nil {
+			return databaseError(err)
+		}
+	}
+	if err := scrubManagedTemplateSpecs(ctx, tx, " FOR UPDATE"); err != nil {
+		return err
+	}
 	for _, query := range []string{
 		"SELECT " + policyNodeColumns + " FROM cluster_nodes LIMIT 0",
 		"SELECT key,value FROM cluster_policy_metadata LIMIT 0",
 		"SELECT node_id,version,pool_identity,native_home_identity,max_snapshots,http_port_policy,tiered_demotion FROM node_policy LIMIT 0",
 		"SELECT " + policyActionColumns + " FROM node_policy_actions a LIMIT 0",
 		"SELECT " + publicationColumns + " FROM configuration_publications LIMIT 0",
-		"SELECT " + managedTemplateColumns + " FROM managed_templates LIMIT 0",
+		"SELECT " + managedTemplateFullColumns + " FROM managed_templates LIMIT 0",
 		"SELECT name,template_id FROM managed_template_names LIMIT 0",
 		"SELECT image_ref,arch,geometry_key,manifest_digest,template_id,updated_at FROM managed_oci_refs LIMIT 0",
 	} {

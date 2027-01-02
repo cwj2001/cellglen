@@ -803,6 +803,8 @@ nodeAgent:
     sharedChunkCacheBytes: 0
     # Local template cache byte limit; zero uses the disk quota cache budget, if enabled.
     # templateCacheMaxBytes: 0
+    # Embedded SQLite controllers also read enableRangeUffdRestore, tieredDemotion,
+    # balloonReclaim and standbyPool here, even with nodeAgent.enabled: false.
     enableRangeUffdRestore: false
     # Omitted preserves authenticated request opt-in; false disables it.
     # phaseTrace: false
@@ -837,6 +839,9 @@ nodeAgent:
     baseStoreDir: ""
     memBackend: auto  # file, uffd, hybrid or auto; no environment override
     uffdHotset: null    # omit for the runtime default (enabled); false disables
+    # Process and thread limit for fresh guests: 32..1048576, or 0 to leave the default.
+    # RAM resume, fork, and rewind inherit the captured guest cgroup limits.
+    workloadPidsMax: 0
     balloon: null  # {amount_mib: 0, deflate_on_oom: true, stats_polling_interval_s: 5}
     sharedFS:
       enabled: false

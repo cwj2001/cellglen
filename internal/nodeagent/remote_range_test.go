@@ -56,7 +56,7 @@ func (e *rangeCheckpointEngine) RestoreCheckpoint(ctx context.Context, i core.In
 }
 
 func TestAgentRangeCheckpointRestoreAndLegacyFallback(t *testing.T) {
-	for _, mode := range []string{"range", "disabled", "missing", "corrupt", "restore-error", "retained-error"} {
+	for _, mode := range []string{"range", "disabled", "reload-pinned", "missing", "corrupt", "restore-error", "retained-error"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			store := checkpointS3(t)
@@ -67,6 +67,11 @@ func TestAgentRangeCheckpointRestoreAndLegacyFallback(t *testing.T) {
 			target.cfg.EnableRangeUFFDRestore = mode != "disabled"
 			e := &rangeCheckpointEngine{checkpointModel: model, take: mode == "retained-error"}
 			s := startRemoteSuspensionHarness(t, target, e, true)
+			if mode == "reload-pinned" {
+				next := target.cfg
+				next.EnableRangeUFFDRestore = false
+				mustOK(t, target.agent.ReloadEmbeddedPolicy(next))
+			}
 			if mode != "missing" {
 				publishRangeCompanion(t, target.agent, receipt, mode == "corrupt")
 			}
@@ -92,7 +97,7 @@ func TestAgentRangeCheckpointRestoreAndLegacyFallback(t *testing.T) {
 				}
 			} else {
 				mustOK(t, err)
-				if (e.reader != nil) != (mode == "range") || i.State != "running" {
+				if (e.reader != nil) != (mode == "range" || mode == "reload-pinned") || i.State != "running" {
 					t.Fatalf("range selection for %s: reader=%t state=%s", mode, e.reader != nil, i.State)
 				}
 				if e.reader != nil {

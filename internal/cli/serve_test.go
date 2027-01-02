@@ -177,6 +177,37 @@ func TestControllerFatalTCPShutdown(t *testing.T) {
 	}
 }
 
+type controllerCloseFunc func() error
+
+func (f controllerCloseFunc) Close() error { return f() }
+
+func TestControllerShutdownReportsSafeCloseFailure(t *testing.T) {
+	prior := errors.New("HTTP shutdown interrupted")
+	private := errors.New("failed retiring standby with sensitive native details")
+	var result error = prior
+	closeController(controllerCloseFunc(func() error { return private }), &result)
+	if !errors.Is(result, prior) || !errors.Is(result, errControllerShutdown) ||
+		errors.Is(result, private) || strings.Contains(result.Error(), private.Error()) {
+		t.Fatalf("wrong controller shutdown error: %v", result)
+	}
+}
+
+func TestControllerLogsSafeStandbyReloadReason(t *testing.T) {
+	var out bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&out, nil))
+	private := errors.New("sensitive reload details")
+	logHostConfigReloadError(log, errors.Join(server.ErrStandbyPoolRestart, private))
+	var event struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &event); err != nil {
+		t.Fatal(err)
+	}
+	if event.Reason != server.ErrStandbyPoolRestart.Error() || strings.Contains(out.String(), private.Error()) {
+		t.Fatalf("wrong controller reload log: %s", out.String())
+	}
+}
+
 func writePrivateNodeServeConfig(t *testing.T, dir, name string, cfg nodeagent.Config) string {
 	t.Helper()
 	b, err := json.MarshalIndent(cfg, "", "  ")

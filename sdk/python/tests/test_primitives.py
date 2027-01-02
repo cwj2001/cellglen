@@ -16,6 +16,7 @@ from cellglen import (
     GoneError,
     HTTPError,
     NotFoundError,
+    PartialForkError,
     PolicyRevision,
     PortToken,
     ProtocolError,
@@ -100,26 +101,137 @@ def test_policy_revision_remains_importable_and_constructible():
     assert (revision.revision, revision.state, revision.max_instances) == (7, "active", 4)
 
 
-def test_rollback_preserves_survivors_without_printing_credentials(invoke):
-    partial = {"sourceSandboxID": SID, "created": 1, "failed": 2, "branches": [
-        {"branch": 0, "sandboxID": "survivor", "accessToken": "private", "error": "rollback_failed"},
-        {"branch": 1, "rolledBack": True}, {"branch": 2, "error": "spawn_failed"},
-    ]}
+_LIVE_BRANCH = {"branch": 0, "sandboxID": "survivor", "accessToken": "private-token", "error": "rollback_failed"}
+_ROLLED_BACK_BRANCH = {"branch": 1, "rolledBack": True}
+_FAILED_BRANCH = {"branch": 2, "error": "spawn_failed"}
+_PARTIAL_FORK = {"sourceSandboxID": SID, "created": 1, "failed": 1,
+                 "branches": [_LIVE_BRANCH, _ROLLED_BACK_BRANCH, _FAILED_BRANCH]}
+
+
+@pytest.mark.parametrize("step", [{}, {"step": ""}, {"step": "one"}], ids=["omitted", "empty", "exact"])
+def test_rollback_preserves_survivors_without_printing_credentials(invoke, step):
+    partial = {**_PARTIAL_FORK, **step, "message": "contains private-token"}
 
     def handler(req):
         assert (req.method, req.url.path) == ("POST", V2 + "/checkpoints/step/fork")
         assert json.loads(req.content) == {"step": "one", "count": 3, "rollbackOnError": True}
         return httpx.Response(500, json=partial)
 
-    with pytest.raises(HTTPError) as exc:
+    with pytest.raises(PartialForkError) as exc:
         invoke(handler, lambda cg: cg.fork_step(SID, "one", count=3, rollback_on_error=True))
     error = exc.value
     assert error.response is not None and error.response.is_closed
     assert error.status_code == 500 and error.body == partial == error.response.json()
+    assert error.survivors == ["survivor"]
     result = ForkStepResult.from_dict(error.body)
-    assert result.branches[0].sandbox_id == "survivor" and result.branches[0].access_token == "private"
+    assert result.branches[0].sandbox_id == "survivor" and result.branches[0].access_token == "private-token"
     assert result.branches[1].rolled_back and result.branches[1].access_token is None
-    assert "private" not in repr(result) and "private" not in str(error)
+    for printed in (repr(result), str(error), repr(error)):
+        assert "private-token" not in printed
+
+
+def test_partial_fork_reports_each_live_id_in_response_order(invoke):
+    another = {"branch": 1, "sandboxID": "another"}
+    skipped = {**_FAILED_BRANCH, "error": "cancelled"}
+    partial = {**_PARTIAL_FORK, "created": 2, "branches": [another, skipped, _LIVE_BRANCH]}
+    with pytest.raises(PartialForkError) as exc:
+        invoke(lambda _: httpx.Response(500, json=partial),
+               lambda cg: cg.fork_step(SID, "one", count=3, rollback_on_error=True))
+    assert exc.value.survivors == ["another", "survivor"]
+
+
+@pytest.mark.parametrize("options,sent", [
+    ({}, {}),
+    ({"rollback_on_error": False}, {"rollbackOnError": False}),
+], ids=["omitted", "false"])
+def test_partial_fork_requires_requested_rollback(invoke, options, sent):
+    def handler(req):
+        assert json.loads(req.content) == {"step": "one", "count": 3, **sent}
+        return httpx.Response(500, json=_PARTIAL_FORK)
+
+    with pytest.raises(HTTPError) as exc:
+        invoke(handler, lambda cg: cg.fork_step(SID, "one", count=3, **options))
+    assert type(exc.value) is HTTPError and exc.value.body == _PARTIAL_FORK
+
+
+@pytest.mark.parametrize("patch", [
+    {"sourceSandboxID": "other"},
+    {"step": "other"},
+    {"step": None},
+    {"created": True},
+    {"created": 0},
+    {"created": 2},
+    {"failed": -1},
+    {"failed": 0},
+    {"failed": 2},
+    {"failed": True},
+    {"failed": "1"},
+    {"artifactRef": 123},
+    {"branches": [_LIVE_BRANCH]},
+    {"branches": [_LIVE_BRANCH, None, _FAILED_BRANCH]},
+    {"branches": [_LIVE_BRANCH, {"rolledBack": True}, _FAILED_BRANCH]},
+    {"branches": [_LIVE_BRANCH, _ROLLED_BACK_BRANCH, {**_FAILED_BRANCH, "branch": 0}]},
+    {"branches": [_LIVE_BRANCH, _ROLLED_BACK_BRANCH, {**_FAILED_BRANCH, "branch": 3}]},
+    {"branches": [_LIVE_BRANCH, _ROLLED_BACK_BRANCH, {**_FAILED_BRANCH, "branch": -1}]},
+    {"branches": [_LIVE_BRANCH, _ROLLED_BACK_BRANCH, {**_FAILED_BRANCH, "branch": True}]},
+    {"branches": [{**_LIVE_BRANCH, "sandboxID": SID}, _ROLLED_BACK_BRANCH, _FAILED_BRANCH]},
+    {"branches": [{**_LIVE_BRANCH, "sandboxID": ""}, _ROLLED_BACK_BRANCH, _FAILED_BRANCH]},
+    {"branches": [{**_LIVE_BRANCH, "sandboxID": "  "}, _ROLLED_BACK_BRANCH, _FAILED_BRANCH]},
+    {"created": 2, "branches": [_LIVE_BRANCH, {**_LIVE_BRANCH, "branch": 1}, _FAILED_BRANCH]},
+    {"branches": [{**_LIVE_BRANCH, "rolledBack": "false"}, _ROLLED_BACK_BRANCH, _FAILED_BRANCH]},
+    {"branches": [_LIVE_BRANCH, {**_ROLLED_BACK_BRANCH, "accessToken": "stale"}, _FAILED_BRANCH]},
+    {"branches": [{"branch": 0}, _ROLLED_BACK_BRANCH, _FAILED_BRANCH]},
+    {"branches": [{**_LIVE_BRANCH, "error": ""}, _ROLLED_BACK_BRANCH, _FAILED_BRANCH]},
+    {"branches": [_LIVE_BRANCH, {**_ROLLED_BACK_BRANCH, "error": "cancelled"}, _FAILED_BRANCH]},
+    {"branches": [_LIVE_BRANCH, _ROLLED_BACK_BRANCH, {"branch": 2}]},
+    {"branches": [_LIVE_BRANCH, _ROLLED_BACK_BRANCH, {**_FAILED_BRANCH, "error": "rollback_failed"}]},
+    {"branches": [_LIVE_BRANCH, _ROLLED_BACK_BRANCH, {**_FAILED_BRANCH, "error": ["cancelled"]}]},
+    {"created": 2, "branches": [_LIVE_BRANCH, {"branch": 1, "sandboxID": "another", "error": "spawn_failed"},
+                                _FAILED_BRANCH]},
+])
+def test_malformed_partial_fork_stays_generic(invoke, patch):
+    body = {**_PARTIAL_FORK, **patch}
+    with pytest.raises(HTTPError) as exc:
+        invoke(lambda _: httpx.Response(500, json=body),
+               lambda cg: cg.fork_step(SID, "one", count=3, rollback_on_error=True))
+    assert type(exc.value) is HTTPError and exc.value.body == body
+
+
+@pytest.mark.parametrize("body", [b"text failure", b'{"branches": []}{}', b'["error"]'])
+def test_non_result_step_fork_errors_stay_generic(invoke, body):
+    with pytest.raises(HTTPError) as exc:
+        invoke(lambda _: httpx.Response(500, content=body),
+               lambda cg: cg.fork_step(SID, "one", count=3, rollback_on_error=True))
+    assert type(exc.value) is HTTPError and exc.value.response.content == body
+
+
+def test_e2b_fork_never_classifies_a_partial_step_reply(invoke):
+    with pytest.raises(HTTPError) as exc:
+        invoke(lambda _: httpx.Response(500, json=_PARTIAL_FORK), lambda cg: cg.fork(SID, count=3))
+    assert type(exc.value) is HTTPError and exc.value.body == _PARTIAL_FORK
+
+
+@pytest.mark.parametrize("access_token", ["live-child-token", DESCRIPTOR["envdAccessToken"]])
+def test_handle_step_fork_validates_source_token(invoke, access_token):
+    def handler(req):
+        if req.url.path == V2 + "/connect":
+            return httpx.Response(200, json=DESCRIPTOR)
+        assert (req.method, req.url.path) == ("POST", V2 + "/checkpoints/step/fork")
+        branches = [{**_LIVE_BRANCH, "accessToken": access_token}, _ROLLED_BACK_BRANCH, _FAILED_BRANCH]
+        return httpx.Response(500, json={**_PARTIAL_FORK, "branches": branches})
+
+    async def action_async(cg):
+        box = await cg.connect(SID)
+        return await box.fork_step("one", count=3, rollback_on_error=True)
+
+    def action(cg):
+        box = cg.connect(SID)
+        return box.fork_step("one", count=3, rollback_on_error=True)
+
+    expected = HTTPError if access_token == DESCRIPTOR["envdAccessToken"] else PartialForkError
+    with pytest.raises(expected) as exc:
+        invoke(handler, lambda cg: action(cg) if isinstance(cg, cellglen.CellGlenClient) else action_async(cg))
+    assert type(exc.value) is expected
 
 
 @pytest.mark.parametrize("action,message", [

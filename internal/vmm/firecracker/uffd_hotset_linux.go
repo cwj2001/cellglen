@@ -239,9 +239,26 @@ func (b *HotSetUFFDBacking) ReadAt(dst []byte, off int64) error {
 	return b.SparseFileUFFDBacking.ReadAt(dst, off)
 }
 
+// UFFDReadyChunk holds page-aligned, verified guest data until ReleaseReady.
+type UFFDReadyChunk struct {
+	Offset int64
+	Data   []byte
+}
+
+// UFFDReadySource transfers ownership without I/O or waiting. A nil chunk
+// with done=false means try again later. CancelPrefill stops publication;
+// backing.Close joins the producer off the poller.
+type UFFDReadySource interface {
+	TryPopReady() (chunk *UFFDReadyChunk, done bool)
+	ReleaseReady(*UFFDReadyChunk)
+	CancelPrefill()
+}
+
 // Except for sealed, the cursor and the region bitmaps belong to run.
 type uffdPrefillState struct {
 	profile  *uffdHotProfile
+	source   UFFDReadySource
+	chunk    *UFFDReadyChunk
 	spanIdx  int
 	spanDone int64
 	copied   int64
@@ -254,7 +271,8 @@ func (h *UFFDHandler) SealPrefill() {
 	p := h.poller
 	p.mu.Lock()
 	if l := p.sessions[h.id]; l != nil && l.options.PrefillMaxBytes != 0 {
-		if _, hot := l.backing.(*HotSetUFFDBacking); hot && !l.prefill.sealed.Swap(true) {
+		if !l.prefill.sealed.Swap(true) {
+			p.sealPending = true
 			p.signal()
 		}
 	}
@@ -262,33 +280,76 @@ func (h *UFFDHandler) SealPrefill() {
 }
 
 func (l *uffdSession) startPrefill() {
-	b, ok := l.backing.(*HotSetUFFDBacking)
 	budget := l.options.PrefillMaxBytes
-	if !ok || b.Hot == nil || budget == 0 || l.prefill.sealed.Load() {
-		return
-	}
-	profile := b.Hot.profile.Load()
-	if profile == nil || profile.prefillBytes == 0 {
+	if budget == 0 || l.prefill.sealed.Load() {
+		if source, ok := l.backing.(UFFDReadySource); ok {
+			source.CancelPrefill()
+		}
 		return
 	}
 	if budget < 0 {
 		budget = UFFDDefaultPrefillMaxBytes
 	}
-	l.prefill.profile = profile
-	l.prefill.budget = min(budget, profile.prefillBytes)
+	switch b := l.backing.(type) {
+	case *HotSetUFFDBacking:
+		if b.Hot == nil {
+			return
+		}
+		profile := b.Hot.profile.Load()
+		if profile == nil || profile.prefillBytes == 0 {
+			return
+		}
+		l.prefill.profile = profile
+		budget = min(budget, profile.prefillBytes)
+	case UFFDReadySource:
+		l.prefill.source = b
+	default:
+		return
+	}
+	l.prefill.budget = budget
 	l.poller.prefilling[l] = struct{}{}
 }
 
 func (l *uffdSession) stopPrefill() {
 	delete(l.poller.prefilling, l)
-	l.prefill.profile = nil
+	s := &l.prefill
+	s.profile = nil
+	if s.source != nil {
+		if s.chunk != nil {
+			s.source.ReleaseReady(s.chunk)
+			s.chunk = nil
+		}
+		s.source.CancelPrefill()
+		s.source = nil
+	}
 }
 
 // prefillTurn issues at most one COPY before returning to epoll. Never
 // borrow the demand scratch buffer or retry cursor for speculative data.
 func (l *uffdSession) prefillTurn() (yield bool, err error) {
 	s := &l.prefill
-	span := s.profile.prefillSpans[s.spanIdx]
+	var span UFFDHotSpan
+	var slab []byte
+	if s.source != nil {
+		if s.chunk == nil {
+			if s.sealed.Load() || l.closing.Load() || UFFDDemandActive() {
+				return false, nil
+			}
+			chunk, done := s.source.TryPopReady()
+			if chunk == nil {
+				if done {
+					l.stopPrefill()
+				}
+				return false, nil
+			}
+			s.chunk = chunk
+		}
+		slab = s.chunk.Data
+		span = UFFDHotSpan{Offset: s.chunk.Offset, Length: int64(len(slab))}
+	} else {
+		slab = s.profile.slab
+		span = s.profile.prefillSpans[s.spanIdx]
+	}
 	off := uint64(span.Offset + s.spanDone)
 	var r *uffdRegion
 	for i := range l.regions {
@@ -306,10 +367,15 @@ func (l *uffdSession) prefillTurn() (yield bool, err error) {
 	}
 	defer func() {
 		if s.spanDone == span.Length {
-			s.spanIdx++
+			if s.chunk != nil {
+				s.source.ReleaseReady(s.chunk)
+				s.chunk = nil
+			} else {
+				s.spanIdx++
+			}
 			s.spanDone = 0
 		}
-		if s.spanIdx == len(s.profile.prefillSpans) || s.sealed.Load() || l.closing.Load() ||
+		if s.profile != nil && s.spanIdx == len(s.profile.prefillSpans) || s.sealed.Load() || l.closing.Load() ||
 			(r != nil && s.budget-s.copied < int64(r.pageSize)) {
 			l.stopPrefill()
 		}
@@ -341,7 +407,17 @@ func (l *uffdSession) prefillTurn() (yield bool, err error) {
 		n++
 	}
 	at := int64(span.SlabAt) + s.spanDone
-	data := s.profile.slab[at : at+n*page]
+	data := slab[at : at+n*page]
+	if s.chunk != nil {
+		// Raw FCSDC1 entries can contain whole zero pages. Leave those
+		// unmapped for demand ZEROPAGE instead of populating private RAM.
+		length, zero := uffdPageRun(data, page)
+		if zero {
+			s.spanDone += length
+			return true, nil
+		}
+		data = data[:length]
+	}
 	if s.sealed.Load() || l.closing.Load() || UFFDDemandActive() {
 		return false, nil
 	}
@@ -366,7 +442,13 @@ func (l *uffdSession) prefillTurn() (yield bool, err error) {
 	switch err {
 	case unix.EEXIST:
 		l.stats.eexistCount.Add(1)
-		if count < int64(len(data)) {
+		if int64(len(data)) > page {
+			// Any later page could have caused the conflict. Keep only
+			// confirmed progress and let demand resolve the suffix.
+			s.spanDone = span.Length
+			return true, nil
+		}
+		if count < page {
 			r.loaded[idx/64] |= 1 << (idx % 64)
 			s.spanDone += page
 			return true, l.wake(addr, r.pageSize)

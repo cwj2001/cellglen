@@ -23,7 +23,11 @@ func cleanupController(t *testing.T, ca *controllerCA, configure func(*Server)) 
 	s := &Server{sandboxGateway: &sandboxGateway{
 		cfg: cfg, router: configurationRouter(cfg), apiKeyHash: sha256.Sum256([]byte("test-key")),
 	}}
-	t.Cleanup(s.closeExecution)
+	t.Cleanup(func() {
+		if err := s.closeExecution(); err != nil {
+			t.Error(err)
+		}
+	})
 	if err := s.configureNodeRegistry(t.Context()); err != nil {
 		t.Fatal(err)
 	}

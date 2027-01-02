@@ -371,12 +371,16 @@ All routes require `X-API-KEY`. `GET /v3/templates` is a read-only catalog query
 
 | Method and path | Request / Query | Response |
 | --- | --- | --- |
-| `GET /v3/templates` | No body | `200` array of observed and managed templates; `tags` belong to the matching managed manifest generation |
+| `GET /v3/templates` | No body | `200` catalog; `managed`, `tags` and recipe summary fields refer to the matching manifest generation. No Dockerfile body or build arguments. |
+| `GET /v3/templates/{templateID}` | No body | `200` template details including `buildID`, aliases, geometry, `manifestSHA256` and `readyNodes`. Managed builds include recipe provenance and the Dockerfile when supplied. |
+| `GET /v3/templates/{templateID}/builds/{buildID}` | No body | Same detail, restricted to the requested build; `404` if the generation does not match. |
 | `POST /v3/templates/pull` | `{image, alias?, cpuCount?, memoryMB?, diskSizeMB?}` | `202` building or `200` ready. Returns `templateID`, `buildID`, `manifestDigest`, `status` and `cacheHit`. A registry miss returns `404 image_not_found`, distinct from `404 image_not_cached` on a create without automatic import. |
 | `POST /v3/templates` | `{templateID?, alias\|name?, baseImage\|fromImage\|image?, dockerfile?, buildArgs?, cpuCount?, memoryMB?, diskSizeMB?, startCmd?, readyCmd?, withS3FS?, tags?}` | `202` `{templateID, buildID, status, alias, aliases, names, tags?, cpuCount, memoryMB, diskSizeMB, createdAt}`; `409` on ID/alias conflict |
 | `POST /v3/templates/{templateID}/builds/{buildID}` | Empty or JSON object | `202` idempotent acknowledgment only; submission already queues the build (`404` if unknown) |
 | `GET /v3/templates/{templateID}/builds/{buildID}/status` | Optional `?logsOffset=N` | `200` build info plus `logs`, `logEntries`, `logsOffset`, `manifestSHA256`, `bundleSHA256`, `bundleBytes`, `syncedNodes`, `syncErrors`, `updatedAt`, `finishedAt`, and optional `error`/`reason` |
 | `DELETE /v3/templates/{templateID}` | No body | `204` after removing a managed template from store and synced nodes; `409` if a build is in progress or sandboxes use it |
+
+Use `cellglen template inspect ID` or the Python client's `inspect_template(ID)` (also available asynchronously) to read details. Managed summaries include `baseImage`, `preset`, `hasDockerfile`, `dockerfileSHA256` and `hasBuildArgs`. Build argument values are not returned. Treat Dockerfile contents as sensitive and never embed secrets in recipes.
 
 When `autoSyncNodes` is enabled (default), completed bundles are pushed to execution nodes over private controller-role mTLS (`SyncTemplate`) and registered without restarting nodes.
 

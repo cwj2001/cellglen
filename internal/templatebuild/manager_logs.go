@@ -41,6 +41,7 @@ type buildLogs struct {
 	flushedSeq    uint64
 	persisted     bool
 	active        bool
+	redact        *buildArgRedactor // cleared on completion, before entering retention
 	finishedAt    time.Time
 	completedElem *list.Element
 }
@@ -62,6 +63,14 @@ func truncateUTF8Bytes(line string, limit int) string {
 }
 
 func (m *Manager) logBuild(b *buildLogs, msg string) {
+	m.appendBuildLog(b, msg, false)
+}
+
+func (m *Manager) logRedactedBuild(b *buildLogs, msg string) {
+	m.appendBuildLog(b, msg, true)
+}
+
+func (m *Manager) appendBuildLog(b *buildLogs, msg string, redacted bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !b.active {
@@ -70,7 +79,11 @@ func (m *Manager) logBuild(b *buildLogs, msg string) {
 	at := m.cfg.Clock().UTC()
 	for {
 		line, rest, _ := strings.Cut(msg, "\n")
-		line = truncateUTF8Bytes(strings.TrimSuffix(line, "\r"), maxBuildLogBytes)
+		line = strings.TrimSuffix(line, "\r")
+		if !redacted {
+			line = b.redact.replacePrefix(line, maxBuildLogBytes+utf8.UTFMax-1)
+		}
+		line = truncateUTF8Bytes(line, maxBuildLogBytes)
 		entry := buildLog{line: line, at: at}
 		if len(b.logs) < maxBuildLogLines {
 			b.logs = append(b.logs, entry)
@@ -93,6 +106,7 @@ func (m *Manager) completeBuildLogs(b *buildLogs) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	b.active = false
+	b.redact = nil
 	b.finishedAt = m.cfg.Clock()
 	// Deletion and re-reservation can both precede the builder's last defer.
 	if m.logs[b.templateID] == b {
@@ -213,6 +227,8 @@ func writeBuildLogs(ctx context.Context, timeout time.Duration, snap storedBuild
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	// Both live and final snapshots come from the already-redacted ring.
+	snap.BuildArgsRedacted = true
 	data, err := encodeStoredBuildLogs(snap)
 	if err == nil {
 		err = put(ctx, snap.TemplateID, snap.BuildID, data)
@@ -290,6 +306,11 @@ func (m *Manager) attachLogs(ctx context.Context, rec BuildRecord, from int) Bui
 	case <-f.done:
 		if f.ok {
 			snap := &f.snap
+			// Migrated records no longer have the values needed to scrub old logs.
+			if rec.Spec.HasBuildArgs && !snap.BuildArgsRedacted {
+				rec.Logs, rec.LogTimes, rec.LogOffset = nil, nil, 0
+				return rec
+			}
 			end := snap.LogOffset + len(snap.Logs)
 			rec.LogOffset = min(max(from, snap.LogOffset), end)
 			if start := rec.LogOffset - snap.LogOffset; start < len(snap.Logs) {

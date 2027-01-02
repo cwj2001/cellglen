@@ -78,6 +78,10 @@ func (s *Server) localNodeConfig(cfg core.NodeConfig) nodeagent.Config {
 		Conditions:                 s.cfg.Conditions,
 		SandboxMetrics:             s.cfg.SandboxMetrics,
 		CheckpointStore:            s.cfg.CheckpointStore,
+		EnableRangeUFFDRestore:     s.cfg.EnableRangeUFFDRestore,
+		TieredDemotion:             s.cfg.TieredDemotion,
+		BalloonReclaim:             s.cfg.BalloonReclaim,
+		StandbyPool:                s.cfg.StandbyPool,
 		EgressBroker:               s.cfg.EgressBroker,
 		StreamCredentialProvider:   embeddedBrokerCredentials{s},
 		StorageBindings:            s.cfg.StorageBindings,
@@ -113,154 +117,153 @@ func (s *Server) configureExecution(ctx context.Context) error {
 	} else if err := s.configureLocalDirectory(ctx); err != nil {
 		return err
 	}
-	cluster := s.cfg.ClusterID
 	configs := s.cfg.Nodes
 	if len(configs) == 0 {
 		configs = []core.NodeConfig{{ID: "local", TemplateID: s.cfg.TemplateID, MaxInstances: s.cfg.MaxInstances, PortMin: s.cfg.PortMin, PortMax: s.cfg.PortMax, CPUCount: s.cfg.Worker.CPUCount, MemoryMB: s.cfg.Worker.MemoryMB, DiskSizeMB: s.cfg.Worker.DiskSizeMB}}
 	}
-	var err error
 	for _, cfg := range configs {
-		persisted, e := s.policy.db.Node(ctx, cfg.ID)
-		if e != nil {
-			return e
+		persisted, err := s.policy.db.Node(ctx, cfg.ID)
+		if err != nil {
+			return err
 		}
 		var service nodeagent.Service
 		if cfg.Address == "" {
 			local := s.localNodeConfig(cfg)
-			resources, e := worker.NewNodeResources(local.NodeResources)
-			if e != nil {
-				return e
+			resources, err := worker.NewNodeResources(local.NodeResources)
+			if err != nil {
+				return err
 			}
-			engine, e := worker.NewFirecracker(s.cfg.Worker, resources)
-			if e != nil {
-				resources.Close()
-				return e
+			engine, err := worker.NewFirecracker(s.cfg.Worker, resources)
+			if err != nil {
+				return joinStartupRollback(err, resources.Close())
 			}
 			if build := s.cfg.TemplateBuild; build != nil && build.Enabled {
 				if fc := build.Firecracker; build.Backend == "firecracker" && build.Builder == nil && fc != nil {
 					if err := engine.ReserveBuildSlots(fc.SlotMin, fc.SlotMax); err != nil {
-						return errors.Join(err, engine.CloseSharedFS(), resources.Close())
+						return joinStartupRollback(err, errors.Join(engine.CloseSharedFS(), resources.Close()))
 					}
 				}
 			}
-			service, e = nodeagent.NewLocal(local, engine, resources)
-			if e != nil {
-				resources.Close()
-				return e
+			service, err = nodeagent.NewLocal(local, engine, resources)
+			if err != nil {
+				return joinStartupRollback(err, resources.Close())
 			}
 			s.wireEmbeddedEvents(service)
 			s.localResources = resources
 		} else {
-			service, e = s.remoteClient(cfg, "")
-			if e != nil {
-				return e
-			}
-		}
-		n := &executionNode{config: cfg, service: service}
-		observationStart, ok := s.router.beginObservation(n)
-		if !ok {
-			service.Close()
-			return errors.New("node observation generation unavailable")
-		}
-		probeCtx, cancel := context.WithTimeout(ctx, observationTimeout)
-		info, e := service.Info(observability.WithUnsampledTrace(probeCtx))
-		cancel()
-		observationFinished := time.Now()
-		available := e == nil
-		if !available {
-			if persisted.Incarnation == "" {
-				service.Close()
-				return errors.New("uninitialized node identity unavailable")
-			}
-			if cfg.Address == "" {
-				service.Close()
-				return errors.New("local node authority unavailable")
-			}
-			info = nodeagent.NodeInfo{Owner: core.ExecutionOwner{NodeID: cfg.ID, Incarnation: persisted.Incarnation, Generation: 1}, RouteTag: core.ExecutionRouteTag(cfg.ID, persisted.Incarnation, cluster)}
-			service.Close()
-			service, err = s.remoteClient(cfg, persisted.Incarnation)
+			service, err = s.remoteClient(cfg, "")
 			if err != nil {
 				return err
 			}
-		} else {
-			if err = validateNodeInfo(cfg, info, cluster); err != nil {
-				service.Close()
+		}
+		if err := s.installStartupExecution(ctx, cfg, persisted.Incarnation, service); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// The installer owns service until the router accepts it. On failure the
+// caller rolls back the router separately, closing only installed services.
+func (s *Server) installStartupExecution(ctx context.Context, cfg core.NodeConfig, incarnation string, service nodeagent.Service) (err error) {
+	defer func() {
+		if service != nil {
+			err = joinStartupRollback(err, service.Close())
+		}
+	}()
+	cluster := s.cfg.ClusterID
+	n := &executionNode{config: cfg, service: service}
+	observationStart, ok := s.router.beginObservation(n)
+	if !ok {
+		return errors.New("node observation generation unavailable")
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, observationTimeout)
+	info, err := service.Info(observability.WithUnsampledTrace(probeCtx))
+	cancel()
+	observationFinished := time.Now()
+	available := err == nil
+	if !available {
+		if incarnation == "" {
+			return errors.New("uninitialized node identity unavailable")
+		}
+		if cfg.Address == "" {
+			return errors.New("local node authority unavailable")
+		}
+		info = nodeagent.NodeInfo{Owner: core.ExecutionOwner{NodeID: cfg.ID, Incarnation: incarnation, Generation: 1}, RouteTag: core.ExecutionRouteTag(cfg.ID, incarnation, cluster)}
+	} else {
+		if err := validateNodeInfo(cfg, info, cluster); err != nil {
+			return err
+		}
+		if incarnation != info.Owner.Incarnation {
+			if cfg.Address != "" {
+				return errors.New("remote owner differs from published registration; explicit maintenance required")
+			}
+			if incarnation != "" {
+				info, err = nodeagent.ProveQuiescent(ctx, service)
+				if err != nil {
+					return errors.New("node replacement proof unavailable")
+				}
+				if err := validateNodeInfo(cfg, info, cluster); err != nil {
+					return err
+				}
+			}
+			if _, err := s.policy.db.RegisterNode(ctx, store.NodeProof{Owner: info.Owner, PoolIdentity: info.PoolIdentity, NativeHomeIdentity: info.NativeHomeIdentity, Quiescent: info.Quiescent, Heartbeat: info.Heartbeat}); err != nil {
 				return err
 			}
-			if persisted.Incarnation != info.Owner.Incarnation {
-				if cfg.Address != "" {
-					service.Close()
-					return errors.New("remote owner differs from published registration; explicit maintenance required")
-				}
-				if persisted.Incarnation != "" {
-					info, e = nodeagent.ProveQuiescent(ctx, service)
-					if e != nil {
-						service.Close()
-						return errors.New("node replacement proof unavailable")
-					}
-					if err = validateNodeInfo(cfg, info, cluster); err != nil {
-						service.Close()
-						return err
-					}
-				}
-				if _, err = s.policy.db.RegisterNode(ctx, store.NodeProof{Owner: info.Owner, PoolIdentity: info.PoolIdentity, NativeHomeIdentity: info.NativeHomeIdentity, Quiescent: info.Quiescent, Heartbeat: info.Heartbeat}); err != nil {
-					service.Close()
-					return err
-				}
-			}
-			// A describe-only client can learn birth identity, but mutations always use
-			// a freshly constructed, fully pinned transport.
-			if cfg.Address != "" {
-				service.Close()
-				service, err = s.remoteClient(cfg, info.Owner.Incarnation)
-				if err != nil {
-					return err
-				}
-			}
 		}
-		view, e := s.policy.db.ReadNodePolicy(ctx, cfg.ID)
-		if e != nil {
-			service.Close()
-			return e
-		}
-		if view.NodeID != cfg.ID || view.Incarnation != info.Owner.Incarnation ||
-			view.PoolIdentity == "" || view.NativeHomeIdentity == "" || view.Policy.MaxInstances != cfg.MaxInstances ||
-			(available && (info.PoolIdentity != view.PoolIdentity || info.NativeHomeIdentity != view.NativeHomeIdentity)) {
-			service.Close()
-			return errors.New("registered node owner or policy custody mismatch")
-		}
-		policy, err := deliveryPolicy(view.Policy)
+	}
+	// A describe-only client can learn birth identity, but mutations always use
+	// a freshly constructed, fully pinned transport.
+	if cfg.Address != "" {
+		pinned, err := s.remoteClient(cfg, info.Owner.Incarnation)
 		if err != nil {
-			service.Close()
 			return err
 		}
-		applied := false
-		if available {
-			applyCtx, cancel := context.WithTimeout(ctx, observationTimeout)
-			e = service.ApplyPolicy(applyCtx, policy)
-			cancel()
-			applied = e == nil
+		closeErr := service.Close()
+		service = pinned
+		if closeErr != nil {
+			return joinStartupRollback(errors.New("replace node discovery transport"), closeErr)
 		}
-		*n = executionNode{config: cfg, info: info, service: service, draining: policy.Draining, policyVersion: policy.Version, maxSnapshots: policy.MaxSnapshots, overrides: policyOverrides(view.Policy), policyPoolIdentity: view.PoolIdentity, policyNativeHomeIdentity: view.NativeHomeIdentity, slot: -1, capabilityObserved: available, observationGeneration: observationStart.generation}
-		if available {
-			n.info.Heartbeat = observedHeartbeat(info.Heartbeat)
-			n.heartbeat = n.info.Heartbeat
-			n.seen = time.Now()
-		}
-		if applied {
-			n.recordAppliedPolicy(policy)
-		} else {
-			n.info.PolicyVersion = 0
-		}
-		if err = s.router.install(n); err != nil {
-			service.Close()
-			return err
-		}
-		if available {
-			s.router.mu.Lock()
-			s.router.acceptPlacement(n, info, observationStart, observationFinished)
-			s.router.mu.Unlock()
-		}
+	}
+	view, err := s.policy.db.ReadNodePolicy(ctx, cfg.ID)
+	if err != nil {
+		return err
+	}
+	if view.NodeID != cfg.ID || view.Incarnation != info.Owner.Incarnation ||
+		view.PoolIdentity == "" || view.NativeHomeIdentity == "" || view.Policy.MaxInstances != cfg.MaxInstances ||
+		(available && (info.PoolIdentity != view.PoolIdentity || info.NativeHomeIdentity != view.NativeHomeIdentity)) {
+		return errors.New("registered node owner or policy custody mismatch")
+	}
+	policy, err := deliveryPolicy(view.Policy)
+	if err != nil {
+		return err
+	}
+	applied := false
+	if available {
+		applyCtx, cancel := context.WithTimeout(ctx, observationTimeout)
+		err := service.ApplyPolicy(applyCtx, policy)
+		cancel()
+		applied = err == nil
+	}
+	*n = executionNode{config: cfg, info: info, service: service, draining: policy.Draining, policyVersion: policy.Version, maxSnapshots: policy.MaxSnapshots, overrides: policyOverrides(view.Policy), policyPoolIdentity: view.PoolIdentity, policyNativeHomeIdentity: view.NativeHomeIdentity, slot: -1, capabilityObserved: available, observationGeneration: observationStart.generation}
+	if available {
+		n.info.Heartbeat = observedHeartbeat(info.Heartbeat)
+		n.heartbeat = n.info.Heartbeat
+		n.seen = time.Now()
+	}
+	if applied {
+		n.recordAppliedPolicy(policy)
+	} else {
+		n.info.PolicyVersion = 0
+	}
+	if err := s.router.install(n); err != nil {
+		return err
+	}
+	service = nil // Ownership transferred to the router.
+	if available {
+		s.router.mu.Lock()
+		s.router.acceptPlacement(n, info, observationStart, observationFinished)
+		s.router.mu.Unlock()
 	}
 	return nil
 }
@@ -340,13 +343,15 @@ func remoteOwnerClient(cfg Config, node core.NodeConfig, owner core.ExecutionOwn
 func (s *Server) remoteClient(node core.NodeConfig, incarnation string) (*nodeagent.Client, error) {
 	return remoteOwnerClient(s.cfg, node, core.ExecutionOwner{NodeID: node.ID, Incarnation: incarnation, Generation: 1})
 }
-func (s *Server) closeExecution() {
+func (s *Server) closeExecution() error {
+	var err error
 	if s.router != nil {
-		s.router.close()
+		err = s.router.close()
 	}
 	if s.localResources != nil {
-		s.localResources.Close()
+		err = errors.Join(err, s.localResources.Close())
 	}
+	return err
 }
 func (s *Server) applyPendingPolicy(ctx context.Context, id string) {
 	n, policy, ok := s.router.pendingPolicy(id)

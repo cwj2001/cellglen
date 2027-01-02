@@ -75,8 +75,6 @@ Run daemons as the dedicated non-root service user. On KVM hosts, `cellglen-vmm-
 - **Guest storage:** The private disk is separate from the optional [read-only S3 dataset](../guides/storage.md) at `/dataset`. Applications select a configured binding ID or `storageMode: "none"`. Dataset credentials are separate from host-only checkpoint store credentials.
 - **Snapshots and checkpoints:** A [capture](../guides/checkpoints.md) contains guest memory, VM state, and private disk, not external `/dataset` objects or cluster policy. Protect it as sensitive material.
 
-<a id="why-cellglen-technology-comparison"></a>
-
 ## Feature boundaries
 
 - **Default-deny egress & host broker**: operators set a node ceiling and optional [credential brokering](../guides/credentials.md) (host-side key injection; captures can still hold secrets echoed by upstreams).

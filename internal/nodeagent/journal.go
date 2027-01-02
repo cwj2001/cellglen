@@ -237,7 +237,7 @@ func (j *journal) invalidateEgressSlotsLocked() {
 	clear(j.egressSlots)
 }
 
-// Keep the full accepted declaration for CreateResult's live tamper check.
+// Keep the accepted custody declaration for CreateResult's live tamper check.
 // Only openJournal may distinguish operator tuning from a new identity.
 type journalCustody struct {
 	ID, Cluster, Pool, Template, Controller string
@@ -310,6 +310,7 @@ func (old journalCustody) compatible(db *sql.DB, next journalCustody, allowedCon
 	old.Worker.MemBackend = next.Worker.MemBackend
 	old.Worker.UFFDHotset = next.Worker.UFFDHotset
 	old.Worker.HelperSocket = next.Worker.HelperSocket
+	old.Worker.WorkloadPidsMax = next.Worker.WorkloadPidsMax
 	old.PortMin, old.PortMax, old.HTTPPorts = next.PortMin, next.PortMax, next.HTTPPorts
 	if !reflect.DeepEqual(old, next) {
 		return false
@@ -567,6 +568,9 @@ func (a *Agent) settlePortCustody() error {
 
 func journalCustodyFor(c Config, pool string) journalCustody {
 	execution := c.Worker
+	// This setting only governs fresh guest initialization. Omit it so the
+	// v0.9.8 strict custody decoder can still reopen the journal.
+	execution.WorkloadPidsMax = 0
 	execution.Templates = worker.NormalizeTemplates(c.Worker.Templates)
 	apps := append([]int(nil), c.HTTPPorts...)
 	slices.Sort(apps)

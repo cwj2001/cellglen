@@ -40,7 +40,7 @@ func TestUFFDNodeDemandGatePreemptsPrefetchAndHotSetLoad(t *testing.T) {
 		if !firecracker.UFFDDemandActive() {
 			t.Fatal("blocked local read did not acquire node demand")
 		}
-		vmA := fcOpenTestChunks(t, base, diff, payload, fcChunkTestSize, withChunkPrefetchBudget(chunk))
+		vmA := fcOpenTestChunks(t, base, diff, payload, fcChunkTestSize, withReadyPrefill, withChunkPrefetchBudget(chunk))
 		cache := fcTemplateHotCache{maxBytes: chunk}
 		learner, err := cache.openAt(path, fcTemplateSettledAt(t, path))
 		fcMust(t, err)

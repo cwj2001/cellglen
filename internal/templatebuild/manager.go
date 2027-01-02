@@ -191,9 +191,10 @@ func (m *Manager) StartBuild(ctx context.Context, spec BuildSpec) (BuildRecord, 
 		return BuildRecord{}, fmt.Errorf("allocate template build ID: %w", err)
 	}
 	now := m.cfg.Clock().UTC()
-	rec := BuildRecord{
-		Spec: cloneBuildSpec(spec), BuildID: "build-" + hex.EncodeToString(id[:]), Status: StatusBuilding, CreatedAt: now, UpdatedAt: now,
-	}
+	rec := SanitizeRecord(BuildRecord{
+		Spec: spec, BuildID: "build-" + hex.EncodeToString(id[:]), Status: StatusBuilding, CreatedAt: now, UpdatedAt: now,
+	})
+	rec.Spec = cloneBuildSpec(rec.Spec)
 	if err := m.beginJob(); err != nil {
 		return BuildRecord{}, err
 	}
@@ -201,7 +202,8 @@ func (m *Manager) StartBuild(ctx context.Context, spec BuildSpec) (BuildRecord, 
 		m.jobs.Done()
 		return BuildRecord{}, err
 	}
-	logs := &buildLogs{templateID: spec.TemplateID, buildID: rec.BuildID, active: true}
+	execution := cloneBuildSpec(spec)
+	logs := &buildLogs{templateID: spec.TemplateID, buildID: rec.BuildID, active: true, redact: newBuildArgRedactor(execution.BuildArgs)}
 	m.mu.Lock()
 	if old := m.logs[spec.TemplateID]; old != nil && !old.active {
 		m.removeCompletedLogLocked(old)
@@ -209,11 +211,11 @@ func (m *Manager) StartBuild(ctx context.Context, spec BuildSpec) (BuildRecord, 
 	m.logs[spec.TemplateID] = logs
 	m.pruneCompletedLogsLocked(m.cfg.Clock())
 	m.mu.Unlock()
-	go m.runBuild(rec, logs)
+	go m.runBuild(rec, execution, logs)
 	return cloneRecord(rec), nil
 }
 
-func (m *Manager) runBuild(rec BuildRecord, logs *buildLogs) {
+func (m *Manager) runBuild(rec BuildRecord, execution BuildSpec, logs *buildLogs) {
 	defer m.jobs.Done()
 	defer m.completeBuildLogs(logs)
 	// Shutdown stops work and live log flushing, but the lease can still
@@ -244,7 +246,7 @@ func (m *Manager) runBuild(rec BuildRecord, logs *buildLogs) {
 		stopLogFlusher := sync.OnceFunc(m.startBuildLogFlusher(work, templateID, buildID, logs))
 		defer stopLogFlusher()
 		ctx, cancel := context.WithTimeout(work, time.Duration(m.cfg.BuildTimeoutSeconds)*time.Second)
-		err = m.build(ctx, &rec, logs)
+		err = m.build(ctx, &rec, execution, logs)
 		if err == nil {
 			err = context.Cause(ctx)
 		}
@@ -256,9 +258,10 @@ func (m *Manager) runBuild(rec BuildRecord, logs *buildLogs) {
 
 	// Keep renewing through the optional final PUT. Once the terminal
 	// transition is visible, a peer can immediately read the last line.
-	errorLogged := err != nil && !templateLeaseLost(context.Cause(lease))
-	if errorLogged {
-		m.logBuild(logs, err.Error())
+	rec.Status = StatusReady
+	if err != nil && !templateLeaseLost(context.Cause(lease)) {
+		rec.Status, rec.Error = StatusError, logs.redact.replace(err.Error())
+		m.logRedactedBuild(logs, rec.Error)
 	}
 	var wroteFinal bool
 	if slotAcquired && !templateLeaseLost(context.Cause(lease)) {
@@ -275,7 +278,7 @@ func (m *Manager) runBuild(rec BuildRecord, logs *buildLogs) {
 		}
 		return
 	}
-	m.finishBuild(rec, logs, err, errorLogged, hadStoredLogs)
+	m.finishBuild(rec, hadStoredLogs)
 }
 
 func templateLeaseLost(err error) bool {
@@ -315,16 +318,16 @@ func (m *Manager) startLeaseHeartbeat(ctx context.Context, cancelWork context.Ca
 	}
 }
 
-func (m *Manager) build(ctx context.Context, rec *BuildRecord, logs *buildLogs) (err error) {
+func (m *Manager) build(ctx context.Context, rec *BuildRecord, execution BuildSpec, logs *buildLogs) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	id, spec := rec.BuildID, rec.Spec
-	req := BuildRequest{Spec: cloneBuildSpec(spec), BuildID: id}
-	logf := func(msg string) { m.logBuild(logs, msg) }
+	req := BuildRequest{Spec: execution, BuildID: id}
+	logRedacted := func(msg string) { m.logRedactedBuild(logs, msg) }
 	var manifest BundleManifest
 	if m.remote != nil {
-		manifest, err = m.remote.BuildAndPublish(ctx, req, logf)
+		manifest, err = m.remote.buildAndPublish(ctx, req, logs.redact, logRedacted)
 		if err != nil {
 			return fmt.Errorf("build and publish remote template: %w", err)
 		}
@@ -354,7 +357,13 @@ func (m *Manager) build(ctx context.Context, rec *BuildRecord, logs *buildLogs) 
 
 		workspace := filepath.Join(m.cfg.WorkDir, managerWorkspacesDir, filepath.Base(staged))
 		req.OutDir = filepath.Join(workspace, "template")
-		artifact, buildErr := m.builder.Build(ctx, req, logf)
+		var artifact BuildArtifact
+		var buildErr error
+		if fc, ok := m.builder.(*FirecrackerBuilder); ok {
+			artifact, buildErr = fc.build(ctx, req, buildBaseHolder(spec.TemplateID, id), logs.redact, logRedacted)
+		} else {
+			artifact, buildErr = m.builder.Build(ctx, req, func(msg string) { m.logBuild(logs, msg) })
+		}
 		if buildErr != nil {
 			return fmt.Errorf("build template: %w", buildErr)
 		}
@@ -394,7 +403,7 @@ func (m *Manager) build(ctx context.Context, rec *BuildRecord, logs *buildLogs) 
 	rec.UpdatedAt = m.cfg.Clock().UTC()
 	// Record the committed artifact before any node can register it. Publication
 	// does not authorize placement until the sync result is durable too.
-	if err := m.metadata.UpdateTemplateBuild(ctx, *rec); err != nil {
+	if err := m.metadata.UpdateTemplateBuild(ctx, SanitizeRecord(*rec)); err != nil {
 		return fmt.Errorf("record published template: %w", err)
 	}
 	if m.onReady != nil && ctx.Err() == nil {
@@ -402,6 +411,9 @@ func (m *Manager) build(ctx context.Context, rec *BuildRecord, logs *buildLogs) 
 		candidate.Status = StatusReady
 		nodes, failures, err := m.onReady(ctx, candidate)
 		rec.SyncedNodes, rec.SyncErrors = slices.Clone(nodes), maps.Clone(failures)
+		for node, msg := range rec.SyncErrors {
+			rec.SyncErrors[node] = logs.redact.replace(msg)
+		}
 		if err != nil {
 			return fmt.Errorf("sync template bundle: %w", err)
 		}
@@ -409,20 +421,13 @@ func (m *Manager) build(ctx context.Context, rec *BuildRecord, logs *buildLogs) 
 	return ctx.Err()
 }
 
-func (m *Manager) finishBuild(rec BuildRecord, logs *buildLogs, err error, errorLogged, hadStoredLogs bool) {
-	rec.Status = StatusReady
-	if err != nil {
-		rec.Status, rec.Error = StatusError, err.Error()
-		if !errorLogged {
-			m.logBuild(logs, rec.Error)
-		}
-	}
+func (m *Manager) finishBuild(rec BuildRecord, hadStoredLogs bool) {
 	rec.FinishedAt = m.cfg.Clock().UTC()
 	rec.UpdatedAt = rec.FinishedAt
 	// A canceled or timed-out builder still owes a terminal transition.
 	ctx, cancel := context.WithTimeout(context.Background(), metadataTimeout)
 	defer cancel()
-	if err := m.metadata.UpdateTemplateBuild(ctx, rec); err != nil {
+	if err := m.metadata.UpdateTemplateBuild(ctx, SanitizeRecord(rec)); err != nil {
 		slog.Error("cannot persist template build result", "buildID", rec.BuildID, "error", err)
 		if hadStoredLogs {
 			m.reclaimOrphanBuildLogs(rec.Spec.TemplateID, rec.BuildID)
@@ -477,6 +482,7 @@ func cloneBuildSpec(spec BuildSpec) BuildSpec {
 }
 
 func cloneRecord(rec BuildRecord) BuildRecord {
+	rec = SanitizeRecord(rec)
 	rec.Spec = cloneBuildSpec(rec.Spec)
 	rec.SyncedNodes, rec.SyncErrors = slices.Clone(rec.SyncedNodes), maps.Clone(rec.SyncErrors)
 	return rec
@@ -488,26 +494,31 @@ func (m *Manager) GetBuild(ctx context.Context, templateID, buildID string, logs
 	if logsOffset < 0 {
 		return BuildRecord{}, fmt.Errorf("%w: log offset must be non-negative", ErrInvalidSpec)
 	}
-	rec, err := m.GetTemplate(ctx, templateID)
+	rec, err := m.getTemplate(ctx, templateID)
 	if err != nil {
 		return BuildRecord{}, err
 	}
 	if rec.BuildID != buildID {
 		return BuildRecord{}, ErrNotFound
 	}
-	return m.attachLogs(ctx, rec, logsOffset), nil
+	return SanitizeRecord(m.attachLogs(ctx, rec, logsOffset)), nil
 }
 
 func (m *Manager) GetLatestBuild(ctx context.Context, templateID string) (BuildRecord, error) {
-	rec, err := m.GetTemplate(ctx, templateID)
+	rec, err := m.getTemplate(ctx, templateID)
 	if err != nil {
 		return BuildRecord{}, err
 	}
-	return m.attachLogs(ctx, rec, 0), nil
+	return SanitizeRecord(m.attachLogs(ctx, rec, 0)), nil
 }
 
 // GetTemplate addresses canonical IDs only, including unfinished builds.
 func (m *Manager) GetTemplate(ctx context.Context, templateID string) (BuildRecord, error) {
+	rec, err := m.getTemplate(ctx, templateID)
+	return SanitizeRecord(rec), err
+}
+
+func (m *Manager) getTemplate(ctx context.Context, templateID string) (BuildRecord, error) {
 	rec, err := m.metadata.LookupTemplate(ctx, templateID)
 	if err == nil && rec.Spec.TemplateID != templateID {
 		return BuildRecord{}, ErrNotFound
@@ -524,7 +535,7 @@ func (m *Manager) ResolveAlias(ctx context.Context, name string) (BuildRecord, e
 	if err != nil {
 		return BuildRecord{}, err
 	}
-	return rec, nil
+	return SanitizeRecord(rec), nil
 }
 
 // PublicationError applies the same admission rule on builders and read-only replicas.
@@ -542,7 +553,12 @@ func (rec BuildRecord) PublicationError() error {
 // ListTemplates includes non-ready reservations so callers can suppress node
 // catalog entries that do not yet have publication authority.
 func (m *Manager) ListTemplates(ctx context.Context) ([]BuildRecord, error) {
-	return m.metadata.ListManagedTemplates(ctx)
+	records, err := m.metadata.ListManagedTemplates(ctx)
+	for i := range records {
+		records[i] = SanitizeRecord(records[i])
+		records[i].Spec.Dockerfile = ""
+	}
+	return records, err
 }
 
 type deleteNoEffect struct{ error }
@@ -594,6 +610,7 @@ func (m *Manager) DeleteTemplate(ctx context.Context, templateID string) error {
 		}
 		return err
 	}
+	rec = SanitizeRecord(rec)
 	stopHeartbeat := m.startLeaseHeartbeat(ctx, cancel, templateID, rec.BuildID, StatusDeleting)
 	restorePrevious := false
 	holder := buildBaseHolder(templateID, rec.BuildID)
