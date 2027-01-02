@@ -89,10 +89,11 @@ func Check(options Options) Result {
 		r.reject("arguments", 0, "invalid_inputs")
 		return r
 	}
-	var controller server.Config
+	decoded, controllerErr := loadControllerConfig(options.Controller)
+	controller := &decoded.Config
 	nodes := make([]nodeagent.Config, len(options.Nodes))
 	var gateway datagateway.Config
-	if loadConfig(options.Controller, 1<<20, &controller) != nil {
+	if controllerErr != nil {
 		r.reject("controller", 0, "invalid_input")
 	}
 	for i, path := range options.Nodes {
@@ -138,9 +139,8 @@ func Check(options Options) Result {
 	}
 	r.Checked = append(r.Checked, "placeholder_policy")
 
-	var err error
-	controller, err = server.NormalizeConfigFields(controller)
-	if err != nil || controllerFields(controller) != "" {
+	normalized, err := decoded.Normalize()
+	if err != nil || controllerFields(normalized) != "" {
 		r.reject("controller", 0, "invalid_fields")
 	}
 	for i := range nodes {
@@ -160,12 +160,20 @@ func Check(options Options) Result {
 		return r
 	}
 	r.Checked = append(r.Checked, "field_rules")
-	coordinated(&r, controller, nodes, gateway, options.Gateway != "")
+	coordinated(&r, normalized, nodes, gateway, options.Gateway != "")
 	if len(r.Problems) == 0 {
 		r.Checked = append(r.Checked, "coordinated_remote_profile")
 		r.OK = true
 	}
 	return r
+}
+
+func loadControllerConfig(path string) (server.DecodedConfig, error) {
+	data, err := readConfigJSON(path, 1<<20, reflect.TypeFor[server.Config]())
+	if err != nil {
+		return server.DecodedConfig{}, err
+	}
+	return server.DecodeConfigJSON(data)
 }
 
 func hasPlaceholder(v reflect.Value) bool {
@@ -242,12 +250,13 @@ func checkLocal(options Options, r Result) Result {
 		r.reject("arguments", 0, "invalid_inputs")
 		return r
 	}
-	var controller server.Config
-	if loadConfig(options.Controller, 1<<20, &controller) != nil {
+	decoded, err := loadControllerConfig(options.Controller)
+	if err != nil {
 		r.reject("controller", 0, "invalid_input")
 		r.NotChecked = append(r.NotChecked, "field_rules", "local_single_host_profile")
 		return r
 	}
+	controller := &decoded.Config
 	r.Checked = append(r.Checked, "strict_config_inputs")
 	if !options.AllowExamplePlaceholders {
 		if hasPlaceholder(reflect.ValueOf(controller)) {
@@ -261,7 +270,7 @@ func checkLocal(options Options, r Result) Result {
 		}
 	}
 	r.Checked = append(r.Checked, "placeholder_policy")
-	normalized, err := server.NormalizeConfigFields(controller)
+	normalized, err := decoded.Normalize()
 	if err != nil || localControllerFields(normalized) != "" {
 		r.reject("controller", 0, "invalid_fields")
 		r.NotChecked = append(r.NotChecked, "local_single_host_profile")

@@ -44,13 +44,15 @@ Local build options:
   --envd ABS_FILE        Path to native guest envd binary (auto-detected from bundled share/cellglen/envd or /opt/cellglen/envd if omitted)
   --source ABS_DIR       Guest recipe directory containing Dockerfile and init.sh (browser uses only init.sh; auto-detected if omitted)
   --rootfs ABS_FILE      Optional prebuilt ext4 rootfs image (skips container/mkfs build; captures VM snapshot only)
-  --slot N               Unused temporary helper network slot 1..32767 (default: 1)
+  --slot N               Unused temporary helper slot 1..32767 (default: 1)
   --vcpus N              Template vCPUs 1..32 (default: 1; browser: 2)
   --memory N             Template memory MiB 128..1048576 (default: 512; code-interpreter: 1024; browser: 4096)
   --disk-size-mib N      Raw rootfs device size MiB (default: 1024; code-interpreter: 2048; browser: 4096)
   --shm-mib N            Browser /dev/shm size MiB (default: 1024; 256 to half of memory)
   --chromium-flag FLAG   Override browser's Chromium flags; repeat for each flag
   --volume-slots N       Writable persistent volume slots captured in the snapshot (default: 4 with --preset, otherwise 0; max: 8)
+  --vsock                Capture without a guest NIC; envd uses virtio-vsock (local only)
+                         Custom recipes and --rootfs images must start envd on vsock port 49983
   --balloon              Capture a balloon device with OOM deflation and statistics enabled
   --group PATH           Optional leaf cgroup beneath helper cgroupRoot
   --dry-run              Validate inputs, resolve recipe/envd, and print plan without executing
@@ -92,6 +94,7 @@ type templateBuildOptions struct {
 	memory              int
 	diskSizeMiB         int
 	volumeSlots         int
+	vsock               bool
 	balloon             bool
 	group               string
 	dryRun              bool
@@ -107,6 +110,7 @@ type templateBuildResult struct {
 	ShmMiB           int                   `json:"shmMiB,omitempty"`
 	ChromiumFlags    []string              `json:"chromiumFlags,omitempty"`
 	VolumeSlots      int                   `json:"volumeSlots,omitempty"`
+	Vsock            bool                  `json:"vsock"`
 	Balloon          bool                  `json:"balloon,omitempty"`
 	DryRun           bool                  `json:"dryRun"`
 	SourceDir        string                `json:"sourceDir"`
@@ -148,6 +152,7 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 		return nil
 	})
 	f.IntVar(&o.volumeSlots, "volume-slots", 0, "")
+	f.BoolVar(&o.vsock, "vsock", false, "")
 	f.BoolVar(&o.balloon, "balloon", false, "")
 	f.StringVar(&o.group, "group", "", "")
 	f.BoolVar(&o.dryRun, "dry-run", false, "")
@@ -341,6 +346,7 @@ func writeTemplateBuildTable(out io.Writer, res templateBuildResult) error {
 	}
 	fmt.Fprintf(&b, "  s3fs-fuse:         %v\n", res.WithS3FS)
 	fmt.Fprintf(&b, "  volume slots:      %d\n", res.VolumeSlots)
+	fmt.Fprintf(&b, "  vsock:             %v\n", res.Vsock)
 	if res.CodeInterpreter {
 		fmt.Fprintln(&b, "  code-interpreter:  true")
 	}
@@ -463,6 +469,7 @@ func executeTemplateBuild(ctx context.Context, opts templateBuildOptions, mode s
 		VCPUs:               opts.vcpus,
 		DiskMiB:             opts.diskSizeMiB,
 		VolumeSlots:         opts.volumeSlots,
+		Vsock:               opts.vsock,
 		Group:               opts.group,
 	}
 	if opts.balloon {
@@ -486,6 +493,7 @@ func executeTemplateBuild(ctx context.Context, opts templateBuildOptions, mode s
 		WithS3FS:        opts.withS3FS,
 		CodeInterpreter: opts.withCodeInterpreter,
 		VolumeSlots:     opts.volumeSlots,
+		Vsock:           opts.vsock,
 		Balloon:         opts.balloon,
 		DryRun:          opts.dryRun,
 		SourceDir:       sourceDir,
@@ -548,7 +556,7 @@ func executeTemplateBuild(ctx context.Context, opts templateBuildOptions, mode s
 
 func readBuiltTemplate(opts templateBuildOptions, measured *fctemplate.MeasuredTemplate) (fctemplate.Manifest, string) {
 	manifest, err := fctemplate.Read(opts.out)
-	if err != nil || measured != nil && manifest != measured.Manifest {
+	if err != nil || manifest.Vsock != opts.vsock || measured != nil && manifest != measured.Manifest {
 		return fctemplate.Manifest{}, "invalid_template_manifest"
 	}
 	if manifest.VCPUs != opts.vcpus || manifest.MemMiB != opts.memory || manifest.DiskSizeMB != opts.diskSizeMiB {

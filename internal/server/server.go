@@ -119,6 +119,7 @@ type Server struct {
 	identityStream    identityStream
 	policyStream      policyStream
 	closeOnce         sync.Once
+	closeErr          error
 	shuttingDown      atomic.Bool
 	tcpListenerFailed atomic.Bool
 	fatalErr          chan error
@@ -192,13 +193,10 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	if err != nil {
 		return nil, err
 	}
+	var tcpListener net.Listener
 	defer func() {
 		if err != nil {
-			if s.failoverLeases != nil {
-				_ = s.failoverLeases.Close()
-			}
-			_ = s.closeTelemetry()
-			_ = s.policy.Close()
+			err = s.rollbackStartup(err, tcpListener)
 		}
 	}()
 	sharedPG := s.policy.db.PostgresDB()
@@ -233,7 +231,6 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	}
 	if sharedPG != nil {
 		if err = s.idempotency.initPostgres(ctx, sharedPG, defaultStatementTimeoutInjected); err != nil {
-			_ = s.secrets.Close()
 			return nil, fmt.Errorf("initialize create idempotency: %w", err)
 		}
 	}
@@ -269,32 +266,16 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 		s.handler = s.WithHealthProbes(s.otlp.HTTPHandler(s.routeHandler, true))
 		err = withStartupQueryTimeout(ctx, s.initPolicyStream)
 	}
-	var tcpListener net.Listener
 	var tcpConfig tcpTLSConfig
 	if err == nil {
 		tcpListener, tcpConfig, err = s.openTCPTLSListener()
 	}
-	loopCtx, cancel := context.WithCancel(ctx)
-	if err == nil {
-		err = s.startCheckpointGC(loopCtx)
-	}
 	if err != nil {
+		return nil, err
+	}
+	loopCtx, cancel := context.WithCancel(ctx)
+	if err := s.startCheckpointGC(loopCtx); err != nil {
 		cancel()
-		s.identityStream.close()
-		if tcpListener != nil {
-			_ = tcpListener.Close()
-		}
-		if s.templateBuilds != nil {
-			_ = s.templateBuilds.Close()
-		}
-		if s.ownedOCIClient != nil {
-			_ = s.ownedOCIClient.Close()
-		}
-		s.closeExecution()
-		if s.volumes != nil {
-			_ = s.volumes.store.Close()
-		}
-		_ = s.secrets.Close()
 		return nil, err
 	}
 	s.cancel = cancel
@@ -322,6 +303,52 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	}
 	s.startNodeFailover(loopCtx)
 	return s, nil
+}
+
+func (s *Server) rollbackStartup(startupErr error, tcpListener net.Listener) error {
+	s.identityStream.close()
+	var cleanupErr error
+	if tcpListener != nil {
+		cleanupErr = tcpListener.Close()
+	}
+	if s.templateBuilds != nil {
+		cleanupErr = errors.Join(cleanupErr, s.templateBuilds.Close())
+	}
+	if s.ownedOCIClient != nil {
+		cleanupErr = errors.Join(cleanupErr, s.ownedOCIClient.Close())
+	}
+	cleanupErr = errors.Join(cleanupErr, s.closeExecution())
+	if s.volumes != nil {
+		cleanupErr = errors.Join(cleanupErr, s.volumes.store.Close())
+	}
+	cleanupErr = errors.Join(cleanupErr, s.secrets.Close())
+	if s.failoverLeases != nil {
+		cleanupErr = errors.Join(cleanupErr, s.failoverLeases.Close())
+	}
+	cleanupErr = errors.Join(cleanupErr, s.closeTelemetry(), s.policy.Close())
+	return joinStartupRollback(startupErr, cleanupErr)
+}
+
+// Startup errors are printed by the CLI. Keep close errors in the chain for
+// callers, but leave native and storage details out of the diagnostic.
+type startupRollbackError struct {
+	startup, cleanup error
+}
+
+func (e startupRollbackError) Error() string {
+	return e.startup.Error() + "\ncontroller startup rollback did not complete cleanly"
+}
+
+func (e startupRollbackError) Unwrap() []error { return []error{e.startup, e.cleanup} }
+
+func joinStartupRollback(startupErr, cleanupErr error) error {
+	if cleanupErr == nil {
+		return startupErr
+	}
+	if prior, ok := startupErr.(startupRollbackError); ok {
+		return startupRollbackError{startup: prior.startup, cleanup: errors.Join(prior.cleanup, cleanupErr)}
+	}
+	return startupRollbackError{startup: startupErr, cleanup: cleanupErr}
 }
 
 func withStartupQueryTimeout(ctx context.Context, query func(context.Context) error) error {
@@ -433,8 +460,8 @@ func (s *Server) FatalErr() <-chan error { return s.fatalErr }
 // off requests while the load balancer propagates endpoint removal.
 func (s *Server) BeginShutdown() { s.shuttingDown.Store(true) }
 func (s *Server) Close() error {
-	var err error
 	s.closeOnce.Do(func() {
+		var err error
 		s.BeginShutdown()
 		s.meterMu.Lock()
 		s.cancel()
@@ -463,17 +490,16 @@ func (s *Server) Close() error {
 		if s.policyDone != nil {
 			<-s.policyDone
 		}
-		s.closeExecution()
-		err = errors.Join(err, s.closeTelemetry())
+		err = errors.Join(err, s.closeExecution(), s.closeTelemetry())
 		if s.secrets != nil {
 			err = errors.Join(err, s.secrets.Close())
 		}
 		if s.volumes != nil {
 			err = errors.Join(err, s.volumes.store.Close())
 		}
-		err = errors.Join(err, s.policy.Close())
+		s.closeErr = errors.Join(err, s.policy.Close())
 	})
-	return err
+	return s.closeErr
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

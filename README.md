@@ -7,7 +7,7 @@
 
 <p align="center">
   Self-hosted Firecracker microVM sandboxes for AI coding agents and reinforcement learning on Linux <code>/dev/kvm</code>.<br>
-  Manage lifecycles, commands, and files with the <code>cellglen</code> CLI, HTTP API, or official E2B SDKs (<code>2.55.0</code>).
+  Manage lifecycles, commands, and files with the <code>cellglen</code> CLI, HTTP API, native Python SDK, or official E2B SDKs (<code>2.55.0</code>).
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
   <a href="docs/getting-started/quickstart.md"><strong>Quickstart</strong></a> &nbsp;·&nbsp;
   <a href="docs/getting-started/cluster.md"><strong>Cluster</strong></a> &nbsp;·&nbsp;
   <a href="docs/operations/benchmarks.md"><strong>Benchmarks</strong></a> &nbsp;·&nbsp;
-  <a href="docs/index.md"><strong>Docs</strong></a> &nbsp;·&nbsp;
+  <a href="https://cwj2001.github.io/cellglen/"><strong>Docs</strong></a> &nbsp;·&nbsp;
   <a href="ROADMAP.md"><strong>Roadmap</strong></a>
 </p>
 
@@ -40,7 +40,26 @@ Prepare a Linux `/dev/kvm` host and [install CellGlen](docs/getting-started/inst
 sudo cellglen up --user cellglen --preset python
 ```
 
-Use the official Python E2B SDK (`pip install e2b==2.55.0`, set `CELLGLEN_API_URL`, `CELLGLEN_API_KEY`, and `SSL_CERT_FILE` for local CA trust):
+Set `CELLGLEN_API_URL` and `CELLGLEN_API_KEY`, plus `SSL_CERT_FILE` for local CA trust. Set `CELLGLEN_SANDBOX_URL` only if you use a separate data gateway.
+
+**Native [CellGlen Python SDK](sdk/python/README.md)** (`pip install ./sdk/python` from this checkout):
+
+```python
+import os
+from cellglen import CellGlenClient
+
+with CellGlenClient(
+    os.environ["CELLGLEN_API_URL"], os.environ["CELLGLEN_API_KEY"],
+    data_url=os.environ.get("CELLGLEN_SANDBOX_URL"),
+) as client:
+    box = client.create("python", timeout=300)
+    try:
+        print(box.exec(["python3", "-c", "print(6 * 7)"]).stdout.decode().strip())
+    finally:
+        box.delete()
+```
+
+**Official E2B Python SDK** (`pip install e2b==2.55.0`):
 
 ```python
 import os, e2b
@@ -113,15 +132,17 @@ See [Architecture](docs/concepts/architecture.md), [Firecracker runtime internal
 ## Performance
 
 <p align="center">
-  <a href="docs/operations/benchmarks.md#v092-live-kvm">
+  <a href="docs/operations/benchmarks.md#v098-live-kvm">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/public/readme/performance-dark.svg">
-      <img src="docs/public/readme/performance-light.svg" width="100%" alt="CellGlen measured KVM and bare-metal performance: v0.9.2 heterogeneous 2-node 48-vCPU bursts achieved 100% admission across all 10 Sync+Async levels up to c=1000 (3,920/3,920 VMs, 0 errors, Async c=1000 accept P99 529.3 ms, building on v0.7.1 89.7 creates/s with 0% 24h drift); v0.9.2 authenticated CGUFFD2 remote Range UFFD delivered 6.01x faster ready latency (1.70 s vs 10.23 s) and -82.2% S3 bytes, shared ro0 cut host page cache 29.2x across 32 VMs, and OCI same-content reuse hit 10.11 ms (627x faster); v0.9.1-v0.9.2 fault and OOM qualification survived 2.41x host RAM OOM storms with 0 host daemons killed, 81/81 auto-reclaimed VMs, 100% sibling survival, 7/7 SIGKILL auto-restarts, 261.8 ms 409 self-fencing, and 2.77 s failover; v0.9.2 1,000 live KVM VMs ran full observability at under 0.75% host CPU (6.73 ms Prometheus scrape), building on v0.7.1 24h 49,000+ VM chaos soak (0 OOMs/leaks/errors) and v0.1.0 4,989 active bare-metal VMs.">
+      <img src="docs/public/readme/performance-light.svg" width="100%" alt="Historical KVM and bare-metal results through v0.9.2: admission, restore latency, fault recovery, observability and density.">
     </picture>
   </a>
 </p>
 
-Full methodology, concurrency matrices, caveats, and [memory backend sizing (`file` vs. `uffd`)](docs/reference/configuration.md#firecracker-memory-backend-selection): [benchmarks & sizing](docs/operations/benchmarks.md#v092-live-kvm) · [`validation/benchmarks/`](validation/benchmarks/README.md).
+In [v0.9.8 live KVM qualification](docs/operations/benchmarks.md#v098-live-kvm), hardened networked standby reduced median time to Ready from **310.2 ms to 148.5 ms** on two nodes (52.1%). All 16 parallel fork children were ready in 2.326 s. In a separate 32-vCPU single-host comparison, 50-turn Wake P50 was **228.72 ms**, 25.6% lower than v0.9.6. These are candidate measurements, not service guarantees.
+
+See [benchmarks & sizing](docs/operations/benchmarks.md#v098-live-kvm) for workloads, skips and caveats, [memory backend sizing](docs/reference/configuration.md#firecracker-memory-backend-selection) for `file` vs. `uffd`, and [benchmark tools](validation/benchmarks/README.md) for reproduction.
 
 ## Documentation
 

@@ -1,13 +1,15 @@
 # CellGlen Benchmark & Chaos Harnesses
 
 > [!CAUTION]
-> **Destructive tests.** Run only against a dedicated, disposable CellGlen lab deployment with no unrelated workloads or data. These scripts enumerate and delete all visible sandboxes, terminate and restart controllers and workers, crash PostgreSQL, and evict execution nodes. They are not production health checks.
+> **Destructive tests — never run on production or shared infrastructure.** Use only dedicated, disposable CellGlen hosts, databases and credentials. Some suites enumerate and delete **all sandboxes visible to the API key**, not just those they created. Fault suites terminate and restart controllers, gateways or workers, crash PostgreSQL, and can fence and remove a worker. A stage selector is not a safety boundary. Before running, check that every configured HTTPS, SSH and database target belongs to your disposable lab.
 
-Benchmark, endurance, restart-recovery, and HA chaos drivers used during CellGlen v0.1.0 development. Most JavaScript suites use the pinned E2B SDK in `validation/sdk`; `baremetal-extreme.mjs` sends direct HTTPS requests and `telemetry.sh` is a host shell sampler.
+These repository scripts exercise provisioning and data-plane performance, density, endurance, restart recovery and HA. Most JavaScript drivers use the pinned E2B SDK in [`validation/sdk`](../sdk/package.json); `baremetal-extreme.mjs` sends direct HTTPS requests, and `telemetry.sh` only samples host state.
+
+These scripts are distinct from the single-host `agent-sandbox-bench` (`asb`) harness used for the published v0.9.8 cold start, wake, fork, density, security and standby comparisons. For those runs and the separate two-node qualification, see [the v0.9.8 benchmark results](../../docs/operations/benchmarks.md#v098-live-kvm).
 
 ## Prerequisites
 
-1. **SDK dependencies** (from the repository root):
+1. **SDK dependencies** for the E2B drivers (use the Node.js version pinned in [`validation/sdk/package.json`](../sdk/package.json); run from the repository root):
    ```sh
    npm --prefix validation/sdk ci --ignore-scripts
    ```
@@ -16,7 +18,7 @@ Benchmark, endurance, restart-recovery, and HA chaos drivers used during CellGle
    go build -o /tmp/cellglen-l4lb ./validation/benchmarks/cmd/l4lb
    go build -o /tmp/cellglen-mock-infra ./validation/benchmarks/cmd/mock-infra
    ```
-3. **Disposable lab layout**: Dedicated Linux `x86_64` KVM host(s) with XFS `reflink=1`, prepared `base` and `python` templates, and SSH access for host telemetry/process inspection. Note that several suites assume lab-specific service layouts and non-default limits beyond `cellglen init` / `cellglen up` (for example, `baremetal-extreme.mjs` requests `14,400 s` sandbox lifetimes and tests above the default `1,024` provisioning cap, requiring elevated `maxTimeoutSeconds` and capacity settings in the lab config). See [`docs/operations/benchmarks.md`](../../docs/operations/benchmarks.md) for the recorded lab configurations.
+3. **Disposable lab layout**: Use dedicated Linux `x86_64` KVM execution hosts, prepared `base` and `python` templates as needed, and SSH access where the suite inspects or faults remote processes. Reproduce the benchmark's storage setup for comparisons (for example, XFS with `reflink=1`). These scripts assume suite-specific service layouts and limits beyond a default `cellglen init` or `cellglen up`. Read the script's settings and verify the lab's capacity before running.
 
 ## Suites
 
@@ -59,7 +61,7 @@ node validation/benchmarks/restart-recovery.mjs
 
 ### 3. Multi-controller HA chaos & two-worker lab suites
 
-`ha-chaos.mjs`, `cluster-2node-functional.mjs`, `cluster-2node-scale.mjs`, and `cluster-2node-chaos-and-eviction.mjs` target the dedicated multi-host lab layout (4 controllers, 2 gateways, L4 LB on `:19440`/`:19441`, PostgreSQL 16, local mock upstreams, and combined CA). Inspect the environment variables at the top of each script before running; `--only=eviction` in `cluster-2node-chaos-and-eviction.mjs` requires out-of-band fencing privileges on the disposable second worker (`NODE2_ROOT_SSH`).
+`ha-chaos.mjs` targets a lab with four controllers, two gateways, PostgreSQL 16 and one remote worker. The `cluster-2node-*` scripts target a separate two-worker setup. These drivers assume lab-specific paths, L4 listener ports (commonly `:19440`/`:19441`), fixtures and a combined CA. Inspect each script's inputs and verify which deployment it will target before running. The eviction stage of `cluster-2node-chaos-and-eviction.mjs` uses out-of-band fencing access (`NODE2_ROOT_SSH`) to the disposable second worker and runs by default unless excluded.
 
 ### 4. Single-host bare-metal sweep (run on the bare-metal execution host)
 

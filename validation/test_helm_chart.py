@@ -243,6 +243,9 @@ class HelmChartValidationTests(HelmChartTestCase):
             ("zero GC concurrency", {"controller": {"config": {"checkpointGC": {"concurrency": 0}}}}),
             ("misspelled GC option", {"controller": {"config": {"checkpointGC": {"leaseDurtion": "5m"}}}}),
             ("invalid GC duration", {"controller": {"config": {"checkpointGC": {"interval": "every hour"}}}}),
+            ("negative demotion duration", {"nodeAgent": {"config": {"tieredDemotion": {"sweepInterval": "-1s"}}}}),
+            ("invalid balloon duration", {"nodeAgent": {"config": {"balloonReclaim": {"cooldown": "soon"}}}}),
+            ("duration for integer seconds", {"nodeAgent": {"config": {"balloonReclaim": {"sweepIntervalSeconds": "15s"}}}}),
             ("direct PostgreSQL volume catalog", {"nodeAgent": {"config": {"volumes": {"backend": "object", "catalogMode": "postgres"}}}}),
             ("invalid gateway directory mode", {"gateway": {"nodeRegistry": {"mode": "redis"}}}),
             ("typo outside extraConfig", {"gateway": {"nodeRegstry": {"mode": "static"}}}),
@@ -658,6 +661,37 @@ class HelmChartValidationTests(HelmChartTestCase):
         self.assertNotEqual(mismatch.returncode, 0)
         self.assertIn("nodeAgent.service.port", mismatch.stderr)
 
+    def test_execution_policies_follow_the_execution_role(self) -> None:
+        pool = {"enabled": True, "maxTotalStandbys": 1, "maxMemoryBytes": 1 << 30,
+                "idleTTLSeconds": 30, "templates": [{"templateId": "base", "targetCount": 1}]}
+        policies = {"standbyPool": pool, "enableRangeUffdRestore": True,
+                    "tieredDemotion": {"maxConcurrentDemotions": 3, "sweepInterval": "15s",
+                                       "tier1MaxIdleDuration": "1h", "tier2MaxIdleDuration": "2h30m",
+                                       "minIdleBeforeDemote": "10s", "failureCooldown": "1m",
+                                       "demotionTimeout": "2m"},
+                    "balloonReclaim": {"maxReclaimRatio": 0.4, "idleDwellTime": "1h",
+                                       "cooldown": "15s", "perVMTimeout": "500ms", "sweepIntervalSeconds": 10}}
+        local = {"controller": {"postgres": {"enabled": False}, "replicas": 1, "nodes": []},
+                 "nodeAgent": {"enabled": False}}
+        config = deep_merge(policies, {"balloonReclaim": {"enableFreePageReporting": False}})
+        override = {"nodeAgent": {"config": config}}
+        remote = self.render_chart(override)
+        controller = self.extract_configmap_json(remote, "-controller-config", "controller.json")
+        node = self.extract_configmap_json(remote, "-node-agent-config", "node.json")
+        embedded = self.extract_configmap_json(self.render_chart(deep_merge(local, override)),
+                                               "-controller-config", "controller.json")
+        defaults = self.extract_configmap_json(self.render_chart(local), "-controller-config", "controller.json")
+        for key, value in policies.items():
+            self.assertNotIn(key, controller)
+            self.assertNotIn(key, defaults)
+            self.assertEqual(embedded[key], node[key])
+            self.assertEqual(embedded[key], value)
+
+        config["standbyPool"]["templates"][0]["targetCount"] = 2
+        rejected = self.helm_template(deep_merge(local, override))
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("total targetCount exceeds maxTotalStandbys", rejected.stderr)
+
     def test_controller_host_namespaces_only_for_kvm(self) -> None:
         local = {"controller": {"postgres": {"enabled": False}, "replicas": 1, "nodes": []},
                  "nodeAgent": {"enabled": False, "worker": {"uffdHotset": False}}}
@@ -891,6 +925,8 @@ class HelmChartValidationTests(HelmChartTestCase):
             ("controller", "templateBuild.firecracker.baseRootfsDir",
              {"templateBuild": {"firecracker": {"baseRootfsDir": "/srv/old-rootfs"}}}),
             ("controller", "templateBuild.backend=fake", {"templateBuild": {"backend": "fake"}}),
+            ("controller", "balloonReclaim.enableFreePageReporting",
+             {"balloonReclaim": {"enableFreePageReporting": True}}),
             ("nodeAgent", "balloonReclaim.enableFreePageReporting",
              {"balloonReclaim": {"enableFreePageReporting": True}}),
         )

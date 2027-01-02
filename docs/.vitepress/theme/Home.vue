@@ -1,5 +1,6 @@
 <script setup>
 import { withBase } from 'vitepress'
+import { version } from '../version'
 
 const path = (value) => withBase(value)
 </script>
@@ -8,7 +9,7 @@ const path = (value) => withBase(value)
   <div class="cg-home">
     <div class="cg-status">
       <span class="cg-status-dot" aria-hidden="true"></span>
-      <p>v0.7.0 documentation · <a :href="path('/reference/limits')">Project status</a></p>
+      <p>v{{ version }} documentation · <a :href="path('/reference/limits')">Project status</a></p>
     </div>
 
     <section class="cg-hero" aria-labelledby="cg-title">

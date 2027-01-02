@@ -50,4 +50,8 @@ cat /proc/filesystems > /dev/ttyS0
 # A fork can replace these exports on tmpfs while the workload is frozen.
 # Non-interactive Bash (including SDK commands) does not read /etc/profile.
 export BASH_ENV=/run/cellglen-rollout.sh
+# No-NIC captures reach envd over vsock, not a guest IP.
+if [ ! -e /sys/class/net/eth0 ]; then
+    exec /usr/local/bin/envd -isnotfc -vsock-port 49983 -vsock-only -cgroup-root /sys/fs/cgroup
+fi
 exec /usr/local/bin/envd -isnotfc -port 49983 -cgroup-root /sys/fs/cgroup

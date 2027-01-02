@@ -1,13 +1,10 @@
 package server
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/x509"
-	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"slices"
 	"sync"
@@ -20,6 +17,9 @@ import (
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/sharedfs"
 )
+
+// ErrStandbyPoolRestart indicates a change to the startup-only embedded standby pool.
+var ErrStandbyPoolRestart = errors.New("standbyPool changes require restarting the controller")
 
 // ServerHotReloader pins the cluster and listener paths. Each controller
 // identity transition must be authorized by the previous validated role set.
@@ -139,6 +139,9 @@ func (s *Server) ReloadLocalConfig() error {
 }
 
 func (s *Server) reloadLocalPolicy(ctx context.Context, cfg *Config, remote bool) error {
+	if !remote && s.cfg.StandbyPool.RequiresRestart(cfg.StandbyPool) {
+		return ErrStandbyPoolRestart
+	}
 	writer := &s.policyStream.writer
 	writer.Lock()
 	if err := ctx.Err(); err != nil {
@@ -190,7 +193,18 @@ func (s *Server) reloadLocalPolicy(ctx context.Context, cfg *Config, remote bool
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := agent.ReloadEmbeddedPolicy(nodeagent.Config{EgressBroker: cfg.EgressBroker, PublicAppPorts: cfg.PublicAppPorts, MaxInstances: cfg.MaxInstances, MaxAsyncQueued: cfg.MaxAsyncQueued, MaxConcurrentGuestRequests: cfg.MaxConcurrentGuestRequests, AutoPauseRetentionSeconds: cfg.AutoPauseRetentionSeconds, SandboxMetrics: cfg.SandboxMetrics, NodeResources: cfg.NodeResources}); err != nil {
+	if err := agent.ReloadEmbeddedPolicy(nodeagent.Config{
+		EgressBroker:               cfg.EgressBroker,
+		PublicAppPorts:             cfg.PublicAppPorts,
+		MaxInstances:               cfg.MaxInstances,
+		MaxAsyncQueued:             cfg.MaxAsyncQueued,
+		MaxConcurrentGuestRequests: cfg.MaxConcurrentGuestRequests,
+		AutoPauseRetentionSeconds:  cfg.AutoPauseRetentionSeconds,
+		SandboxMetrics:             cfg.SandboxMetrics,
+		NodeResources:              cfg.NodeResources,
+		BalloonReclaim:             cfg.BalloonReclaim,
+		TieredDemotion:             cfg.TieredDemotion,
+	}); err != nil {
 		return err
 	}
 	commit()
@@ -250,14 +264,12 @@ func (h *ServerHotReloader) reload(ctx context.Context, rotateRoles bool, reload
 		return errors.New("cannot read private controller configuration")
 	}
 	defer clear(data)
-	var cfg Config
-	d := json.NewDecoder(bytes.NewReader(data))
-	d.DisallowUnknownFields()
-	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF || cfg.ClusterID != h.cluster || (cfg.TLS != nil) != (h.Cert != nil) {
+	decoded, err := DecodeConfigJSON(data)
+	if err != nil || decoded.Config.ClusterID != h.cluster || (decoded.Config.TLS != nil) != (h.Cert != nil) {
 		return errors.New("invalid controller reload configuration")
 	}
 	// Normalize validates both hashes before any credential is published.
-	cfg, err = NormalizeConfigFields(cfg)
+	cfg, err := decoded.Normalize()
 	previous := h.roles.Load()
 	if err != nil || (len(previous.ControllerIdentities) != 0 || cfg.ControllerIdentity != "") &&
 		!controlstreams.AllowsName(previous.ControllerIdentities, cfg.ControllerIdentity) {
