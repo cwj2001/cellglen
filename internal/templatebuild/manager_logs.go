@@ -227,6 +227,8 @@ func writeBuildLogs(ctx context.Context, timeout time.Duration, snap storedBuild
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	// Both live and final snapshots come from the already-redacted ring.
+	snap.BuildArgsRedacted = true
 	data, err := encodeStoredBuildLogs(snap)
 	if err == nil {
 		err = put(ctx, snap.TemplateID, snap.BuildID, data)
@@ -304,6 +306,11 @@ func (m *Manager) attachLogs(ctx context.Context, rec BuildRecord, from int) Bui
 	case <-f.done:
 		if f.ok {
 			snap := &f.snap
+			// Migrated records no longer have the values needed to scrub old logs.
+			if rec.Spec.HasBuildArgs && !snap.BuildArgsRedacted {
+				rec.Logs, rec.LogTimes, rec.LogOffset = nil, nil, 0
+				return rec
+			}
 			end := snap.LogOffset + len(snap.Logs)
 			rec.LogOffset = min(max(from, snap.LogOffset), end)
 			if start := rec.LogOffset - snap.LogOffset; start < len(snap.Logs) {

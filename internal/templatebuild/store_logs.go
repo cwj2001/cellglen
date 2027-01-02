@@ -22,12 +22,13 @@ const (
 )
 
 type storedBuildLogs struct {
-	Schema     string      `json:"schema"`
-	TemplateID string      `json:"templateID"`
-	BuildID    string      `json:"buildID"`
-	LogOffset  int         `json:"logOffset"`
-	Logs       []string    `json:"logs"`
-	LogTimes   []time.Time `json:"logTimes"`
+	Schema            string      `json:"schema"`
+	TemplateID        string      `json:"templateID"`
+	BuildID           string      `json:"buildID"`
+	LogOffset         int         `json:"logOffset"`
+	Logs              []string    `json:"logs"`
+	LogTimes          []time.Time `json:"logTimes"`
+	BuildArgsRedacted bool        `json:"buildArgsRedacted,omitempty"`
 }
 
 type artifactLogStore interface {
@@ -109,7 +110,7 @@ func decodeStoredBuildLogs(ctx context.Context, r io.Reader, templateID, buildID
 	if err := expectBuildLogDelim(dec, '{'); err != nil {
 		return storedBuildLogs{}, err
 	}
-	seen := make(map[string]struct{}, 6)
+	seen := make(map[string]struct{}, 7)
 	for dec.More() {
 		key, err := readBuildLogString(dec)
 		if err != nil {
@@ -126,6 +127,15 @@ func decodeStoredBuildLogs(ctx context.Context, r io.Reader, templateID, buildID
 			snap.TemplateID, err = readBuildLogString(dec)
 		case "buildID":
 			snap.BuildID, err = readBuildLogString(dec)
+		case "buildArgsRedacted":
+			var token json.Token
+			token, err = dec.Token()
+			if err == nil {
+				var ok bool
+				if snap.BuildArgsRedacted, ok = token.(bool); !ok {
+					err = errors.New("expected boolean")
+				}
+			}
 		case "logOffset":
 			var token json.Token
 			token, err = dec.Token()
@@ -169,6 +179,8 @@ func decodeStoredBuildLogs(ctx context.Context, r io.Reader, templateID, buildID
 	if err != io.EOF || limited.N == 0 {
 		return storedBuildLogs{}, errors.New("trailing data or size limit exceeded in template build logs")
 	}
+	// Only the redaction marker is optional on legacy snapshots.
+	delete(seen, "buildArgsRedacted")
 	if len(seen) != 6 || snap.Schema != buildLogsSchema || snap.TemplateID != templateID || snap.BuildID != buildID || !validBuildLogRange(snap) {
 		return storedBuildLogs{}, errors.New("invalid stored template build logs")
 	}

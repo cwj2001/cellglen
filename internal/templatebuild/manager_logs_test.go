@@ -287,12 +287,18 @@ func TestManagerRedactsLiveAndStoredBuildDiagnostics(t *testing.T) {
 			}
 		}))
 		metadata := newBuildLogMetadata()
-		local, _ := newBuildLogManager(t, cfg, metadata, nil, nil)
+		local, store := newBuildLogManager(t, cfg, metadata, nil, nil)
 		replica, _ := newBuildLogManager(t, cfg, metadata, nil, nil)
 		spec := BuildSpec{TemplateID: "redacted", BaseImage: "alpine", BuildArgs: map[string]string{"OPTION": arg}}
 		rec, err := local.StartBuild(t.Context(), spec)
 		if err != nil {
 			t.Fatal(err)
+		}
+		checkSnapshot := func(data []byte, err error) {
+			t.Helper()
+			if err != nil || !bytes.Contains(data, []byte(`"buildArgsRedacted":true`)) || bytes.Contains(data, []byte(arg)) {
+				t.Fatalf("missing or unsafe stored log snapshot: %v", err)
+			}
 		}
 		const safeLog = "logs: [REDACTED]"
 		const safeError = "build template: failed using [REDACTED]"
@@ -301,9 +307,11 @@ func TestManagerRedactsLiveAndStoredBuildDiagnostics(t *testing.T) {
 		requireReplicaLogs(t, lifecycleStatus(t, local, rec, 0), StatusBuilding, 0, safeLog, safeBoundary)
 		time.Sleep(buildLogFlushInterval)
 		synctest.Wait()
+		checkSnapshot(store.getLiveBuildLogs(t.Context(), spec.TemplateID, rec.BuildID))
 		requireReplicaLogs(t, lifecycleStatus(t, replica, rec, 0), StatusBuilding, 0, safeLog, safeBoundary)
 		close(finish)
 		synctest.Wait()
+		checkSnapshot(store.getFinalBuildLogs(t.Context(), spec.TemplateID, rec.BuildID))
 		got := lifecycleStatus(t, replica, rec, 0)
 		requireReplicaLogs(t, got, StatusError, 0, safeLog, safeBoundary, safeError)
 		stored, err := metadata.LookupTemplate(t.Context(), spec.TemplateID)

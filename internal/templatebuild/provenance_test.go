@@ -68,6 +68,13 @@ func TestSanitizeRecordRedactsLegacyDiagnostics(t *testing.T) {
 	}
 }
 
+func TestBuildArgRedactionShortPIN(t *testing.T) {
+	redact := newBuildArgRedactor(map[string]string{"PIN": "42", "VERSION": "12"})
+	if got := redact.replace("PIN=42 VERSION=12"); got != "PIN=[REDACTED] VERSION=12" {
+		t.Fatalf("unexpected redaction: %q", got)
+	}
+}
+
 func TestBuildArgRedactionDoesNotExposeShortValueInMarker(t *testing.T) {
 	redact := newBuildArgRedactor(map[string]string{"TOKEN": "A"})
 	got := redact.replace("received A")

@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -70,6 +72,70 @@ func TestTemplateStatusRedactsBuildArguments(t *testing.T) {
 	peer := readOnlyTemplatePeer(t, f)
 	peer.app.templateMetadata = templateCacheTestMetadata{records: []templatebuild.BuildRecord{rec}}
 	check(peer, "legacy failure")
+}
+
+func TestTemplateStatusLegacyStoredLogs(t *testing.T) {
+	cfg := &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}
+	f := newOnlineTemplateController(t, cfg, 0)
+	for _, tc := range []struct {
+		id, status, suffix string
+		hasArgs            bool
+	}{
+		{"legacy-live", "building", ".logs.live.json", true},
+		{"legacy-final", "error", ".logs.json", true},
+		{"legacy-fallback", "error", ".logs.live.json", true},
+		{"plain-live", "building", ".logs.live.json", false},
+		{"plain-final", "error", ".logs.json", false},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			// Model the post-migration record: the argument values are gone.
+			rec := templatebuild.BuildRecord{
+				Spec:    templatebuild.BuildSpec{TemplateID: tc.id, Alias: tc.id, HasBuildArgs: tc.hasArgs},
+				BuildID: "attempt", Status: "building", CreatedAt: time.Now(), UpdatedAt: time.Now(),
+			}
+			if err := f.app.policy.db.ReserveTemplate(t.Context(), rec); err != nil {
+				t.Fatal(err)
+			}
+			if tc.status != rec.Status {
+				rec.Status = tc.status
+				if err := f.app.policy.db.UpdateTemplateBuild(t.Context(), rec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dir := filepath.Join(cfg.Store.LocalDir, tc.id)
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			const line = "legacy-canary"
+			wire := fmt.Sprintf(`{"schema":"cellglen.template.build-logs/1","templateID":%q,"buildID":"attempt","logOffset":7,"logs":[%q],"logTimes":["2026-01-01T00:00:00Z"]}`, tc.id, line)
+			if err := os.WriteFile(filepath.Join(dir, rec.BuildID+tc.suffix), []byte(wire), 0600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := f.app.templateBuilds.GetBuild(t.Context(), tc.id, rec.BuildID, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := "/v3/templates/" + tc.id + "/builds/attempt/status?logsOffset=1"
+			resp, raw := doE2BReq(t, f.server, f.key, "GET", path, "")
+			var status struct {
+				Logs       []string
+				LogEntries []templateBuildLog
+				LogsOffset int
+			}
+			if resp.StatusCode != 200 || json.Unmarshal(raw, &status) != nil {
+				t.Fatalf("invalid status response: HTTP %d", resp.StatusCode)
+			}
+			if tc.hasArgs {
+				if len(got.Logs) != 0 || len(got.LogTimes) != 0 || got.LogOffset != 0 || len(status.Logs) != 0 ||
+					len(status.LogEntries) != 0 || status.LogsOffset != 0 || bytes.Contains(raw, []byte(line)) {
+					t.Fatal("exposed legacy diagnostics after argument scrubbing")
+				}
+			} else if !slices.Equal(got.Logs, []string{line}) || len(got.LogTimes) != 1 || got.LogOffset != 7 ||
+				!slices.Equal(status.Logs, got.Logs) || len(status.LogEntries) != 1 || status.LogEntries[0].Message != line || status.LogsOffset != 7 {
+				t.Fatal("lost legacy logs for a build without arguments")
+			}
+		})
+	}
 }
 
 func TestTemplateDetailPrefersReadyStaticGeneration(t *testing.T) {

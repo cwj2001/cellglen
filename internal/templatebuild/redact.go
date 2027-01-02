@@ -16,7 +16,7 @@ func secretBuildArgKey(key string) bool {
 	key = strings.ToLower(key)
 	for word := range strings.SplitSeq(key, "_") {
 		switch word {
-		case "key", "auth", "pwd", "pass", "pat":
+		case "key", "auth", "pwd", "pass", "pat", "pin":
 			return true
 		}
 	}
