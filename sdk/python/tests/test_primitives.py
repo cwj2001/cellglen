@@ -132,11 +132,26 @@ def test_rollback_preserves_survivors_without_printing_credentials(invoke, step)
 
 def test_partial_fork_reports_each_live_id_in_response_order(invoke):
     another = {"branch": 1, "sandboxID": "another"}
-    partial = {**_PARTIAL_FORK, "created": 2, "branches": [_LIVE_BRANCH, another, _FAILED_BRANCH]}
+    skipped = {**_FAILED_BRANCH, "error": "cancelled"}
+    partial = {**_PARTIAL_FORK, "created": 2, "branches": [another, skipped, _LIVE_BRANCH]}
     with pytest.raises(PartialForkError) as exc:
         invoke(lambda _: httpx.Response(500, json=partial),
                lambda cg: cg.fork_step(SID, "one", count=3, rollback_on_error=True))
-    assert exc.value.survivors == ["survivor", "another"]
+    assert exc.value.survivors == ["another", "survivor"]
+
+
+@pytest.mark.parametrize("options,sent", [
+    ({}, {}),
+    ({"rollback_on_error": False}, {"rollbackOnError": False}),
+], ids=["omitted", "false"])
+def test_partial_fork_requires_requested_rollback(invoke, options, sent):
+    def handler(req):
+        assert json.loads(req.content) == {"step": "one", "count": 3, **sent}
+        return httpx.Response(500, json=_PARTIAL_FORK)
+
+    with pytest.raises(HTTPError) as exc:
+        invoke(handler, lambda cg: cg.fork_step(SID, "one", count=3, **options))
+    assert type(exc.value) is HTTPError and exc.value.body == _PARTIAL_FORK
 
 
 @pytest.mark.parametrize("patch", [
@@ -147,11 +162,18 @@ def test_partial_fork_reports_each_live_id_in_response_order(invoke):
     {"created": 0},
     {"created": 2},
     {"failed": -1},
+    {"failed": 0},
+    {"failed": 2},
+    {"failed": True},
     {"failed": "1"},
     {"artifactRef": 123},
     {"branches": [_LIVE_BRANCH]},
     {"branches": [_LIVE_BRANCH, None, _FAILED_BRANCH]},
     {"branches": [_LIVE_BRANCH, {"rolledBack": True}, _FAILED_BRANCH]},
+    {"branches": [_LIVE_BRANCH, _ROLLED_BACK_BRANCH, {**_FAILED_BRANCH, "branch": 0}]},
+    {"branches": [_LIVE_BRANCH, _ROLLED_BACK_BRANCH, {**_FAILED_BRANCH, "branch": 3}]},
+    {"branches": [_LIVE_BRANCH, _ROLLED_BACK_BRANCH, {**_FAILED_BRANCH, "branch": -1}]},
+    {"branches": [_LIVE_BRANCH, _ROLLED_BACK_BRANCH, {**_FAILED_BRANCH, "branch": True}]},
     {"branches": [{**_LIVE_BRANCH, "sandboxID": SID}, _ROLLED_BACK_BRANCH, _FAILED_BRANCH]},
     {"branches": [{**_LIVE_BRANCH, "sandboxID": ""}, _ROLLED_BACK_BRANCH, _FAILED_BRANCH]},
     {"branches": [{**_LIVE_BRANCH, "sandboxID": "  "}, _ROLLED_BACK_BRANCH, _FAILED_BRANCH]},
@@ -159,6 +181,13 @@ def test_partial_fork_reports_each_live_id_in_response_order(invoke):
     {"branches": [{**_LIVE_BRANCH, "rolledBack": "false"}, _ROLLED_BACK_BRANCH, _FAILED_BRANCH]},
     {"branches": [_LIVE_BRANCH, {**_ROLLED_BACK_BRANCH, "accessToken": "stale"}, _FAILED_BRANCH]},
     {"branches": [{"branch": 0}, _ROLLED_BACK_BRANCH, _FAILED_BRANCH]},
+    {"branches": [{**_LIVE_BRANCH, "error": ""}, _ROLLED_BACK_BRANCH, _FAILED_BRANCH]},
+    {"branches": [_LIVE_BRANCH, {**_ROLLED_BACK_BRANCH, "error": "cancelled"}, _FAILED_BRANCH]},
+    {"branches": [_LIVE_BRANCH, _ROLLED_BACK_BRANCH, {"branch": 2}]},
+    {"branches": [_LIVE_BRANCH, _ROLLED_BACK_BRANCH, {**_FAILED_BRANCH, "error": "rollback_failed"}]},
+    {"branches": [_LIVE_BRANCH, _ROLLED_BACK_BRANCH, {**_FAILED_BRANCH, "error": ["cancelled"]}]},
+    {"created": 2, "branches": [_LIVE_BRANCH, {"branch": 1, "sandboxID": "another", "error": "spawn_failed"},
+                                _FAILED_BRANCH]},
 ])
 def test_malformed_partial_fork_stays_generic(invoke, patch):
     body = {**_PARTIAL_FORK, **patch}
@@ -172,7 +201,7 @@ def test_malformed_partial_fork_stays_generic(invoke, patch):
 def test_non_result_step_fork_errors_stay_generic(invoke, body):
     with pytest.raises(HTTPError) as exc:
         invoke(lambda _: httpx.Response(500, content=body),
-               lambda cg: cg.fork_step(SID, "one", count=3))
+               lambda cg: cg.fork_step(SID, "one", count=3, rollback_on_error=True))
     assert type(exc.value) is HTTPError and exc.value.response.content == body
 
 

@@ -87,7 +87,9 @@ Both dry-run and successful build output report `vsock` (`data.vsock` in JSON). 
 
 An air-gapped sandbox needs **deny-only egress with no network grants**. For a fresh create, request `storageMode: "none"` and `allow_internet_access: false`. Do not request application HTTP or raw TCP ports, DNS, IPv6, or credential routes. Network-backed `/dataset` mounts need a NIC. [Explicit shared directory grants](shared-directories.md) use vsock and do not need a NIC. `envd` operations such as file access and command execution still work.
 
-A running air-gapped sandbox cannot acquire a NIC through an egress update (`409`, `immutable_network_mode`). A fresh create that needs networking can cold-boot from the same template's rootfs if its init supports NIC boot, but cannot restore the no-NIC snapshot with network grants. Prefer a networked template for those workloads.
+A fresh create that needs networking cold-boots with a NIC from the template's rootfs instead of restoring the pristine `--vsock` snapshot. This also happens when the sandbox inherits application ports from the execution node's `httpPorts`, even if the request omits ports. The template's init must support networked boot for that fallback to succeed.
+
+A running air-gapped sandbox cannot acquire a NIC through an egress update (`409`, `immutable_network_mode`). Prefer a networked template for workloads that need network access.
 
 ## Multiple templates on one node
 

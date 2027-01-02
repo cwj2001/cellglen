@@ -39,38 +39,77 @@ func DecodeConfig(data []byte) (Config, error) {
 	return decodeConfig(bytes.NewReader(data))
 }
 
-// trackRangeRestore distinguishes an omitted option from false on remote controllers.
-type trackRangeRestore struct {
-	enabled bool
+// presentConfigField records explicit null or zero values while decoding into
+// the original field type, including its strict nested decoding.
+type presentConfigField[T any] struct {
+	value   T
 	present bool
 }
 
-func (r *trackRangeRestore) UnmarshalJSON(data []byte) error {
-	r.present = true
-	return json.Unmarshal(data, &r.enabled)
+func (f *presentConfigField[T]) UnmarshalJSON(data []byte) error {
+	f.present = true
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(&f.value)
 }
 
-func decodeControllerJSON(source io.Reader) (Config, error) {
-	var cfg Config
+type executionTuningPresence struct {
+	standbyPool, rangeRestore, tieredDemotion, balloonReclaim bool
+}
+
+// DecodedConfig retains JSON field presence until field validation, without
+// storing wire-only state in the runtime Config.
+type DecodedConfig struct {
+	Config          Config
+	executionTuning executionTuningPresence
+}
+
+// DecodeConfigJSON decodes the controller wire format without normalizing or
+// validating configuration fields. Call Normalize before using the result.
+func DecodeConfigJSON(data []byte) (DecodedConfig, error) {
+	if len(data) > maxControllerConfigBytes {
+		return DecodedConfig{}, errors.New("configuration must be at most 1 MiB")
+	}
+	return decodeControllerJSON(bytes.NewReader(data))
+}
+
+func decodeControllerJSON(source io.Reader) (DecodedConfig, error) {
+	var decoded DecodedConfig
 	fields := struct {
 		*Config
-		RangeRestore trackRangeRestore `json:"enableRangeUffdRestore"`
-	}{Config: &cfg}
+		StandbyPool    presentConfigField[*nodeagent.StandbyPoolConfig]    `json:"standbyPool"`
+		RangeRestore   presentConfigField[bool]                            `json:"enableRangeUffdRestore"`
+		TieredDemotion presentConfigField[*nodeagent.TieredDemoterConfig]  `json:"tieredDemotion"`
+		BalloonReclaim presentConfigField[*nodeagent.BalloonReclaimConfig] `json:"balloonReclaim"`
+	}{Config: &decoded.Config}
 	decoder := json.NewDecoder(source)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&fields); err != nil {
-		return cfg, err
+		return decoded, err
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
-		return cfg, errors.New("configuration must contain one JSON object")
+		return decoded, errors.New("configuration must contain one JSON object")
 	}
-	cfg.EnableRangeUFFDRestore = fields.RangeRestore.enabled
-	return cfg, cfg.validateExecutionTuning(fields.RangeRestore.present)
+	decoded.Config.StandbyPool = fields.StandbyPool.value
+	decoded.Config.EnableRangeUFFDRestore = fields.RangeRestore.value
+	decoded.Config.TieredDemotion = fields.TieredDemotion.value
+	decoded.Config.BalloonReclaim = fields.BalloonReclaim.value
+	decoded.executionTuning = executionTuningPresence{
+		standbyPool:    fields.StandbyPool.present,
+		rangeRestore:   fields.RangeRestore.present,
+		tieredDemotion: fields.TieredDemotion.present,
+		balloonReclaim: fields.BalloonReclaim.present,
+	}
+	return decoded, nil
 }
 
 func decodeConfig(source io.Reader) (Config, error) {
-	cfg, err := decodeControllerJSON(source)
+	decoded, err := decodeControllerJSON(source)
+	cfg := decoded.Config
 	if err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateExecutionTuning(decoded.executionTuning); err != nil {
 		return cfg, err
 	}
 	if cfg.ManagementBodyTimeoutSeconds, err = managementjson.NormalizeAllowanceSeconds(cfg.ManagementBodyTimeoutSeconds); err != nil {
@@ -91,17 +130,17 @@ func decodeConfig(source io.Reader) (Config, error) {
 	return cfg, validateSchedulingConfig(cfg)
 }
 
-func (cfg Config) validateExecutionTuning(rangeFieldPresent bool) error {
+func (cfg Config) validateExecutionTuning(present executionTuningPresence) error {
 	if len(cfg.Nodes) != 0 || cfg.NodeRegistry.enabled() {
 		var field string
 		switch {
-		case cfg.StandbyPool != nil:
+		case present.standbyPool || cfg.StandbyPool != nil:
 			field = "standbyPool"
-		case cfg.EnableRangeUFFDRestore || rangeFieldPresent:
+		case present.rangeRestore || cfg.EnableRangeUFFDRestore:
 			field = "enableRangeUffdRestore"
-		case cfg.TieredDemotion != nil:
+		case present.tieredDemotion || cfg.TieredDemotion != nil:
 			field = "tieredDemotion"
-		case cfg.BalloonReclaim != nil:
+		case present.balloonReclaim || cfg.BalloonReclaim != nil:
 			field = "balloonReclaim"
 		default:
 			return nil
@@ -310,6 +349,16 @@ func (cfg *Config) normalizeScopedPortCookie() error {
 // NormalizeConfigFields applies controller defaults and validates configuration
 // fields without reading referenced files or constructing runtime resources.
 func NormalizeConfigFields(cfg Config) (Config, error) {
+	return normalizeConfigFields(cfg, executionTuningPresence{})
+}
+
+// Normalize validates and applies defaults, including checks on explicitly
+// supplied execution-only fields that cannot be used on remote controllers.
+func (c DecodedConfig) Normalize() (Config, error) {
+	return normalizeConfigFields(c.Config, c.executionTuning)
+}
+
+func normalizeConfigFields(cfg Config, present executionTuningPresence) (Config, error) {
 	if err := cfg.validateSpawnConfig(); err != nil {
 		return cfg, err
 	}
@@ -354,7 +403,7 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 		return cfg, err
 	}
 	remote := len(cfg.Nodes) != 0 || cfg.NodeRegistry.enabled()
-	if err := cfg.validateExecutionTuning(false); err != nil {
+	if err := cfg.validateExecutionTuning(present); err != nil {
 		return cfg, err
 	}
 	if cfg.NodeFailover != nil && cfg.CheckpointStore == nil && (cfg.NodeFailover.Observer == nil || cfg.NodeFailover.Relocator == nil) {

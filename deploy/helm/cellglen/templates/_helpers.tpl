@@ -306,6 +306,7 @@ spec:
 {{- if not $c.enabled -}}
   {{- include "cellglen.retiredWorker" (dict "object" $c.extraConfig.worker "path" "controller.extraConfig.worker") -}}
   {{- include "cellglen.retiredTemplateBuild" (dict "object" $c.extraConfig.templateBuild "path" "controller.extraConfig.templateBuild") -}}
+  {{- include "cellglen.retiredBalloonReclaim" (dict "object" $c.extraConfig.balloonReclaim "path" "controller.extraConfig.balloonReclaim") -}}
 {{- end -}}
 {{- if not $n.enabled -}}
   {{- include "cellglen.retiredWorker" (dict "object" $n.extraConfig.worker "path" "nodeAgent.extraConfig.worker") -}}

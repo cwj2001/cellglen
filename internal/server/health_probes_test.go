@@ -151,6 +151,108 @@ func TestControllerShutdownSurfacesEmbeddedStandbyDrainError(t *testing.T) {
 	}
 }
 
+type startupTestService struct {
+	shutdownTestService
+	info nodeagent.NodeInfo
+	err  error
+}
+
+func (s startupTestService) Info(context.Context) (nodeagent.NodeInfo, error) { return s.info, s.err }
+func (startupTestService) ApplyPolicy(context.Context, nodeagent.NodePolicy) error {
+	return nil
+}
+
+func TestControllerStartupRollbackPreservesInitializationAndCloseFailures(t *testing.T) {
+	for _, installed := range []bool{false, true} {
+		name := "before_install"
+		if installed {
+			name = "after_install"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			cfg := Config{DataDir: dir, ClusterID: "startup-test", TemplateID: "base",
+				PortMin: 41000, PortMax: 41000, MaxInstances: 1, MaxSnapshots: 1,
+				Worker: worker.Config{CPUCount: 1, MemoryMB: 128, DiskSizeMB: 1}}
+			policy, err := openClusterPolicy(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nodeCloseErr := errors.New("sensitive native retirement details")
+			resourcesCloseErr := errors.New("sensitive resource release details")
+			var nodeCloses, resourceCloses int
+			s := &Server{
+				sandboxGateway: &sandboxGateway{cfg: cfg},
+				policy:         policy,
+				localResources: shutdownTestResources(func() error {
+					resourceCloses++
+					if nodeCloses != 1 {
+						t.Errorf("released physical resources after %d service closes, want 1", nodeCloses)
+					}
+					return resourcesCloseErr
+				}),
+			}
+			if err := s.configureLocalDirectory(t.Context()); err != nil {
+				_ = policy.Close()
+				t.Fatal(err)
+			}
+			node, err := policy.db.Node(t.Context(), "local")
+			if err != nil {
+				_ = policy.Close()
+				t.Fatal(err)
+			}
+			const incarnation = "boot-1"
+			service := startupTestService{
+				shutdownTestService: shutdownTestService{close: func() error {
+					nodeCloses++
+					return nodeCloseErr
+				}},
+				info: nodeagent.NodeInfo{
+					Owner:        core.ExecutionOwner{NodeID: node.ID, Incarnation: incarnation, Generation: 1},
+					RouteTag:     core.ExecutionRouteTag(node.ID, incarnation, cfg.ClusterID),
+					PoolIdentity: "pool", NativeHomeIdentity: "home", PortMin: node.PortMin, PortMax: node.PortMax,
+					Heartbeat: core.NodeHeartbeat{ID: node.ID, Incarnation: incarnation, TemplateID: node.TemplateID,
+						CPUCount: node.CPUCount, MemoryMB: node.MemoryMB, DiskSizeMB: node.DiskSizeMB},
+				},
+			}
+			startupErr := errors.New("start checkpoint GC: lease store unavailable")
+			if !installed {
+				service.err = errors.New("sensitive node probe details")
+			}
+			err = withStartupQueryTimeout(t.Context(), func(ctx context.Context) error {
+				return s.installStartupExecution(ctx, node.NodeConfig, node.Incarnation, service)
+			})
+			if installed {
+				if err != nil || nodeCloses != 0 {
+					_ = s.rollbackStartup(startupErr, nil)
+					t.Fatalf("installation failed or closed the service prematurely: %v; closes=%d", err, nodeCloses)
+				}
+				err = startupErr
+			} else if !errors.Is(err, nodeCloseErr) {
+				_ = s.rollbackStartup(startupErr, nil)
+				t.Fatalf("startup query lost the uninstalled service's close failure: %v", err)
+			}
+
+			err = s.rollbackStartup(err, nil)
+			if !errors.Is(err, nodeCloseErr) || !errors.Is(err, resourcesCloseErr) || installed && !errors.Is(err, startupErr) {
+				t.Fatalf("startup rollback lost an error cause: %v", err)
+			}
+			startupMessage := startupErr.Error()
+			if !installed {
+				startupMessage = "uninitialized node identity unavailable"
+			}
+			if got, want := err.Error(), startupMessage+"\ncontroller startup rollback did not complete cleanly"; got != want {
+				t.Fatalf("wrong startup diagnostic:\ngot  %q\nwant %q", got, want)
+			}
+			if nodeCloses != 1 || resourceCloses != 1 {
+				t.Fatalf("startup rollback: service closed %d times, physical resources closed %d times", nodeCloses, resourceCloses)
+			}
+		})
+	}
+}
+
 func TestHealthProbeRechecksReadinessAfterPing(t *testing.T) {
 	for _, tc := range []struct {
 		reason   string

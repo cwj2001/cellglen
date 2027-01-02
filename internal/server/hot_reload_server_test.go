@@ -88,6 +88,7 @@ func TestEmbeddedExecutionTuningConfig(t *testing.T) {
 		{"standby bounds", `"standbyPool":{"enabled":true,"maxTotalStandbys":0}`, "standbyPool.maxTotalStandbys"},
 		{"standby totals", `"standbyPool":{"enabled":true,"maxTotalStandbys":1,"maxMemoryBytes":1,"idleTTLSeconds":1,"templates":[{"templateId":"test","targetCount":2}]}`, "total targetCount"},
 		{"standby typo", `"standbyPool":{"enabled":true,"maxTotalStandby":1}`, "unknown field"},
+		{"standby template typo", `"standbyPool":{"templates":[{"targetCounts":1}]}`, "unknown field"},
 		{"range type", `"enableRangeUffdRestore":"true"`, "cannot unmarshal"},
 		{"demotion threshold", `"tieredDemotion":{"tier1HighRAMPercent":101}`, "tieredDemotion"},
 		{"demotion duration", `"tieredDemotion":{"sweepInterval":"-1s"}`, "tieredDemotion"},
@@ -101,6 +102,14 @@ func TestEmbeddedExecutionTuningConfig(t *testing.T) {
 				t.Fatalf("invalid JSON accepted or wrong error: %v", err)
 			}
 		})
+	}
+
+	for _, value := range []string{"false", "null"} {
+		local, err := DecodeConfig(withFields(`"nodes":[],"nodeRegistry":{"enabled":false},
+			"standbyPool":null,"tieredDemotion":null,"balloonReclaim":null,"enableRangeUffdRestore":` + value))
+		if err != nil || local.StandbyPool != nil || local.TieredDemotion != nil || local.BalloonReclaim != nil || local.EnableRangeUFFDRestore {
+			t.Fatalf("local explicit defaults should decode as omitted: %v", err)
+		}
 	}
 
 	cfg.BalloonReclaim = &nodeagent.BalloonReclaimConfig{PressureLowWatermark: 0.9}
@@ -125,26 +134,45 @@ func TestRemoteControllersRejectEmbeddedExecutionTuning(t *testing.T) {
 				t.Fatalf("remote baseline: %v", err)
 			}
 			writeReloadConfig(t, path, base)
+			if _, err := Load(path); err != nil {
+				t.Fatalf("remote config without embedded fields: %v", err)
+			}
 			hot, err := NewServerHotReloader(path, &base)
 			if err != nil {
 				t.Fatal(err)
 			}
+			app := &Server{sandboxGateway: &sandboxGateway{cfg: base}}
 			base.APIKeySHA256 = fmtHash("new")
 			data, err := json.Marshal(base)
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, zero := range []string{"false", "null"} {
-				raw := append([]byte(`{"enableRangeUffdRestore":`+zero+`,`), data[1:]...)
-				if _, err := DecodeConfig(raw); err == nil || !strings.Contains(err.Error(), "configure enableRangeUffdRestore on each remote execution node") {
-					t.Fatalf("explicit %s in remote JSON: %v", zero, err)
-				}
-				if err := os.WriteFile(path, raw, 0600); err != nil {
-					t.Fatal(err)
-				}
-				if err := hot.Reload(); err == nil || hot.Keys.Authorize("new") || !hot.Keys.Authorize("old") {
-					t.Fatalf("explicit %s during remote reload changed credentials: %v", zero, err)
-				}
+			for _, tc := range []struct{ field, value string }{
+				{"standbyPool", "null"},
+				{"enableRangeUffdRestore", "false"},
+				{"enableRangeUffdRestore", "null"},
+				{"tieredDemotion", "null"},
+				{"balloonReclaim", "null"},
+			} {
+				t.Run(tc.field+"="+tc.value, func(t *testing.T) {
+					raw := append([]byte(`{"`+tc.field+`":`+tc.value+`,`), data[1:]...)
+					want := "configure " + tc.field + " on each remote execution node"
+					if _, err := DecodeConfig(raw); err == nil || err.Error() != want {
+						t.Fatalf("DecodeConfig: got %v, want %q", err, want)
+					}
+					if err := os.WriteFile(path, raw, 0600); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := Load(path); err == nil || err.Error() != want {
+						t.Fatalf("Load: got %v, want %q", err, want)
+					}
+					if err := app.ReloadLocalConfig(); err == nil || err.Error() != "invalid controller reload configuration" {
+						t.Fatalf("SIGHUP: got %v, want invalid controller reload configuration", err)
+					}
+					if hot.Keys.Authorize("new") || !hot.Keys.Authorize("old") {
+						t.Fatal("rejected SIGHUP changed credentials")
+					}
+				})
 			}
 			for _, field := range []struct {
 				name string
@@ -476,7 +504,7 @@ func TestControllerReloadEmbeddedExecutionTuning(t *testing.T) {
 			}
 		}
 	}
-	cfg.EnableRangeUFFDRestore = true // Startup-only and must not block the live settings.
+	cfg.EnableRangeUFFDRestore = true                // Startup-only and must not block the live settings.
 	cfg.StandbyPool = &nodeagent.StandbyPoolConfig{} // An inactive pool can still be omitted or disabled.
 	cfg.TieredDemotion = &nodeagent.TieredDemoterConfig{SweepInterval: time.Hour}
 	cfg.BalloonReclaim = &nodeagent.BalloonReclaimConfig{StatsPollingIntervalS: 3, SweepIntervalSeconds: 60}

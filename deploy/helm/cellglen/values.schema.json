@@ -1316,22 +1316,22 @@
             "tieredDemotion": {
               "type": ["object", "null"], "additionalProperties": false,
               "properties": {
-                "sweepInterval": { "$ref": "#/definitions/nonNegative" },
+                "sweepInterval": { "$ref": "#/definitions/duration" },
                 "tier1HighRAMPercent": { "$ref": "#/definitions/percent" },
                 "tier1LowRAMPercent": { "$ref": "#/definitions/percent" },
                 "tier1HighSlotPercent": { "$ref": "#/definitions/percent" },
                 "tier1LowSlotPercent": { "$ref": "#/definitions/percent" },
-                "tier1MaxIdleDuration": { "$ref": "#/definitions/nonNegative" },
+                "tier1MaxIdleDuration": { "$ref": "#/definitions/duration" },
                 "tier2HighCachePercent": { "$ref": "#/definitions/percent" },
                 "tier2LowCachePercent": { "$ref": "#/definitions/percent" },
-                "tier2MaxIdleDuration": { "$ref": "#/definitions/nonNegative" },
+                "tier2MaxIdleDuration": { "$ref": "#/definitions/duration" },
                 "emergencyRAMPercent": { "$ref": "#/definitions/percent" },
                 "emergencySlotPercent": { "$ref": "#/definitions/percent" },
                 "emergencyCachePercent": { "$ref": "#/definitions/percent" },
-                "minIdleBeforeDemote": { "$ref": "#/definitions/nonNegative" },
+                "minIdleBeforeDemote": { "$ref": "#/definitions/duration" },
                 "maxConcurrentDemotions": { "$ref": "#/definitions/nonNegative" },
-                "failureCooldown": { "$ref": "#/definitions/nonNegative" },
-                "demotionTimeout": { "$ref": "#/definitions/nonNegative" }
+                "failureCooldown": { "$ref": "#/definitions/duration" },
+                "demotionTimeout": { "$ref": "#/definitions/duration" }
               }
             },
             "balloonReclaim": {
@@ -1340,15 +1340,15 @@
                 "minGuestHeadroomMiB": { "$ref": "#/definitions/nonNegative" },
                 "maxReclaimRatio": { "type": "number", "minimum": 0, "exclusiveMaximum": 1 },
                 "minStepMiB": { "$ref": "#/definitions/nonNegative" },
-                "idleDwellTime": { "$ref": "#/definitions/nonNegative" },
-                "cooldown": { "$ref": "#/definitions/nonNegative" },
+                "idleDwellTime": { "$ref": "#/definitions/duration" },
+                "cooldown": { "$ref": "#/definitions/duration" },
                 "pressureHighWatermark": { "type": "number", "minimum": 0, "exclusiveMaximum": 1 },
                 "pressureLowWatermark": { "type": "number", "minimum": 0, "exclusiveMaximum": 1 },
                 "statsPollingIntervalS": { "$ref": "#/definitions/nonNegative" },
                 "enableFreePageReporting": { "type": "boolean", "description": "Retired; the chart accepts only false during upgrade." },
                 "sweepIntervalSeconds": { "type": "integer", "minimum": 0, "maximum": 9223372036 },
                 "maxConcurrency": { "$ref": "#/definitions/nonNegative" },
-                "perVMTimeout": { "$ref": "#/definitions/nonNegative" }
+                "perVMTimeout": { "$ref": "#/definitions/duration" }
               }
             },
             "standbyPool": {

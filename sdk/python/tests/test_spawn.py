@@ -132,6 +132,7 @@ def test_spawn_set_timeout(invoke):
 def test_spawn_redirect_cannot_replay_the_capability(invoke, location, status):
     def handler(req):
         assert req.url.path == _CHILD_PATH
+        assert req.headers[_SPAWN_HEADER] == _TOKEN and "Authorization" not in req.headers
         return httpx.Response(status, headers={"Location": location})
 
     with pytest.raises(HTTPError) as exc:
@@ -149,6 +150,61 @@ def test_spawn_transport_rejects_data_requests_and_auth_header_overrides(invoke,
                lambda cg: cg._http.request("GET", _CHILD_PATH, **options))
 
 
+@pytest.fixture(params=[HTTP, AsyncHTTP], ids=["sync", "async"])
+def request_with_spawn_token(request):
+    def call(handler, method, path, **options):
+        http = request.param(API + "/", spawn_token=_TOKEN, transport=httpx.MockTransport(handler))
+        if request.param is HTTP:
+            with http.client:
+                return http.request(method, path, **options)
+
+        async def run():
+            async with http.client:
+                return await http.request(method, path, **options)
+
+        return asyncio.run(run())
+
+    return call
+
+
+@pytest.mark.parametrize("prefix", ["", "/v2"])
+@pytest.mark.parametrize("method,suffix", [
+    ("GET", ""), ("POST", ""), ("GET", "/child"), ("DELETE", "/child"),
+    ("POST", "/child/timeout"), ("GET", "/a%2Fb%3Fx"),
+])
+def test_spawn_transport_allows_child_management_routes(request_with_spawn_token, prefix, method, suffix):
+    path = f"{prefix}/sandboxes{suffix}"
+
+    def handler(req):
+        assert (req.method, req.url.raw_path) == (method, f"{path}?filter=a%2Fb".encode())
+        assert req.headers[_SPAWN_HEADER] == _TOKEN
+        assert "Authorization" not in req.headers and "X-API-KEY" not in req.headers
+        return httpx.Response(204)
+
+    assert request_with_spawn_token(handler, method, path, params={"filter": "a/b"}).status_code == 204
+
+
+@pytest.mark.parametrize("method,path", [
+    ("HEAD", "/v2/sandboxes"), ("DELETE", "/sandboxes"), ("POST", "/v2/sandboxes/child"),
+    ("PUT", "/sandboxes/child"), ("GET", "/sandboxes/child/timeout"),
+    ("DELETE", "/v2/sandboxes/child/timeout"), ("POST", "/v2/sandboxes/batch"),
+    ("GET", "/sandboxes/metrics"), ("GET", "/sandboxes/m%65trics"),
+    ("GET", "/sandboxes/child/metrics"), ("POST", "/v2/sandboxes/child/connect"),
+    ("POST", "/v2/sandboxes/child/spawn-capability"), ("GET", "/secrets"), ("GET", "/v1/sandboxes"),
+    ("GET", "/v2/sandboxes/"), ("GET", "/v2//sandboxes"), ("GET", "/v2/sandboxes//child"),
+    ("GET", "v2/sandboxes"), ("GET", "//v2/sandboxes"), ("GET", "https://elsewhere.test/v2/sandboxes"),
+    ("GET", "/v2/sandboxes/."), ("GET", "/v2/sandboxes/.."), ("POST", "/sandboxes/../timeout"),
+    ("GET", "/v2/sandboxes/.%2e"), ("GET", "/v2/sandboxes/%2E"), ("GET", "/v2/sandboxes/..%2Fchild"),
+    ("GET", "/v2/sandboxes/%"), ("GET", "/v2/sandboxes/%zz"), ("GET", "/v2/sandboxes/%FF"),
+    ("GET", "/v2/sandboxes/%00"), ("GET", "/v2/sandboxes/child%5Cother"),
+    ("GET", "/v2/sandboxes\\child"), ("GET", "/v2/sandboxes/child\n"),
+    ("GET", "/v2/sandboxes?state=running"), ("GET", "/v2/sandboxes/child#fragment"),
+])
+def test_spawn_transport_rejects_disallowed_or_ambiguous_routes(request_with_spawn_token, method, path):
+    with pytest.raises(ValueError, match="method and path"):
+        request_with_spawn_token(lambda _: pytest.fail("forbidden route reached the transport"), method, path)
+
+
 @pytest.mark.parametrize("http_type", [HTTP, AsyncHTTP])
 @pytest.mark.parametrize("options", [{}, {"api_key": "admin", "spawn_token": _TOKEN},
                                       {"spawn_token": ""}, {"spawn_token": _TOKEN, "data_url": DATA}])
@@ -158,8 +214,9 @@ def test_http_auth_mode_cannot_be_missing_mixed_or_bound_to_data(http_type, opti
 
 
 @pytest.mark.parametrize("client_type", [SpawnClient, AsyncSpawnClient])
-@pytest.mark.parametrize("url", ["https://user:password@api.example.test", "/relative",
-                                 "https://api.example.test?redirect=other", "https://api.example.test#fragment"])
+@pytest.mark.parametrize("url", [f"{API}/proxy", f"{API}/proxy/..", f"{API}?", f"{API}#",
+                                 f"{API}?redirect=other", f"{API}#fragment",
+                                 "https://user:password@api.example.test", "/relative"])
 def test_spawn_rejects_invalid_controller_origins(client_type, url):
     with pytest.raises(ValueError, match="controller HTTP") as exc:
         client_type(url, _TOKEN)

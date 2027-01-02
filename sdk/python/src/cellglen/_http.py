@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 import time
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Iterator
+from urllib.parse import unquote
 
 import httpx
 
@@ -116,6 +118,9 @@ def _http_error(response: httpx.Response) -> HTTPError:
     )
 
 
+_FORK_SPAWN_ERRORS = ("spawn_failed", "cancelled", "rewind_volumes_attached", "identity_mismatch")
+
+
 def _fork_survivors(error: HTTPError, sandbox_id: str, step: str, count: int,
                     source_access_token: str | None) -> list[str] | None:
     body = error.body
@@ -124,35 +129,54 @@ def _fork_survivors(error: HTTPError, sandbox_id: str, step: str, count: int,
     branches = body.get("branches")
     created, failed = body.get("created"), body.get("failed")
     if (body.get("step", "") not in ("", step) or not isinstance(body.get("artifactRef", ""), str)
-            or type(created) is not int or created <= 0 or type(failed) is not int or failed < 0
+            or type(created) is not int or created <= 0 or type(failed) is not int or failed <= 0
             or not isinstance(branches, list) or len(branches) != count):
         return None
     survivors: dict[str, None] = {}
+    indexes: set[int] = set()
+    failed_spawns = 0
+    rollback_failed = False
     for branch in branches:
-        if not isinstance(branch, dict) or type(branch.get("branch")) is not int:
+        if not isinstance(branch, dict):
             return None
+        index = branch.get("branch")
+        if type(index) is not int or not 0 <= index < count or index in indexes:
+            return None
+        indexes.add(index)
         rolled_back = branch.get("rolledBack", False)
         child, token = branch.get("sandboxID", ""), branch.get("accessToken", "")
+        outcome = branch.get("error", "")
         if (type(rolled_back) is not bool or not isinstance(child, str) or not isinstance(token, str)
-                or not isinstance(branch.get("error", ""), str)):
+                or not isinstance(outcome, str)):
             return None
-        if rolled_back or not child:
-            # The public proxy scrubs credentials from successfully rolled-back branches.
-            if child or token:
+        if rolled_back:
+            if child or token or outcome:
                 return None
             continue
-        if (child == sandbox_id or child in survivors or any(char.isspace() for char in child)
-                or (source_access_token and token == source_access_token)):
+        if not child:
+            if token or outcome not in _FORK_SPAWN_ERRORS:
+                return None
+            # The server counts failed and skipped spawns, not failed rollbacks.
+            failed_spawns += 1
+            continue
+        if (outcome not in ("", "rollback_failed") or child == sandbox_id or child in survivors
+                or any(char.isspace() for char in child) or (source_access_token and token == source_access_token)):
             return None
         survivors[child] = None
-    return list(survivors) if len(survivors) == created else None
+        rollback_failed |= outcome == "rollback_failed"
+    if rollback_failed and len(survivors) == created and failed_spawns == failed:
+        return list(survivors)
+    return None
 
 
 @contextmanager
-def fork_step_errors(sandbox_id: str, step: str, count: int, source_access_token: str | None) -> Iterator[None]:
+def fork_step_errors(sandbox_id: str, step: str, count: int, source_access_token: str | None, *,
+                     rollback_on_error: bool | None) -> Iterator[None]:
     try:
         yield
     except HTTPError as error:
+        if rollback_on_error is not True:
+            raise
         survivors = _fork_survivors(error, sandbox_id, step, count, source_access_token)
         if survivors is None:
             raise
@@ -214,6 +238,32 @@ def _transport_error(exc: httpx.RequestError, deadline: float | None) -> Excepti
 
 _SPAWN_HEADER = "X-CellGlen-Spawn-Token"
 _AUTH_HEADERS = frozenset(("x-api-key", "authorization", _SPAWN_HEADER.lower()))
+_SPAWN_ROUTE = re.compile(r"(/(?:v2/)?sandboxes)(?:/((?:[a-zA-Z0-9._~-]|%[a-fA-F0-9]{2})+)(/timeout)?)?")
+_AMBIGUOUS_SPAWN_ID = re.compile(r"[\x00-\x1f\x7f\\]|(?:^|/)\.{1,2}(?:/|$)")
+
+
+def _spawn_route_allowed(method: str, path: str) -> bool:
+    # Match the raw path before HTTPX can normalize it. Decode only to check
+    # for ambiguous identifiers and reserved names, and send the original path.
+    match = _SPAWN_ROUTE.fullmatch(path)
+    if match is None:
+        return False
+    collection, sandbox_id, timeout = match.groups()
+    method = method.upper()
+    if sandbox_id is None:
+        return method in ("GET", "POST")
+    try:
+        sandbox_id = unquote(sandbox_id, errors="strict")
+    except UnicodeDecodeError:
+        return False
+    if _AMBIGUOUS_SPAWN_ID.search(sandbox_id):
+        return False
+    if timeout:
+        return method == "POST"
+    if method == "GET":
+        # The unversioned batch metrics route takes precedence over {id}.
+        return collection != "/sandboxes" or sandbox_id != "metrics"
+    return method == "DELETE"
 
 
 class _HTTPBase:
@@ -230,22 +280,26 @@ class _HTTPBase:
             if not spawn_token or data_url is not None:
                 raise ValueError("Spawn authentication requires a nonempty token and no data URL")
             url = httpx.URL(self.base_url)
-            if (url.scheme not in ("http", "https") or not url.host
-                    or url.username or url.password or url.query or url.fragment):
-                raise ValueError("Spawn authentication requires a controller HTTP(S) URL without credentials, query or fragment")
+            # A path prefix would change the actual route covered by the allowlist.
+            authority = self.base_url.partition("://")[2]
+            if (url.scheme not in ("http", "https") or not url.host or url.username or url.password
+                    or any(char in authority for char in "@/?#")):
+                raise ValueError("Spawn authentication requires a controller HTTP(S) origin without credentials")
             self._auth_headers = {_SPAWN_HEADER: spawn_token}
         else:
             raise ValueError("Specify exactly one of api_key or spawn_token")
         self.max_retries = max_retries
         self.max_retry_delay = max_retry_delay
 
-    def _target(self, path: str, data: bool, headers: dict[str, str] | None,
+    def _target(self, method: str, path: str, data: bool, headers: dict[str, str] | None,
                 options: dict[str, Any]) -> tuple[str, dict[str, str]]:
         if headers and any(name.lower() in _AUTH_HEADERS for name in headers):
             raise ValueError("Authentication headers are managed by the client")
         if self._delegated:
             if data:
                 raise ValueError("Spawn capabilities cannot authenticate data requests")
+            if not _spawn_route_allowed(method, path):
+                raise ValueError("Spawn capabilities cannot authenticate this method and path")
             options["follow_redirects"] = False
             options["auth"] = None
         if data:
@@ -287,7 +341,7 @@ class HTTP(_HTTPBase):
     def stream(self, method: str, path: str, *, data: bool = False, retry: bool = False,
                accept_redirects: bool = False, headers: dict[str, str] | None = None,
                deadline: float | None = None, buffered: bool = False, **kwargs: Any):
-        url, headers = self._target(path, data, headers, kwargs)
+        url, headers = self._target(method, path, data, headers, kwargs)
         # Keep the successful response open, but never retry once handed to the caller.
         with ExitStack() as stack:
             attempt = 0
@@ -333,7 +387,7 @@ class AsyncHTTP(_HTTPBase):
     async def stream(self, method: str, path: str, *, data: bool = False, retry: bool = False,
                      accept_redirects: bool = False, headers: dict[str, str] | None = None,
                      deadline: float | None = None, buffered: bool = False, **kwargs: Any):
-        url, headers = self._target(path, data, headers, kwargs)
+        url, headers = self._target(method, path, data, headers, kwargs)
         async with AsyncExitStack() as stack:
             attempt = 0
             while True:

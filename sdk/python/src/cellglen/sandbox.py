@@ -86,7 +86,7 @@ def fork_step(http: HTTP, sandbox_id: str, step: str, *, count: int, concurrency
     path = f"/v2/sandboxes/{segment(sandbox_id)}/checkpoints/step/fork"
     body = present(step=step, count=count, concurrency=concurrency,
                    rollbackOnError=rollback_on_error, deterministic=deterministic)
-    with fork_step_errors(sandbox_id, step, count, source_access_token):
+    with fork_step_errors(sandbox_id, step, count, source_access_token, rollback_on_error=rollback_on_error):
         response = http.request("POST", path, json=body, **present(timeout=timeout))
     return ForkStepResult.from_dict(json_body(response))
 
@@ -97,7 +97,7 @@ async def async_fork_step(http: AsyncHTTP, sandbox_id: str, step: str, *, count:
     path = f"/v2/sandboxes/{segment(sandbox_id)}/checkpoints/step/fork"
     body = present(step=step, count=count, concurrency=concurrency,
                    rollbackOnError=rollback_on_error, deterministic=deterministic)
-    with fork_step_errors(sandbox_id, step, count, source_access_token):
+    with fork_step_errors(sandbox_id, step, count, source_access_token, rollback_on_error=rollback_on_error):
         response = await http.request("POST", path, json=body, **present(timeout=timeout))
     return ForkStepResult.from_dict(json_body(response))
 

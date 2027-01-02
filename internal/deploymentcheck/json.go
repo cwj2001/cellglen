@@ -17,48 +17,52 @@ import (
 
 var errInvalidConfig = errors.New("invalid configuration input")
 
-// loadConfig reads only the explicitly supplied regular file. Configured paths
-// are data: neither decoding nor structural validation follows them.
-func loadConfig(path string, maxBytes int64, target any) error {
-	value := reflect.ValueOf(target)
-	if !value.IsValid() || value.Kind() != reflect.Pointer || value.IsNil() || maxBytes <= 0 || maxBytes == 1<<63-1 {
-		return errInvalidConfig
-	}
-	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+func loadConfig[T any](path string, maxBytes int64, target *T) error {
+	data, err := readConfigJSON(path, maxBytes, reflect.TypeFor[T]())
 	if err != nil {
-		return errInvalidConfig
-	}
-	defer file.Close()
-	var stat unix.Stat_t
-	if unix.Fstat(int(file.Fd()), &stat) != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Size > maxBytes {
-		return errInvalidConfig
-	}
-	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
-	if err != nil || int64(len(data)) > maxBytes || !utf8.Valid(data) {
-		return errInvalidConfig
-	}
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return errInvalidConfig
-	}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber()
-	shape := configJSONShape{fields: make(map[reflect.Type]map[string]reflect.Type)}
-	if shape.checkValue(decoder, value.Type().Elem(), 0) != nil {
-		return errInvalidConfig
-	}
-	if _, err := decoder.Token(); err != io.EOF {
-		return errInvalidConfig
+		return err
 	}
 	// Decode into the owning type last, preserving its custom JSON/text decoding
 	// and numeric range rules rather than maintaining a parallel value schema.
-	decoder = json.NewDecoder(bytes.NewReader(data))
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(target) != nil {
 		return errInvalidConfig
 	}
 	return nil
+}
+
+// readConfigJSON reads only the explicitly supplied regular file. Configured
+// paths are data: structural validation does not follow them.
+func readConfigJSON(path string, maxBytes int64, declared reflect.Type) ([]byte, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, errInvalidConfig
+	}
+	defer file.Close()
+	var stat unix.Stat_t
+	if unix.Fstat(int(file.Fd()), &stat) != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Size > maxBytes {
+		return nil, errInvalidConfig
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	if err != nil || int64(len(data)) > maxBytes || !utf8.Valid(data) {
+		return nil, errInvalidConfig
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, errInvalidConfig
+	}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	shape := configJSONShape{fields: make(map[reflect.Type]map[string]reflect.Type)}
+	if shape.checkValue(decoder, declared, 0) != nil {
+		return nil, errInvalidConfig
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, errInvalidConfig
+	}
+	return data, nil
 }
 
 var (
