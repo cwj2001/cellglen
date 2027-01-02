@@ -1,0 +1,19 @@
+internal/templatebuild/remote.go
+  s_5cd3e6a08be56a::t_3564b23e2c6cc0 299-302,333,341,362,378,383,387-389,395,403,408-433
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "149ae4d8ca5d06b9533847fe271e2e5146f40a5e",
+  "prompts": {},
+  "sessions": {
+    "s_5cd3e6a08be56a": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2d643-4895-7627-9d64-2ab05c09291e",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
