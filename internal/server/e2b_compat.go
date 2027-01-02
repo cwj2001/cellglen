@@ -690,7 +690,7 @@ func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
 		if entry.degradedOnly && !v3 {
 			continue
 		}
-		buildID := entry.ManifestSHA256
+		buildID := entry.staticBuildID()
 		names := aliases[entry.TemplateID]
 		if len(names) == 0 {
 			names = []string{entry.TemplateID}
@@ -699,12 +699,10 @@ func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
 		}
 		created, updated := now, now
 		build := builds[entry.TemplateID]
-		if build != nil && build.ManifestSHA256 == entry.ManifestSHA256 {
+		managed := entry.matchesBuild(build)
+		if managed {
 			buildID = build.BuildID
 			created, updated = build.CreatedAt, build.UpdatedAt
-		}
-		if buildID == "" {
-			buildID = entry.TemplateID
 		}
 		row := map[string]any{
 			"templateID":    entry.TemplateID,
@@ -726,7 +724,6 @@ func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
 			"envdVersion":   "0.10.0+cellglen.native1",
 		}
 		if v3 {
-			managed := entry.matchesBuild(build)
 			row["managed"] = managed
 			if managed {
 				addTemplateSummary(row, build.Spec)

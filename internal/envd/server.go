@@ -671,10 +671,23 @@ func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid entropy seed")
 		return
 	}
+	// A prior failed rollback must be verified before even an automatic
+	// initialization can adopt the current limits.
+	if err := s.cgroups.restoreWorkloadPIDLimits(); err != nil {
+		wipeBytes(seed)
+		writeJSONError(w, http.StatusInternalServerError, "failed restoring workload PID limits")
+		return
+	}
+	failInit := func(message string) {
+		if err := s.cgroups.restoreWorkloadPIDLimits(); err != nil {
+			message += "; failed restoring workload PID limits"
+		}
+		writeJSONError(w, http.StatusInternalServerError, message)
+	}
 	if workloadPidsMax != 0 {
 		if err := s.cgroups.applyWorkloadPIDLimit(workloadPidsMax); err != nil {
 			wipeBytes(seed)
-			writeJSONError(w, http.StatusInternalServerError, "failed applying workload PID limit")
+			failInit("failed applying workload PID limit")
 			return
 		}
 	}
@@ -682,14 +695,14 @@ func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
 		err := s.injectEntropy(seed)
 		wipeBytes(seed)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "failed injecting guest entropy")
+			failInit("failed injecting guest entropy")
 			return
 		}
 	}
 
 	if req.GuestNetwork != nil {
 		if err := s.applyGuestNetwork(r.Context(), req.GuestNetwork); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "failed applying guest network")
+			failInit("failed applying guest network")
 			return
 		}
 	}
@@ -718,7 +731,7 @@ func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
 
 	if len(brokerCAPEM) > 0 {
 		if err := s.installBrokerCA(brokerCAPEM, req.BrokerEnvVars); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "failed installing broker CA")
+			failInit("failed installing broker CA")
 			return
 		}
 	}
@@ -727,6 +740,7 @@ func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
 		s.tokens.Set([]byte(*req.AccessToken))
 	}
 
+	s.cgroups.commitWorkloadPIDLimits()
 	s.initialized.Store(true)
 
 	w.Header().Set("X-Envd-Version", s.cfg.Version)

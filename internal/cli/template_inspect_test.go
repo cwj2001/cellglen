@@ -76,6 +76,31 @@ func TestTemplateInspectOutput(t *testing.T) {
 	}
 }
 
+func TestTemplateInspectPinnedImageAndCommands(t *testing.T) {
+	image := "ubuntu@sha256:" + strings.Repeat("a", 64)
+	alias := "tpl-" + strings.Repeat("b", 64)
+	const start = "serve < input > output 2>&1 &"
+	const ready = "cat < output | grep ready && test -s output"
+	h := newOpsHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"templateID": "app", "baseImage": image, "aliases": []string{alias, "bad/alias", "bad\x1b[2J"},
+			"startCmd": start, "readyCmd": ready,
+		})
+	})
+	var out, diag bytes.Buffer
+	if code := Run(t.Context(), []string{"--config", h.config, "template", "inspect", "app"}, nil, &out, &diag); code != 0 {
+		t.Fatalf("inspect exit=%d: %s", code, diag.String())
+	}
+	for _, value := range []string{image, alias, start, ready} {
+		if !strings.Contains(out.String(), value) {
+			t.Errorf("missing %q in %q", value, out.String())
+		}
+	}
+	if strings.Contains(out.String(), "bad") {
+		t.Errorf("displayed an invalid alias: %q", out.String())
+	}
+}
+
 func TestTemplateInspectEscapesAndBoundsTableButKeepsFullJSONRecipe(t *testing.T) {
 	const id = "test-template"
 	const firstLines = "FROM scratch\n\tRUN echo café\x1b[2J\r\x00\u009b\u202e\n"

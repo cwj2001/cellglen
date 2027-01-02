@@ -202,7 +202,8 @@ func (m *Manager) StartBuild(ctx context.Context, spec BuildSpec) (BuildRecord, 
 		m.jobs.Done()
 		return BuildRecord{}, err
 	}
-	logs := &buildLogs{templateID: spec.TemplateID, buildID: rec.BuildID, active: true}
+	execution := cloneBuildSpec(spec)
+	logs := &buildLogs{templateID: spec.TemplateID, buildID: rec.BuildID, active: true, redact: newBuildArgRedactor(execution.BuildArgs)}
 	m.mu.Lock()
 	if old := m.logs[spec.TemplateID]; old != nil && !old.active {
 		m.removeCompletedLogLocked(old)
@@ -210,7 +211,7 @@ func (m *Manager) StartBuild(ctx context.Context, spec BuildSpec) (BuildRecord, 
 	m.logs[spec.TemplateID] = logs
 	m.pruneCompletedLogsLocked(m.cfg.Clock())
 	m.mu.Unlock()
-	go m.runBuild(rec, cloneBuildSpec(spec), logs)
+	go m.runBuild(rec, execution, logs)
 	return cloneRecord(rec), nil
 }
 
@@ -257,9 +258,10 @@ func (m *Manager) runBuild(rec BuildRecord, execution BuildSpec, logs *buildLogs
 
 	// Keep renewing through the optional final PUT. Once the terminal
 	// transition is visible, a peer can immediately read the last line.
-	errorLogged := err != nil && !templateLeaseLost(context.Cause(lease))
-	if errorLogged {
-		m.logBuild(logs, err.Error())
+	rec.Status = StatusReady
+	if err != nil && !templateLeaseLost(context.Cause(lease)) {
+		rec.Status, rec.Error = StatusError, logs.redact.replace(err.Error())
+		m.logRedactedBuild(logs, rec.Error)
 	}
 	var wroteFinal bool
 	if slotAcquired && !templateLeaseLost(context.Cause(lease)) {
@@ -276,7 +278,7 @@ func (m *Manager) runBuild(rec BuildRecord, execution BuildSpec, logs *buildLogs
 		}
 		return
 	}
-	m.finishBuild(rec, logs, err, errorLogged, hadStoredLogs)
+	m.finishBuild(rec, hadStoredLogs)
 }
 
 func templateLeaseLost(err error) bool {
@@ -322,10 +324,10 @@ func (m *Manager) build(ctx context.Context, rec *BuildRecord, execution BuildSp
 	}
 	id, spec := rec.BuildID, rec.Spec
 	req := BuildRequest{Spec: execution, BuildID: id}
-	logf := func(msg string) { m.logBuild(logs, msg) }
+	logRedacted := func(msg string) { m.logRedactedBuild(logs, msg) }
 	var manifest BundleManifest
 	if m.remote != nil {
-		manifest, err = m.remote.BuildAndPublish(ctx, req, logf)
+		manifest, err = m.remote.buildAndPublish(ctx, req, logs.redact, logRedacted)
 		if err != nil {
 			return fmt.Errorf("build and publish remote template: %w", err)
 		}
@@ -355,7 +357,13 @@ func (m *Manager) build(ctx context.Context, rec *BuildRecord, execution BuildSp
 
 		workspace := filepath.Join(m.cfg.WorkDir, managerWorkspacesDir, filepath.Base(staged))
 		req.OutDir = filepath.Join(workspace, "template")
-		artifact, buildErr := m.builder.Build(ctx, req, logf)
+		var artifact BuildArtifact
+		var buildErr error
+		if fc, ok := m.builder.(*FirecrackerBuilder); ok {
+			artifact, buildErr = fc.build(ctx, req, buildBaseHolder(spec.TemplateID, id), logs.redact, logRedacted)
+		} else {
+			artifact, buildErr = m.builder.Build(ctx, req, func(msg string) { m.logBuild(logs, msg) })
+		}
 		if buildErr != nil {
 			return fmt.Errorf("build template: %w", buildErr)
 		}
@@ -403,6 +411,9 @@ func (m *Manager) build(ctx context.Context, rec *BuildRecord, execution BuildSp
 		candidate.Status = StatusReady
 		nodes, failures, err := m.onReady(ctx, candidate)
 		rec.SyncedNodes, rec.SyncErrors = slices.Clone(nodes), maps.Clone(failures)
+		for node, msg := range rec.SyncErrors {
+			rec.SyncErrors[node] = logs.redact.replace(msg)
+		}
 		if err != nil {
 			return fmt.Errorf("sync template bundle: %w", err)
 		}
@@ -410,14 +421,7 @@ func (m *Manager) build(ctx context.Context, rec *BuildRecord, execution BuildSp
 	return ctx.Err()
 }
 
-func (m *Manager) finishBuild(rec BuildRecord, logs *buildLogs, err error, errorLogged, hadStoredLogs bool) {
-	rec.Status = StatusReady
-	if err != nil {
-		rec.Status, rec.Error = StatusError, err.Error()
-		if !errorLogged {
-			m.logBuild(logs, rec.Error)
-		}
-	}
+func (m *Manager) finishBuild(rec BuildRecord, hadStoredLogs bool) {
 	rec.FinishedAt = m.cfg.Clock().UTC()
 	rec.UpdatedAt = rec.FinishedAt
 	// A canceled or timed-out builder still owes a terminal transition.
@@ -490,31 +494,36 @@ func (m *Manager) GetBuild(ctx context.Context, templateID, buildID string, logs
 	if logsOffset < 0 {
 		return BuildRecord{}, fmt.Errorf("%w: log offset must be non-negative", ErrInvalidSpec)
 	}
-	rec, err := m.GetTemplate(ctx, templateID)
+	rec, err := m.getTemplate(ctx, templateID)
 	if err != nil {
 		return BuildRecord{}, err
 	}
 	if rec.BuildID != buildID {
 		return BuildRecord{}, ErrNotFound
 	}
-	return m.attachLogs(ctx, rec, logsOffset), nil
+	return SanitizeRecord(m.attachLogs(ctx, rec, logsOffset)), nil
 }
 
 func (m *Manager) GetLatestBuild(ctx context.Context, templateID string) (BuildRecord, error) {
-	rec, err := m.GetTemplate(ctx, templateID)
+	rec, err := m.getTemplate(ctx, templateID)
 	if err != nil {
 		return BuildRecord{}, err
 	}
-	return m.attachLogs(ctx, rec, 0), nil
+	return SanitizeRecord(m.attachLogs(ctx, rec, 0)), nil
 }
 
 // GetTemplate addresses canonical IDs only, including unfinished builds.
 func (m *Manager) GetTemplate(ctx context.Context, templateID string) (BuildRecord, error) {
+	rec, err := m.getTemplate(ctx, templateID)
+	return SanitizeRecord(rec), err
+}
+
+func (m *Manager) getTemplate(ctx context.Context, templateID string) (BuildRecord, error) {
 	rec, err := m.metadata.LookupTemplate(ctx, templateID)
 	if err == nil && rec.Spec.TemplateID != templateID {
 		return BuildRecord{}, ErrNotFound
 	}
-	return SanitizeRecord(rec), err
+	return rec, err
 }
 
 // ResolveAlias accepts either name. Only ErrNotFound permits a static fallback.

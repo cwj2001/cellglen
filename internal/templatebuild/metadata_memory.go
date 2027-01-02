@@ -59,9 +59,11 @@ func (m *memoryMetadata) UpdateTemplateBuild(_ context.Context, rec BuildRecord)
 	if current.UpdatedAt.After(rec.UpdatedAt) {
 		rec.UpdatedAt = current.UpdatedAt
 	}
-	// As in the SQL store, an update cannot replace the reserved recipe.
+	// Scrub update diagnostics while the incoming arguments are still
+	// available. The update cannot replace the reserved recipe.
+	rec = SanitizeRecord(rec)
 	rec.Spec = current.Spec
-	*current = SanitizeRecord(rec)
+	*current = rec
 	return nil
 }
 

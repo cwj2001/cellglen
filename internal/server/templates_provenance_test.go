@@ -2,15 +2,123 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 )
+
+type diagnosticBuilder struct {
+	logged chan struct{}
+	finish chan struct{}
+}
+
+func (b diagnosticBuilder) Build(ctx context.Context, req templatebuild.BuildRequest, logf func(string)) (templatebuild.BuildArtifact, error) {
+	value := req.Spec.BuildArgs["ACCESS_TOKEN"]
+	if value == "" {
+		close(b.logged)
+		return templatebuild.BuildArtifact{}, errors.New("missing execution input")
+	}
+	logf("preparing with " + value)
+	close(b.logged)
+	select {
+	case <-ctx.Done():
+		return templatebuild.BuildArtifact{}, ctx.Err()
+	case <-b.finish:
+		return templatebuild.BuildArtifact{}, errors.New("command failed with " + value)
+	}
+}
+
+func TestTemplateStatusRedactsBuildArguments(t *testing.T) {
+	builder := diagnosticBuilder{logged: make(chan struct{}), finish: make(chan struct{})}
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: builder}, 0)
+	const value = "diagnostic-canary"
+	build := f.request(f.public, "POST", "/v3/templates", `{"templateID":"app","image":"alpine","buildArgs":{"ACCESS_TOKEN":"`+value+`"}}`, nil, 202)
+	path := "/v3/templates/app/builds/" + build["buildID"].(string) + "/status"
+	select {
+	case <-builder.logged:
+	case <-time.After(5 * time.Second):
+		t.Fatal("builder did not log")
+	}
+	check := func(peer *controllerHTTPFixture, phase string) {
+		t.Helper()
+		resp, raw := doE2BReq(t, peer.server, peer.key, "GET", path, "")
+		if resp.StatusCode != 200 || bytes.Contains(raw, []byte(value)) || !bytes.Contains(raw, []byte(phase)) {
+			t.Fatalf("unsafe or missing %s diagnostics, status %d", phase, resp.StatusCode)
+		}
+	}
+	check(f, "preparing with")
+	close(builder.finish)
+	awaitOnlineTemplate(t, f, build, "error")
+	check(f, "command failed with")
+	check(readOnlyTemplatePeer(t, f), "command failed with")
+
+	// A legacy metadata reader may still supply values alongside diagnostics.
+	rec := templatebuild.BuildRecord{
+		Spec:    templatebuild.BuildSpec{TemplateID: "app", BuildArgs: map[string]string{"ACCESS_TOKEN": value}},
+		BuildID: build["buildID"].(string), Status: templatebuild.StatusError, Error: "legacy failure: " + value,
+		Logs: []string{value}, LogTimes: []time.Time{time.Now()}, SyncErrors: map[string]string{"node": value},
+	}
+	peer := readOnlyTemplatePeer(t, f)
+	peer.app.templateMetadata = templateCacheTestMetadata{records: []templatebuild.BuildRecord{rec}}
+	check(peer, "legacy failure")
+}
+
+func TestTemplateDetailPrefersReadyStaticGeneration(t *testing.T) {
+	f := newOnlineTemplateController(t, nil, 0)
+	router, nodes := capacityTestRouter(t, 3)
+	f.app.router = router
+	for i, n := range nodes {
+		entry := nodeagent.TemplateInfo{TemplateID: "test", Profile: router.defaultProfile, Managed: new(false), Ready: true}
+		switch i {
+		case 0:
+			entry.Profile.MemoryMB *= 2
+			entry.LoadError, entry.Ready = nodeagent.TemplateArtifactsInvalid, false
+		case 1:
+			entry.ManifestSHA256 = strings.Repeat("a", 64)
+			n.heartbeat.Accepting = false
+		case 2:
+			entry.ManifestSHA256 = strings.Repeat("b", 64)
+		}
+		n.info.TemplateCatalog = []nodeagent.TemplateInfo{entry}
+	}
+	got := f.request(f.public, "GET", "/v3/templates/test", "", nil, 200)
+	if got["managed"] != false || got["status"] != "ready" || got["readyNodes"] != float64(1) || got["manifestSHA256"] != strings.Repeat("b", 64) {
+		t.Fatalf("wrong static generation: %v", got)
+	}
+	for _, key := range []string{"hasBuildArgs", "hasDockerfile", "tags", "chromiumFlags"} {
+		if _, ok := got[key]; ok {
+			t.Errorf("static detail includes %s", key)
+		}
+	}
+	pinned := f.request(f.public, "GET", "/v3/templates/test/builds/"+strings.Repeat("a", 64), "", nil, 200)
+	if pinned["manifestSHA256"] != strings.Repeat("a", 64) || pinned["readyNodes"] != float64(0) {
+		t.Fatalf("ignored explicit build: %v", pinned)
+	}
+}
+
+func TestTemplateListCannotJoinUnpublishedBuild(t *testing.T) {
+	f := newOnlineTemplateController(t, nil, 0)
+	f.app.router, _ = capacityTestRouter(t, 1)
+	f.app.templateMetadata = templateCacheTestMetadata{records: []templatebuild.BuildRecord{{
+		Spec: templatebuild.BuildSpec{TemplateID: "test", Alias: "test"}, BuildID: "not-published", Status: templatebuild.StatusReady,
+	}}}
+	for _, route := range []string{"/v2/templates", "/v3/templates"} {
+		resp, raw := doE2BReq(t, f.server, f.key, "GET", route, "")
+		var rows []struct{ BuildID string }
+		if resp.StatusCode != 200 || json.Unmarshal(raw, &rows) != nil || len(rows) != 1 || rows[0].BuildID != "test" {
+			t.Fatalf("%s joined metadata without a publication: %s", route, raw)
+		}
+	}
+}
 
 func TestTemplateProvenance(t *testing.T) {
 	const recipe = "FROM alpine\nRUN echo built\n"
@@ -31,6 +139,9 @@ func TestTemplateProvenance(t *testing.T) {
 				got["startCmd"] != "start" || got["readyCmd"] != "ready" || got["withS3FS"] != true ||
 				!slices.Equal(got["aliases"].([]any), []any{"extra", "tools"}) || !slices.Equal(got["tags"].([]any), []any{"v1"}) {
 				t.Fatalf("%s returned wrong provenance: %v", route, got)
+			}
+			if _, ok := got["chromiumFlags"]; ok {
+				t.Fatalf("%s included empty chromiumFlags", route)
 			}
 			if _, ok := got["buildArgs"]; ok || strings.Contains(fmt.Sprint(got), "private-argument") {
 				t.Fatalf("%s exposed build arguments", route)

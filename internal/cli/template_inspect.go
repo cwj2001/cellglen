@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/fctemplate"
 )
 
 const templateInspectSynopsis = "cellglen template inspect ID [--show-dockerfile]"
@@ -83,8 +84,9 @@ func runTemplateInspect(ctx context.Context, args []string, getProfile func() (p
 }
 
 func renderTemplateInspect(out io.Writer, detail templateInspectResult) error {
+	validText := func(value string) bool { return safeRemoteText(value, nil, "", nil) }
 	text := func(value string) string {
-		if safeRemoteText(value, nil, "", nil) {
+		if validText(value) {
 			return value
 		}
 		return "-"
@@ -95,10 +97,19 @@ func renderTemplateInspect(out io.Writer, detail templateInspectResult) error {
 		}
 		return "-"
 	}
-	list := func(values []string) string {
+	// Commands are displayed, not evaluated. Keep shell syntax intact while
+	// excluding credentials, control sequences and extra terminal rows.
+	command := func(value string) string {
+		if len(value) > 2048 || strings.TrimSpace(value) == "" || remoteCredentialText.MatchString(value) ||
+			strings.ContainsFunc(value, func(r rune) bool { return !unicode.IsPrint(r) || r == unicode.ReplacementChar }) {
+			return "-"
+		}
+		return value
+	}
+	list := func(values []string, valid func(string) bool) string {
 		var b strings.Builder
 		for _, value := range values {
-			if !safeRemoteText(value, nil, "", nil) {
+			if !valid(value) {
 				continue
 			}
 			if b.Len() != 0 {
@@ -114,15 +125,20 @@ func renderTemplateInspect(out io.Writer, detail templateInspectResult) error {
 	} else {
 		buildID = text(detail.BuildID)
 	}
+	// The reference grammar excludes control characters and permits SHA-256 pins.
+	image := "-"
+	if fctemplate.ValidBaseImageRef(detail.BaseImage) {
+		image = orDash(detail.BaseImage)
+	}
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	fmt.Fprintf(tw, "Template ID:\t%s\nBuild ID:\t%s\nManaged:\t%t\nStatus:\t%s\n", detail.TemplateID, buildID, detail.Managed, text(detail.Status))
 	fmt.Fprintf(tw, "Manifest SHA-256:\t%s\nBundle SHA-256:\t%s\n", digest(detail.ManifestSHA256), digest(detail.BundleSHA256))
-	fmt.Fprintf(tw, "Base image:\t%s\nPreset:\t%s\n", text(detail.BaseImage), text(detail.Preset))
+	fmt.Fprintf(tw, "Base image:\t%s\nPreset:\t%s\n", image, text(detail.Preset))
 	fmt.Fprintf(tw, "Has Dockerfile:\t%t\nDockerfile SHA-256:\t%s\nHas build args:\t%t\n", detail.HasDockerfile, digest(detail.DockerfileSHA256), detail.HasBuildArgs)
-	fmt.Fprintf(tw, "With S3FS:\t%t\nStart command:\t%s\nReady command:\t%s\n", detail.WithS3FS, text(detail.StartCmd), text(detail.ReadyCmd))
-	fmt.Fprintf(tw, "Shared memory (MiB):\t%d\nChromium flags:\t%s\n", detail.ShmMiB, list(detail.ChromiumFlags))
+	fmt.Fprintf(tw, "With S3FS:\t%t\nStart command:\t%s\nReady command:\t%s\n", detail.WithS3FS, command(detail.StartCmd), command(detail.ReadyCmd))
+	fmt.Fprintf(tw, "Shared memory (MiB):\t%d\nChromium flags:\t%s\n", detail.ShmMiB, list(detail.ChromiumFlags, validText))
 	fmt.Fprintf(tw, "vCPUs:\t%d\nMemory (MiB):\t%d\nDisk (MiB):\t%d\nReady nodes:\t%d\n", detail.CPUCount, detail.MemoryMB, detail.DiskSizeMB, detail.ReadyNodes)
-	fmt.Fprintf(tw, "Tags:\t%s\nAliases:\t%s\n", list(detail.Tags), list(detail.Aliases))
+	fmt.Fprintf(tw, "Tags:\t%s\nAliases:\t%s\n", list(detail.Tags, validText), list(detail.Aliases, core.ValidStaticTemplateID))
 	if err := tw.Flush(); err != nil || detail.Dockerfile == "" {
 		return err
 	}

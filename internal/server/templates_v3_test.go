@@ -206,6 +206,9 @@ func TestOnlineTemplateBrowserPreset(t *testing.T) {
 		got["readyNodes"] != float64(0) || !slices.Equal(got["chromiumFlags"].([]any), []any{"--headless=new", "--lang=en-GB"}) {
 		t.Fatalf("browser provenance: %v", got)
 	}
+	if _, ok := got["tags"]; ok {
+		t.Fatal("empty tags should be omitted from detail")
+	}
 }
 
 func awaitOnlineTemplate(t *testing.T, f *controllerHTTPFixture, build map[string]any, want string) (string, map[string]any) {

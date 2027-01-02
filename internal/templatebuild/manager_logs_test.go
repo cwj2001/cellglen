@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -264,6 +265,79 @@ func TestManagerBuildLogsAcrossReplicas(t *testing.T) {
 		close(releaseRead)
 		synctest.Wait()
 		requireReplicaLogs(t, takeBuildLogResult(t, oldResult), StatusBuilding, 0, "first line", "second line")
+	})
+}
+
+func TestManagerRedactsLiveAndStoredBuildDiagnostics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const arg = "sample-argument-long"
+		prefix := strings.Repeat(".", maxBuildLogBytes-2)
+		finish := make(chan struct{})
+		cfg := lifecycleConfig(t, lifecycleBuilderFunc(func(ctx context.Context, req BuildRequest, logf func(string)) (BuildArtifact, error) {
+			if req.Spec.BuildArgs["OPTION"] != arg {
+				t.Error("execution did not receive the original argument")
+			}
+			logf("logs: " + arg)
+			logf(prefix + arg)
+			select {
+			case <-finish:
+				return BuildArtifact{}, errors.New("failed using " + arg)
+			case <-ctx.Done():
+				return BuildArtifact{}, ctx.Err()
+			}
+		}))
+		metadata := newBuildLogMetadata()
+		local, _ := newBuildLogManager(t, cfg, metadata, nil, nil)
+		replica, _ := newBuildLogManager(t, cfg, metadata, nil, nil)
+		spec := BuildSpec{TemplateID: "redacted", BaseImage: "alpine", BuildArgs: map[string]string{"OPTION": arg}}
+		rec, err := local.StartBuild(t.Context(), spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const safeLog = "logs: [REDACTED]"
+		const safeError = "build template: failed using [REDACTED]"
+		safeBoundary := prefix + "[R"
+		synctest.Wait()
+		requireReplicaLogs(t, lifecycleStatus(t, local, rec, 0), StatusBuilding, 0, safeLog, safeBoundary)
+		time.Sleep(buildLogFlushInterval)
+		synctest.Wait()
+		requireReplicaLogs(t, lifecycleStatus(t, replica, rec, 0), StatusBuilding, 0, safeLog, safeBoundary)
+		close(finish)
+		synctest.Wait()
+		got := lifecycleStatus(t, replica, rec, 0)
+		requireReplicaLogs(t, got, StatusError, 0, safeLog, safeBoundary, safeError)
+		stored, err := metadata.LookupTemplate(t.Context(), spec.TemplateID)
+		if err != nil || stored.Error != safeError || got.Error != safeError || stored.Spec.BuildArgs != nil || !stored.Spec.HasBuildArgs {
+			t.Fatalf("terminal diagnostics were not sanitized: %+v, %v", stored, err)
+		}
+	})
+}
+
+func TestManagerRedactsSyncCallbackDiagnostics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const arg = "sample-sync-secret"
+		failures := map[string]string{arg: "refused " + arg}
+		ready := func(_ context.Context, rec BuildRecord) ([]string, map[string]string, error) {
+			if rec.Spec.BuildArgs != nil || !rec.Spec.HasBuildArgs {
+				t.Error("sync callback received execution arguments or lost recipe metadata")
+			}
+			return []string{arg}, failures, errors.New("sync failed for " + arg)
+		}
+		m := newLifecycleManager(t, lifecycleConfig(t, FakeBuilder{}), ready)
+		rec, err := m.StartBuild(t.Context(), BuildSpec{
+			TemplateID: "redacted-sync", BaseImage: "alpine", BuildArgs: map[string]string{"OPTION": arg},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		got := lifecycleStatus(t, m, rec, 0)
+		const safeError = "sync template bundle: sync failed for [REDACTED]"
+		if got.Status != StatusError || got.Error != safeError || !slices.Contains(got.Logs, safeError) ||
+			got.SyncErrors[arg] != "refused [REDACTED]" || !slices.Equal(got.SyncedNodes, []string{arg}) ||
+			failures[arg] != "refused "+arg {
+			t.Fatalf("callback diagnostics or unrelated fields changed incorrectly: %+v, callback failures %v", got, failures)
+		}
 	})
 }
 

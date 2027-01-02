@@ -1,7 +1,9 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -64,6 +66,7 @@ func TestManagedTemplateProvenanceRoundTrip(t *testing.T) {
 		}
 		raw, p := readTemplateProvenance(t, s, rec.Spec.TemplateID)
 		assertScrubbedTemplateSpec(t, raw, secret, true, true)
+		assertJSONOnlyTemplateBase(t, raw, "")
 		if p.baseImage.String != "alpine" || p.preset.String != "desktop" || p.body.String != dockerfile || p.digest.String != digest {
 			t.Fatal("reservation did not store provenance in the dedicated columns")
 		}
@@ -99,6 +102,27 @@ func TestManagedTemplateProvenanceRoundTrip(t *testing.T) {
 		if after, afterP := readTemplateProvenance(t, s, rec.Spec.TemplateID); after != raw || afterP != p {
 			t.Fatal("updates rewrote the immutable spec or provenance")
 		}
+		pinned := "alpine@sha256:" + strings.Repeat("a", 64)
+		for _, fixture := range []struct {
+			id, wantBase string
+			args         map[string]string
+		}{
+			{id: "pure-oci", wantBase: pinned},
+			{id: "args-only", args: rec.Spec.BuildArgs},
+		} {
+			reserved := templateReservation(fixture.id, fixture.id)
+			reserved.Spec.BaseImage = pinned
+			reserved.Spec.BuildArgs = fixture.args
+			if err := s.ReserveTemplate(ctx, reserved); err != nil {
+				t.Fatal(err)
+			}
+			raw, p := readTemplateProvenance(t, s, reserved.Spec.TemplateID)
+			assertScrubbedTemplateSpec(t, raw, secret, fixture.args != nil, false)
+			assertJSONOnlyTemplateBase(t, raw, fixture.wantBase)
+			if p.baseImage.String != pinned {
+				t.Fatalf("reservation for %s did not store additive base_image", fixture.id)
+			}
+		}
 		plain := templateReservation("plain", "plain")
 		plain.Spec.BaseImage, plain.Spec.BuildArgs = "", nil
 		if err := s.ReserveTemplate(ctx, plain); err != nil {
@@ -112,6 +136,32 @@ func TestManagedTemplateProvenanceRoundTrip(t *testing.T) {
 	})
 }
 
+func TestManagedTemplateDiagnosticsExcludeExecutionValues(t *testing.T) {
+	testTemplateProvenanceBackends(t, func(t *testing.T, open func() *Store, _ int) {
+		s := open()
+		rec := templateReservation("diagnostic", "diagnostic")
+		const value = "private-build-input"
+		rec.Spec.BuildArgs = map[string]string{"ACCESS_TOKEN": value}
+		if err := s.ReserveTemplate(t.Context(), rec); err != nil {
+			t.Fatal(err)
+		}
+		rec.Status, rec.Error = templatebuild.StatusError, "failed to build: "+value
+		rec.SyncErrors = map[string]string{"node": "sync failed: " + value}
+		if err := s.UpdateTemplateBuild(t.Context(), rec); err != nil {
+			t.Fatal(err)
+		}
+		var message, failures string
+		if err := s.db.QueryRowContext(t.Context(), `SELECT error_message,sync_errors_json FROM managed_templates WHERE template_id=$1`,
+			rec.Spec.TemplateID).Scan(&message, &failures); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(message, "failed to build") || !strings.Contains(failures, "sync failed") ||
+			strings.Contains(message, value) || strings.Contains(failures, value) {
+			t.Fatal("persisted diagnostics lost context or leaked execution values")
+		}
+	})
+}
+
 func TestManagedTemplateProvenanceUpgrade(t *testing.T) {
 	testTemplateProvenanceBackends(t, func(t *testing.T, open func() *Store, version int) {
 		ctx := t.Context()
@@ -120,36 +170,41 @@ func TestManagedTemplateProvenanceUpgrade(t *testing.T) {
 		const dockerfile = "FROM alpine\nRUN echo retained\n"
 		digest := fmt.Sprintf("%x", sha256.Sum256([]byte(dockerfile)))
 		type fixture struct {
-			id, extras, body, digest string
-			hasArgs, hasBody         bool
+			id, extras, base, preset, body, digest string
+			hasArgs, hasBody, pure                 bool
 		}
+		const argsField = `, "buildArgs":{"TOKEN":"` + secret + `"}`
+		const bodyField = `, "dockerfile":"FROM alpine\nRUN echo retained\n"`
 		fixtures := []fixture{
-			{id: "both", extras: `, "buildArgs":{"TOKEN":"` + secret + `"}, "dockerfile":"FROM alpine\nRUN echo retained\n"`, body: dockerfile, digest: digest, hasArgs: true, hasBody: true},
-			{id: "marker-only", extras: `, "buildArgs":{}, "hasBuildArgs":true, "hasDockerfile":true, "dockerfileSHA256":"` + digest + `"`, digest: digest, hasArgs: true, hasBody: true},
+			{id: "both", extras: argsField + bodyField, base: "alpine", preset: "desktop", body: dockerfile, digest: digest, hasArgs: true, hasBody: true},
+			{id: "args-only", extras: argsField, base: "alpine", hasArgs: true},
+			{id: "body-only", extras: bodyField, base: "alpine", body: dockerfile, digest: digest, hasBody: true},
+			{id: "marker-only", extras: `, "buildArgs":{}, "hasBuildArgs":true, "hasDockerfile":true, "dockerfileSHA256":"` + digest + `"`, base: "alpine", digest: digest, hasArgs: true, hasBody: true},
+			{id: "pure", base: "alpine@sha256:" + strings.Repeat("b", 64), pure: true},
+			{id: "pure-empty-args", extras: `, "buildArgs":{}`, base: "alpine", pure: true},
+			{id: "not-pure", extras: `, "startCmd":"dockerfile"`, base: "alpine"},
 			{id: "unchanged", extras: `, "startCmd":"dockerfile"`},
 		}
-		// Exercise mixed inputs across more than one scrub page. A body-only
-		// record must be visited even though there is no buildArgs key.
-		for i := range 40 {
-			f := fixture{id: fmt.Sprintf("legacy-%02d", i)}
-			if i%2 == 0 {
-				f.extras = `, "buildArgs":{"TOKEN":"` + secret + `"}`
-				f.hasArgs = true
-			} else {
-				f.extras = `, "dockerfile":"FROM alpine\nRUN echo retained\n"`
-				f.body, f.digest, f.hasBody = dockerfile, digest, true
-			}
-			fixtures = append(fixtures, f)
-		}
-		unchanged := make(map[string]string)
+		var unchanged string
 		for _, f := range fixtures {
-			raw := `{"templateID":"` + f.id + `", "alias":"name-` + f.id + `", "baseImage":"alpine", "preset":"desktop", "cpuCount":2, "tags":["old"], "future":{"keep":true}` + f.extras + `}`
+			raw := `{"templateID":"` + f.id + `", "alias":"name-` + f.id + `", "cpuCount":2, "tags":["old"], "future":{"keep":true}`
+			if f.base != "" {
+				raw += `, "baseImage":"` + f.base + `"`
+			}
+			if f.preset != "" {
+				raw += `, "preset":"` + f.preset + `"`
+			}
+			raw += f.extras + `}`
+			message := "builder failed"
+			if strings.Contains(f.extras, secret) {
+				message += ": " + secret
+			}
 			execTemplateProvenanceSQL(t, s, `INSERT INTO managed_templates
- (template_id,alias,build_id,status,spec_json,created_at,updated_at,owner_controller)
- VALUES($1,$2,$3,'error',$4,1,2,'legacy')`, f.id, "name-"+f.id, "build-"+f.id, raw)
+ (template_id,alias,build_id,status,spec_json,error_message,sync_errors_json,created_at,updated_at,owner_controller)
+ VALUES($1,$2,$3,'error',$4,$5,$6,1,2,'legacy')`, f.id, "name-"+f.id, "build-"+f.id, raw, message, `{"node":"`+message+`"}`)
 			execTemplateProvenanceSQL(t, s, `INSERT INTO managed_template_names(name,template_id) VALUES($1,$2)`, "name-"+f.id, f.id)
 			if f.id == "unchanged" {
-				unchanged[f.id] = raw
+				unchanged = raw
 			}
 		}
 		list, err := s.ListManagedTemplates(ctx)
@@ -182,18 +237,29 @@ func TestManagedTemplateProvenanceUpgrade(t *testing.T) {
 			if string(fields["future"]) != `{"keep":true}` || string(fields["tags"]) != `["old"]` {
 				t.Fatalf("migration lost unrelated metadata for %s", f.id)
 			}
-			if before, ok := unchanged[f.id]; ok {
-				if raw != before || p != (managedTemplateProvenance{}) {
-					t.Fatal("migration rewrote a row merely mentioning a trigger key as a string value")
-				}
-			} else if p.baseImage.String != "alpine" || p.preset.String != "desktop" || p.body.String != f.body || p.digest.String != f.digest {
+			wantJSONBase := ""
+			if f.pure {
+				wantJSONBase = f.base
+			}
+			assertJSONOnlyTemplateBase(t, raw, wantJSONBase)
+			if f.id == "unchanged" && raw != unchanged {
+				t.Fatal("migration rewrote a row merely mentioning a trigger key as a string value")
+			}
+			if p.baseImage.String != f.base || p.preset.String != f.preset || p.body.String != f.body || p.digest.String != f.digest {
 				t.Fatalf("incorrect migrated provenance for %s", f.id)
 			}
 			got, err := s.LookupTemplate(ctx, "name-"+f.id)
 			if err != nil || got.BuildID != "build-"+f.id || got.Status != "error" || got.Spec.Dockerfile != f.body ||
-				got.Spec.DockerfileSHA256 != f.digest || got.Spec.BuildArgs != nil || got.Spec.BaseImage != "alpine" || got.Spec.Preset != "desktop" ||
+				got.Spec.DockerfileSHA256 != f.digest || got.Spec.BuildArgs != nil || got.Spec.BaseImage != f.base || got.Spec.Preset != f.preset ||
 				got.Spec.HasBuildArgs != f.hasArgs || got.Spec.HasDockerfile != f.hasBody || got.Spec.CPUCount != 2 {
 				t.Fatalf("incorrect migrated lookup for %s: %v", f.id, err)
+			}
+			var message string
+			if err := s.db.QueryRowContext(ctx, `SELECT error_message FROM managed_templates WHERE template_id=$1`, f.id).Scan(&message); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(message, "builder failed") || strings.Contains(message, secret) || got.Error != message || got.SyncErrors["node"] != message {
+				t.Fatalf("migration leaked a legacy argument or lost its diagnostic for %s", f.id)
 			}
 			firstPass[f.id] = raw
 		}
@@ -206,6 +272,109 @@ func TestManagedTemplateProvenanceUpgrade(t *testing.T) {
 			if raw, p := readTemplateProvenance(t, s, f.id); raw != firstPass[f.id] || p.body.String != f.body || p.digest.String != f.digest {
 				t.Fatalf("repeated startup changed migrated template %s", f.id)
 			}
+		}
+	})
+}
+
+func TestManagedTemplateProvenanceRepairsProjectedBaseImage(t *testing.T) {
+	testTemplateProvenanceBackends(t, func(t *testing.T, open func() *Store, version int) {
+		s := open()
+		const body = "FROM alpine\nRUN echo retained\n"
+		digest := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+		fixtures := []struct {
+			id, metadata, preset, body, digest, wantBase string
+		}{
+			{id: "projected-pure", wantBase: "alpine"},
+			{id: "scrubbed-args", metadata: `,"baseImage":"alpine","hasBuildArgs":true`},
+			{id: "scrubbed-body", metadata: `,"baseImage":"alpine"`, body: body, digest: digest},
+			{id: "projected-preset", metadata: `,"baseImage":"alpine"`, preset: "desktop"},
+			{id: "projected-start", metadata: `,"baseImage":"alpine","startCmd":"start"`},
+		}
+		for _, f := range fixtures {
+			raw := `{"templateID":"` + f.id + `","alias":"` + f.id + `","future":{"keep":true}` + f.metadata + `}`
+			execTemplateProvenanceSQL(t, s, `INSERT INTO managed_templates
+ (template_id,alias,build_id,status,spec_json,base_image,preset,dockerfile,dockerfile_sha256,created_at,updated_at,owner_controller)
+ VALUES($1,$1,$1,'error',$2,'alpine',$3,$4,$5,1,2,'legacy')`, f.id, raw,
+				nullableTemplateText(f.preset), nullableTemplateText(f.body), nullableTemplateText(f.digest))
+			execTemplateProvenanceSQL(t, s, `INSERT INTO managed_template_names(name,template_id) VALUES($1,$1)`, f.id)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		s = open()
+		assertTemplateSchemaVersion(t, s, version)
+		for _, f := range fixtures {
+			raw, p := readTemplateProvenance(t, s, f.id)
+			assertJSONOnlyTemplateBase(t, raw, f.wantBase)
+			if !strings.Contains(raw, `"future":{"keep":true}`) || p.baseImage.String != "alpine" || p.preset.String != f.preset ||
+				p.body.String != f.body || p.digest.String != f.digest {
+				t.Fatalf("backfill discarded existing provenance for %s", f.id)
+			}
+			got, err := s.LookupTemplate(t.Context(), f.id)
+			if err != nil || got.Spec.BaseImage != "alpine" || got.Spec.IsPureOCI() != (f.wantBase != "") ||
+				got.Spec.Dockerfile != f.body || got.Spec.Preset != f.preset {
+				t.Fatalf("backfill changed the canonical recipe for %s: %v", f.id, err)
+			}
+		}
+	})
+}
+
+type templateScrubCounter struct {
+	*sql.Tx
+	updateRows []int64
+}
+
+func (tx *templateScrubCounter) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	result, err := tx.Tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	n, err := result.RowsAffected()
+	tx.updateRows = append(tx.updateRows, n)
+	return result, err
+}
+
+func TestManagedTemplateProvenanceScrubBatches(t *testing.T) {
+	testTemplateProvenanceBackends(t, func(t *testing.T, open func() *Store, _ int) {
+		s := open()
+		const rows = 1025
+		execTemplateProvenanceSQL(t, s, `WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<$1)
+ INSERT INTO managed_templates(template_id,alias,build_id,status,spec_json,created_at,updated_at,owner_controller)
+ SELECT 'legacy-'||n,'legacy-'||n,'legacy-'||n,'error',
+ '{"templateID":"legacy-'||n||'","alias":"legacy-'||n||'","baseImage":"alpine"'||
+ (CASE WHEN n%3=0 THEN '' WHEN n%2=0 THEN ',"dockerfile":"FROM alpine"' ELSE ',"buildArgs":{"TOKEN":"batch-secret"}' END)||'}',
+ 1, 2, 'legacy' FROM seq`, rows)
+
+		scrub := func() []int64 {
+			t.Helper()
+			ctx, cancel := WithMigrationTimeout(t.Context())
+			defer cancel()
+			tx, err := s.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			counter := templateScrubCounter{Tx: tx}
+			if err := scrubManagedTemplateSpecs(ctx, &counter, s.forUpdate()); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			return counter.updateRows
+		}
+		if got := scrub(); !reflect.DeepEqual(got, []int64{256, 256, 256, 256, 1}) {
+			t.Fatalf("migration should update each page in a single statement, got %v rows by statement", got)
+		}
+		var remaining int
+		if err := s.db.QueryRowContext(t.Context(), `SELECT count(*) FROM managed_templates
+ WHERE ((spec_json LIKE '%"hasBuildArgs"%' OR spec_json LIKE '%"hasDockerfile"%') AND spec_json LIKE '%"baseImage"%')
+ OR spec_json LIKE '%batch-secret%' OR spec_json LIKE '%"dockerfile"%'
+ OR base_image IS NULL OR base_image<>'alpine'`).Scan(&remaining); err != nil || remaining != 0 {
+			t.Fatalf("migration left %d unprojected recipes: %v", remaining, err)
+		}
+		if got := scrub(); len(got) != 0 {
+			t.Fatalf("idempotent migration issued %d updates", len(got))
 		}
 	})
 }
@@ -267,6 +436,27 @@ func readTemplateProvenance(t *testing.T, s *Store, id string) (string, managedT
 		t.Fatal(err)
 	}
 	return raw, p
+}
+
+// An old reader has no additive columns or recipe markers.
+func assertJSONOnlyTemplateBase(t *testing.T, raw, want string) {
+	t.Helper()
+	var old struct {
+		BaseImage json.RawMessage `json:"baseImage"`
+	}
+	if err := json.Unmarshal([]byte(raw), &old); err != nil {
+		t.Fatal(err)
+	}
+	if want == "" {
+		if old.BaseImage != nil {
+			t.Fatal("legacy JSON-only reader can see baseImage on a non-OCI recipe")
+		}
+		return
+	}
+	var got string
+	if err := json.Unmarshal(old.BaseImage, &got); err != nil || got != want {
+		t.Fatalf("legacy JSON-only base image = %q, %v; want %q", got, err, want)
+	}
 }
 
 func assertScrubbedTemplateSpec(t *testing.T, raw, secret string, hasArgs, hasBody bool) map[string]json.RawMessage {

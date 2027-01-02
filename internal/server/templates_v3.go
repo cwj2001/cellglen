@@ -157,23 +157,34 @@ func addTemplateSummary(out map[string]any, spec templatebuild.BuildSpec) {
 	out["hasBuildArgs"] = spec.HasBuildArgs
 }
 
+func (s *sandboxGateway) lookupTemplateDetail(ctx context.Context, name string) (templatebuild.BuildRecord, []string, error) {
+	if s.templateMetadata == nil {
+		return templatebuild.BuildRecord{}, nil, templatebuild.ErrNotFound
+	}
+	timeout := ociRefLookupTimeout
+	if s.staticTemplate(name) {
+		timeout = templateReadTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if reader, ok := s.templateMetadata.(interface {
+		LookupTemplateWithAliases(context.Context, string) (templatebuild.BuildRecord, []string, error)
+	}); ok {
+		return reader.LookupTemplateWithAliases(ctx, name)
+	}
+	// Readers without a mutable alias namespace carry the original alias in
+	// the recipe. Never append names from a second, later namespace snapshot.
+	rec, err := s.templateMetadata.LookupTemplate(ctx, name)
+	return rec, nil, err
+}
+
 // Read the recipe from its owner, never from the placement cache. An observed
 // installation of a previous generation must not count towards this build.
 func (s *sandboxGateway) templateDetailV3(w http.ResponseWriter, r *http.Request) {
 	name, buildID := r.PathValue("templateID"), r.PathValue("buildID")
-	ctx, cancel := context.WithTimeout(r.Context(), ociRefLookupTimeout)
-	defer cancel()
-	var rec templatebuild.BuildRecord
-	err := templatebuild.ErrNotFound
-	if s.templateMetadata != nil {
-		rec, err = s.templateMetadata.LookupTemplate(ctx, name)
-	}
-	if errors.Is(err, templatebuild.ErrNotFound) {
-		s.staticTemplateDetail(w, r, name, buildID)
-		return
-	}
+	rec, aliases, err := s.lookupTemplateDetail(r.Context(), name)
 	if err != nil {
-		templateBuildError(w, err)
+		s.staticTemplateDetail(w, r, name, buildID, err)
 		return
 	}
 	if buildID != "" && rec.BuildID != buildID {
@@ -183,22 +194,8 @@ func (s *sandboxGateway) templateDetailV3(w http.ResponseWriter, r *http.Request
 	rec = templatebuild.SanitizeRecord(rec)
 	spec := rec.Spec
 	out := templateBuildInfo(rec)
-	if provider, ok := s.templateMetadata.(templateAliasReader); ok {
-		aliases, err := provider.ListTemplateAliases(ctx)
-		if err != nil {
-			templateBuildError(w, err)
-			return
-		}
-		var names []string
-		for alias, id := range aliases {
-			if id == spec.TemplateID {
-				names = append(names, alias)
-			}
-		}
-		if len(names) != 0 {
-			slices.Sort(names)
-			out["aliases"], out["names"] = names, names
-		}
+	if len(aliases) > 0 {
+		out["aliases"], out["names"] = aliases, aliases
 	}
 	ready := 0
 	if rec.Status == templatebuild.StatusReady && rec.ManifestSHA256 != "" {
@@ -218,39 +215,51 @@ func (s *sandboxGateway) templateDetailV3(w http.ResponseWriter, r *http.Request
 	}
 	out["dockerfile"], out["withS3FS"] = spec.Dockerfile, spec.WithS3FS
 	out["startCmd"], out["readyCmd"] = spec.StartCmd, spec.ReadyCmd
-	out["shmMiB"], out["chromiumFlags"] = spec.ShmMiB, spec.ChromiumFlags
-	out["tags"] = spec.Tags
+	out["shmMiB"] = spec.ShmMiB
+	if len(spec.ChromiumFlags) != 0 {
+		out["chromiumFlags"] = spec.ChromiumFlags
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (s *sandboxGateway) staticTemplateDetail(w http.ResponseWriter, r *http.Request, name, buildID string) {
+func (s *sandboxGateway) staticTemplateDetail(w http.ResponseWriter, r *http.Request, name, buildID string, lookupErr error) {
 	catalog, builds, err := s.visibleTemplates(r.Context(), true)
-	for _, entry := range catalog.Templates {
+	var best *templateCatalogEntry
+	for i := range catalog.Templates {
+		entry := &catalog.Templates[i]
 		if entry.TemplateID != name || entry.managed || builds[name] != nil {
 			continue
 		}
-		id := entry.ManifestSHA256
-		if id == "" {
-			id = name
-		}
-		if buildID != "" && id != buildID {
+		if buildID != "" && entry.staticBuildID() != buildID {
 			continue
 		}
-		status := templatebuild.StatusReady
-		if entry.degradedOnly {
-			status = templatebuild.StatusError
+		if best == nil || entry.ReadyNodes > best.ReadyNodes || best.degradedOnly && !entry.degradedOnly {
+			best = entry
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"templateID": name, "managed": false, "buildID": id, "status": status,
-			"aliases": []string{name}, "readyNodes": entry.ReadyNodes, "manifestSHA256": entry.ManifestSHA256,
-			"cpuCount": entry.CPUCount, "memoryMB": entry.MemoryMB, "diskSizeMB": entry.DiskSizeMB,
-		})
+	}
+	if best == nil {
+		if err == nil {
+			err = lookupErr
+		}
+		templateBuildError(w, err)
 		return
 	}
-	if err == nil {
-		err = templatebuild.ErrNotFound
+	status := templatebuild.StatusReady
+	if best.degradedOnly {
+		status = templatebuild.StatusError
 	}
-	templateBuildError(w, err)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"templateID": name, "managed": false, "buildID": best.staticBuildID(), "status": status,
+		"aliases": []string{name}, "readyNodes": best.ReadyNodes, "manifestSHA256": best.ManifestSHA256,
+		"cpuCount": best.CPUCount, "memoryMB": best.MemoryMB, "diskSizeMB": best.DiskSizeMB,
+	})
+}
+
+func (e templateCatalogEntry) staticBuildID() string {
+	if e.ManifestSHA256 != "" {
+		return e.ManifestSHA256
+	}
+	return e.TemplateID
 }
 
 // The initial POST already queued the build. The SDK trigger acknowledges that
@@ -310,6 +319,7 @@ func (s *sandboxGateway) templateBuildStatusV3(w http.ResponseWriter, r *http.Re
 		templateBuildError(w, err)
 		return
 	}
+	rec = templatebuild.SanitizeRecord(rec)
 	out := templateBuildInfo(rec)
 	if rec.Logs == nil {
 		rec.Logs = []string{}

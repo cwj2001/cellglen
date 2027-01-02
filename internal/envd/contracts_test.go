@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -491,6 +492,9 @@ const testWorkloadPIDsAckHeader = "X-Envd-Workload-Pids-Max"
 func newWorkloadPIDsInitFixture(t *testing.T, cap, threadsMax int) (*Server, http.Handler) {
 	t.Helper()
 	c := newWorkloadCgroupFixture(t, "cpu pids\n", "1\n", "pids.max")
+	for _, dir := range c.legacyDirs() {
+		requireOK(t, os.WriteFile(filepath.Join(dir, "pids.max"), []byte("max\n"), 0o644))
+	}
 	proc := t.TempDir()
 	kernel := filepath.Join(proc, "sys", "kernel")
 	requireOK(t, os.MkdirAll(kernel, 0o755))
@@ -549,7 +553,11 @@ func TestInitWorkloadPidsMax(t *testing.T) {
 			if w.Code != tc.status || w.Header().Get(testWorkloadPIDsAckHeader) != wantAck {
 				t.Fatalf("init status=%d ack=%q body=%s; want %d and %q", w.Code, w.Header().Get(testWorkloadPIDsAckHeader), w.Body.String(), tc.status, wantAck)
 			}
-			assertWorkloadPIDsLimits(t, srv.cgroups, tc.userMax, tc.ptyMax)
+			if tc.userMax == "" {
+				assertWorkloadPIDsLimits(t, srv.cgroups, "max", "max")
+			} else {
+				assertWorkloadPIDsLimits(t, srv.cgroups, tc.userMax, tc.ptyMax)
+			}
 		})
 	}
 }
@@ -592,7 +600,7 @@ func TestInitWorkloadPidsMaxUnavailable(t *testing.T) {
 			t.Fatalf("failed init consumed the one-shot initialization: %v", w.Header())
 		}
 	}
-	for _, failure := range []string{"unprotected", "missing controllers", "no pids controller", "budget below minimum"} {
+	for _, failure := range []string{"unprotected", "missing controllers", "no pids controller", "missing root tasks", "malformed root tasks", "budget below minimum"} {
 		t.Run(failure, func(t *testing.T) {
 			srv, h := newWorkloadPIDsInitFixture(t, 0, 4096)
 			controllers := filepath.Join(srv.cgroups.root, "cgroup.controllers")
@@ -604,11 +612,15 @@ func TestInitWorkloadPidsMaxUnavailable(t *testing.T) {
 				requireOK(t, os.Remove(controllers))
 			case "no pids controller":
 				requireOK(t, os.WriteFile(controllers, []byte("cpu\n"), 0o644))
+			case "missing root tasks":
+				requireOK(t, os.Remove(filepath.Join(srv.cgroups.root, "cgroup.threads")))
+			case "malformed root tasks":
+				requireOK(t, os.WriteFile(filepath.Join(srv.cgroups.root, "cgroup.threads"), []byte("1\nunknown\n"), 0o644))
 			case "budget below minimum":
 				requireOK(t, os.WriteFile(kernelLimit, []byte("96\n"), 0o644))
 			}
 			checkFailure(t, h)
-			assertWorkloadPIDsLimits(t, srv.cgroups, "", "")
+			assertWorkloadPIDsLimits(t, srv.cgroups, "max", "max")
 			if failure == "budget below minimum" {
 				requireOK(t, os.WriteFile(kernelLimit, []byte("97\n"), 0o644))
 				w := doReq(t, h, http.MethodPost, "/init", "", strings.NewReader(request), nil)
@@ -619,37 +631,252 @@ func TestInitWorkloadPidsMaxUnavailable(t *testing.T) {
 			}
 		})
 	}
-	for _, kind := range []cgroupKind{cgroupUser, cgroupPTY} {
-		t.Run(string(kind), func(t *testing.T) {
-			for _, failure := range []string{"missing write file", "write error", "missing readback file", "readback error", "readback mismatch"} {
-				t.Run(failure, func(t *testing.T) {
-					srv, h := newWorkloadPIDsInitFixture(t, 0, 4096)
-					limit := filepath.Join(srv.cgroups.root, string(kind), "pids.max")
-					switch failure {
-					case "missing write file":
-						requireOK(t, os.Remove(limit))
-					case "write error":
-						requireOK(t, os.Remove(limit))
-						requireOK(t, os.Mkdir(limit, 0o755))
-					default:
-						srv.cgroups.readPIDLimit = func(path string) ([]byte, error) {
-							if path == limit {
-								switch failure {
-								case "missing readback file":
-									requireOK(t, os.Remove(path))
-								case "readback error":
-									requireOK(t, os.Remove(path))
-									requireOK(t, os.Mkdir(path, 0o755))
-								case "readback mismatch":
-									requireOK(t, os.WriteFile(path, []byte("max\n"), 0o644))
-								}
+}
+
+func TestInitWorkloadPidsMaxKernelCeilings(t *testing.T) {
+	for _, tc := range []struct {
+		name, threadsMax, pidMax string
+		autoUser, autoPTY        string
+	}{
+		{"both missing", "", "", "2559", "1280"},
+		{"threads-max missing", "", "4096", "2359", "1180"},
+		{"pid_max missing", "4096", "", "2559", "1280"},
+		{"both malformed", "invalid", "4096 8192", "2559", "1280"},
+		{"threads-max malformed", "invalid", "4096", "2359", "1180"},
+		{"pid_max malformed", "4096", "invalid", "2559", "1280"},
+		{"threads-max invalid", "0", "4096", "2359", "1180"},
+		{"pid_max invalid", "4096", "0", "max", "max"},
+		{"pid_max below wraparound reserve", "4096", "299", "max", "max"},
+		{"pid_max above kernel limit", "4096", "4194305", "2559", "1280"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, h := newWorkloadPIDsInitFixture(t, 66, 4096)
+			c := srv.cgroups
+			for name, value := range map[string]string{"threads-max": tc.threadsMax, "pid_max": tc.pidMax} {
+				path := filepath.Join(c.kernelDir, name)
+				if value == "" {
+					requireOK(t, os.Remove(path))
+				} else {
+					requireOK(t, os.WriteFile(path, []byte(value+"\n"), 0o644))
+				}
+			}
+			requireOK(t, c.configureWorkloadLimits(c.kernelDir))
+			assertWorkloadPIDsLimits(t, c, tc.autoUser, tc.autoPTY)
+
+			checkWorkloadPIDsInit(t, h, `{}`, http.StatusInternalServerError, "", "failed applying workload PID limit")
+			assertWorkloadPIDsLimits(t, c, tc.autoUser, tc.autoPTY)
+			checkWorkloadPIDsInit(t, h, `{"workloadPidsMax":0}`, http.StatusNoContent, "", "")
+			assertWorkloadPIDsLimits(t, c, tc.autoUser, tc.autoPTY)
+		})
+	}
+}
+
+func TestInitWorkloadPidsMaxAccountsForReservedPIDs(t *testing.T) {
+	srv, h := newWorkloadPIDsInitFixture(t, 66, 4096)
+	pidMax := filepath.Join(srv.cgroups.kernelDir, "pid_max")
+	requireOK(t, os.WriteFile(pidMax, []byte("396\n"), 0o644))
+	checkWorkloadPIDsInit(t, h, `{}`, http.StatusInternalServerError, "", "failed applying workload PID limit")
+	assertWorkloadPIDsLimits(t, srv.cgroups, "max", "max")
+
+	requireOK(t, os.WriteFile(pidMax, []byte("397\n"), 0o644))
+	checkWorkloadPIDsInit(t, h, `{}`, http.StatusNoContent, "applied-v1", "")
+	assertWorkloadPIDsLimits(t, srv.cgroups, "21", "11")
+}
+
+func TestInitWorkloadPidsMaxParentCeiling(t *testing.T) {
+	for _, tc := range []struct {
+		name, ceiling, userMax, ptyMax string
+		status                         int
+	}{
+		{"finite", "120", "36", "19", http.StatusNoContent},
+		{"minimum budget", "97", "21", "11", http.StatusNoContent},
+		{"unlimited", "max", "44", "22", http.StatusNoContent},
+		{"below minimum", "96", "max", "max", http.StatusInternalServerError},
+		{"malformed", "not a limit", "max", "max", http.StatusInternalServerError},
+		{"negative", "-1", "max", "max", http.StatusInternalServerError},
+		{"unreadable", "", "max", "max", http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, h := newWorkloadPIDsInitFixture(t, 66, 4096)
+			parent := filepath.Join(srv.cgroups.root, "pids.max")
+			if tc.ceiling == "" {
+				requireOK(t, os.Mkdir(parent, 0o755))
+			} else {
+				requireOK(t, os.WriteFile(parent, []byte(tc.ceiling+"\n"), 0o644))
+			}
+			ack, failure := "", "failed applying workload PID limit"
+			if tc.status == http.StatusNoContent {
+				ack, failure = "applied-v1", ""
+			}
+			checkWorkloadPIDsInit(t, h, `{}`, tc.status, ack, failure)
+			assertWorkloadPIDsLimits(t, srv.cgroups, tc.userMax, tc.ptyMax)
+		})
+	}
+}
+
+func checkWorkloadPIDsInit(t *testing.T, h http.Handler, body string, status int, ack, failure string) {
+	t.Helper()
+	w := doReq(t, h, http.MethodPost, "/init", "", strings.NewReader(body), nil)
+	if w.Code != status || w.Header().Get(testWorkloadPIDsAckHeader) != ack || !strings.Contains(w.Body.String(), failure) {
+		t.Fatalf("init status=%d ack=%q body=%s; want %d, ack %q, body containing %q", w.Code, w.Header().Get(testWorkloadPIDsAckHeader), w.Body.String(), status, ack, failure)
+	}
+}
+
+func TestInitWorkloadPidsMaxRollsBackPartialApplication(t *testing.T) {
+	for _, group := range []struct{ name, value string }{{"user", "44"}, {"pty", "22"}} {
+		for _, fault := range []string{"write error", "partial write", "readback error", "readback mismatch", "missing prior limit", "invalid prior limit"} {
+			t.Run(group.name+"/"+fault, func(t *testing.T) {
+				srv, h := newWorkloadPIDsInitFixture(t, 66, 4096)
+				c := srv.cgroups
+				target := filepath.Join(c.root, group.name, "pids.max")
+				switch fault {
+				case "missing prior limit":
+					requireOK(t, os.Remove(target))
+				case "invalid prior limit":
+					requireOK(t, writeWorkloadControl(target, "garbage"))
+				case "write error", "partial write":
+					c.writePIDLimit = func(path, value string) error {
+						if path == target && value == group.value {
+							if group.name == "pty" {
+								assertWorkloadPIDsLimits(t, c, "44", "max")
 							}
-							return os.ReadFile(path)
+							if fault == "partial write" {
+								requireOK(t, writeWorkloadControl(path, "2"))
+							}
+							return errors.New("failed writing cap")
 						}
+						return writeWorkloadControl(path, value)
 					}
-					checkFailure(t, h)
+				case "readback error", "readback mismatch":
+					c.readPIDLimit = func(path string) ([]byte, error) {
+						raw, err := os.ReadFile(path)
+						if path != target || string(raw) != group.value || err != nil {
+							return raw, err
+						}
+						assertWorkloadPIDsLimits(t, c, "44", "22")
+						if fault == "readback error" {
+							return nil, os.ErrNotExist
+						}
+						return []byte("999\n"), nil
+					}
+				}
+
+				checkWorkloadPIDsInit(t, h, `{}`, http.StatusInternalServerError, "", "failed applying workload PID limit")
+				if fault == "missing prior limit" || fault == "invalid prior limit" {
+					raw, err := os.ReadFile(target)
+					if fault == "missing prior limit" && !os.IsNotExist(err) || fault == "invalid prior limit" && string(raw) != "garbage" {
+						t.Fatal("overwrote an unverifiable limit")
+					}
+					requireOK(t, os.WriteFile(target, []byte("max\n"), 0o644))
+				}
+				assertWorkloadPIDsLimits(t, c, "max", "max")
+				checkWorkloadPIDsInit(t, h, `{"workloadPidsMax":0}`, http.StatusNoContent, "", "")
+				assertWorkloadPIDsLimits(t, c, "max", "max")
+			})
+		}
+	}
+}
+
+func TestInitWorkloadPidsMaxRequiresWritableControlsEvenAtTarget(t *testing.T) {
+	srv, h := newWorkloadPIDsInitFixture(t, 66, 4096)
+	c := srv.cgroups
+	requireOK(t, writeWorkloadControl(filepath.Join(c.root, "pty", "pids.max"), "22"))
+	c.writePIDLimit = func(path, value string) error {
+		if filepath.Base(filepath.Dir(path)) == "pty" {
+			return os.ErrPermission
+		}
+		return writeWorkloadControl(path, value)
+	}
+	checkWorkloadPIDsInit(t, h, `{}`, http.StatusInternalServerError, "", "failed applying workload PID limit")
+	assertWorkloadPIDsLimits(t, c, "max", "22")
+}
+
+func TestInitWorkloadPidsMaxRollsBackLaterFailures(t *testing.T) {
+	for _, fault := range []string{"entropy", "network", "broker CA"} {
+		t.Run(fault, func(t *testing.T) {
+			for _, retry := range []string{"zero", "positive"} {
+				t.Run(retry, func(t *testing.T) {
+					srv, h := newWorkloadPIDsInitFixture(t, 66, 4096)
+					c := srv.cgroups
+					requireOK(t, c.configureWorkloadLimits(c.kernelDir))
+					req := make(map[string]any)
+					var failure string
+					switch fault {
+					case "entropy":
+						srv.injectEntropy = func([]byte) error {
+							assertWorkloadPIDsLimits(t, c, "44", "22")
+							return errors.New("entropy unavailable")
+						}
+						req["entropySeedBase64"] = "AQID"
+						failure = "failed injecting guest entropy"
+					case "network":
+						srv.networkRootDir = t.TempDir() // No etc or run directory.
+						req["guestNetwork"] = json.RawMessage(networkKeep)
+						failure = "failed applying guest network"
+					case "broker CA":
+						srv.brokerCADir = filepath.Join(t.TempDir(), "not-a-directory")
+						requireOK(t, os.WriteFile(srv.brokerCADir, nil, 0o644))
+						req["brokerCA"], _ = generateTestCAPEM(t, "PID rollback fixture")
+						failure = "failed installing broker CA"
+					}
+					body, err := json.Marshal(req)
+					requireOK(t, err)
+					checkWorkloadPIDsInit(t, h, string(body), http.StatusInternalServerError, "", failure)
+					assertWorkloadPIDsLimits(t, c, "2559", "1280")
+					if retry == "zero" {
+						checkWorkloadPIDsInit(t, h, `{"workloadPidsMax":0}`, http.StatusNoContent, "", "")
+						assertWorkloadPIDsLimits(t, c, "2559", "1280")
+					} else {
+						checkWorkloadPIDsInit(t, h, `{"workloadPidsMax":90}`, http.StatusNoContent, "applied-v1", "")
+						assertWorkloadPIDsLimits(t, c, "60", "30")
+					}
 				})
 			}
+		})
+	}
+}
+
+func TestInitWorkloadPidsMaxBlocksRetryUntilRollbackVerified(t *testing.T) {
+	for _, fault := range []string{"write", "readback"} {
+		t.Run(fault, func(t *testing.T) {
+			srv, h := newWorkloadPIDsInitFixture(t, 66, 4096)
+			c := srv.cgroups
+			pty := filepath.Join(c.root, "pty", "pids.max")
+			srv.injectEntropy = func([]byte) error {
+				return errors.New("entropy unavailable")
+			}
+			broken, restoring := true, false
+			c.writePIDLimit = func(path, value string) error {
+				if path == pty && value == "max" {
+					restoring = true
+					if broken && fault == "write" {
+						return errors.New("cannot restore pty cap")
+					}
+				}
+				return writeWorkloadControl(path, value)
+			}
+			c.readPIDLimit = func(path string) ([]byte, error) {
+				raw, err := os.ReadFile(path)
+				if broken && restoring && fault == "readback" && path == pty && string(raw) == "max" {
+					return nil, errors.New("cannot verify restored pty cap")
+				}
+				return raw, err
+			}
+
+			checkWorkloadPIDsInit(t, h, `{"entropySeedBase64":"AQID"}`, http.StatusInternalServerError, "", "failed restoring workload PID limits")
+			ptyMax := "22"
+			if fault == "readback" {
+				ptyMax = "max"
+			}
+			assertWorkloadPIDsLimits(t, c, "max", ptyMax)
+			for _, body := range []string{`{"workloadPidsMax":0}`, `{"workloadPidsMax":90}`} {
+				checkWorkloadPIDsInit(t, h, body, http.StatusInternalServerError, "", "failed restoring workload PID limits")
+				assertWorkloadPIDsLimits(t, c, "max", ptyMax)
+			}
+
+			broken = false
+			checkWorkloadPIDsInit(t, h, `{"workloadPidsMax":0}`, http.StatusNoContent, "", "")
+			assertWorkloadPIDsLimits(t, c, "max", "max")
 		})
 	}
 }

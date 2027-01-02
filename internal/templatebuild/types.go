@@ -142,6 +142,12 @@ func (s BuildSpec) IsPureOCI() bool {
 // A summary may already have shed the body; never lose evidence of either input.
 func SanitizeRecord(rec BuildRecord) BuildRecord {
 	s := &rec.Spec
+	if len(s.BuildArgs) != 0 && (rec.Error != "" || len(rec.Logs) != 0 || len(rec.SyncErrors) != 0) {
+		redact := newBuildArgRedactor(s.BuildArgs)
+		rec.Error = redact.replace(rec.Error)
+		rec.Logs = redact.replaceLogs(rec.Logs)
+		rec.SyncErrors = redact.replaceMap(rec.SyncErrors)
+	}
 	s.HasBuildArgs = s.HasBuildArgs || len(s.BuildArgs) != 0
 	s.BuildArgs = nil
 	if s.Dockerfile != "" && s.DockerfileSHA256 == "" {

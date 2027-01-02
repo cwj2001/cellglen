@@ -97,6 +97,21 @@
       }
     },
     "extraConfig": { "type": "object", "additionalProperties": true },
+    "workloadPidsMax": {
+      "oneOf": [{ "const": 0 }, { "type": "integer", "minimum": 32, "maximum": 1048576 }]
+    },
+    "extraConfigWithWorker": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "worker": {
+          "type": "object",
+          "properties": {
+            "workloadPidsMax": { "$ref": "#/definitions/workloadPidsMax" }
+          }
+        }
+      }
+    },
     "tokenBucketLimit": {
       "type": "object", "additionalProperties": false,
       "properties": {
@@ -519,7 +534,7 @@
         "memBackend": { "enum": ["auto", "file", "uffd", "hybrid"] },
         "sharedMemfd": { "enum": ["", "off", "auto", "on"], "description": "Retired; the chart accepts only empty or off during upgrade." },
         "uffdHotset": { "type": ["boolean", "null"] },
-        "workloadPidsMax": { "oneOf": [{ "const": 0 }, { "type": "integer", "minimum": 32, "maximum": 1048576 }] },
+        "workloadPidsMax": { "$ref": "#/definitions/workloadPidsMax" },
         "sharedFS": { "$ref": "#/definitions/sharedFS" },
         "balloon": {
           "type": ["object", "null"], "additionalProperties": false,
@@ -660,7 +675,7 @@
         "enabled": { "type": "boolean" },
         "replicas": { "type": "integer", "minimum": 1 },
         "identity": { "$ref": "#/definitions/identifier" },
-        "extraConfig": { "$ref": "#/definitions/extraConfig" },
+        "extraConfig": { "$ref": "#/definitions/extraConfigWithWorker" },
         "port": { "$ref": "#/definitions/portNumber" },
         "affinity": { "type": "object" },
         "extraEnv": { "type": "array" },
@@ -1124,7 +1139,7 @@
         "updateStrategy": { "type": "object" },
         "enabled": { "type": "boolean" },
         "nodeId": { "$ref": "#/definitions/identifier" },
-        "extraConfig": { "$ref": "#/definitions/extraConfig" },
+        "extraConfig": { "$ref": "#/definitions/extraConfigWithWorker" },
         "otlpHeaders": { "$ref": "#/definitions/existingSecretFile" },
         "useKubeNodeNameAsId": { "type": "boolean" },
         "port": { "$ref": "#/definitions/portNumber" },

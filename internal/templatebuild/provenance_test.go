@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -45,6 +47,51 @@ func TestSanitizeRecordPreservesRecipeIdentity(t *testing.T) {
 	}
 }
 
+func TestSanitizeRecordRedactsLegacyDiagnostics(t *testing.T) {
+	const raw = "abc123 abc ! xy 42 éé ##"
+	const safe = "[REDACTED] [REDACTED] [REDACTED] [REDACTED] 42 éé [REDACTED]"
+	rec := BuildRecord{
+		Spec: BuildSpec{TemplateID: "abc123", BuildArgs: map[string]string{
+			"OPTION": "abc123", "OTHER": "abc", "api_key": "!", "MiXeD_PaSsWoRd": "xy",
+			"VERSION": "42", "LOCALE": "éé", "EMPTY_TOKEN": "", "DB_PASS": "##",
+		}},
+		Error: raw, Logs: []string{"no match", raw}, SyncErrors: map[string]string{"abc123": raw, "other": "no match"},
+	}
+	got := SanitizeRecord(rec)
+	if got.Error != safe || !slices.Equal(got.Logs, []string{"no match", safe}) ||
+		got.SyncErrors["abc123"] != safe || got.SyncErrors["other"] != "no match" ||
+		got.Spec.TemplateID != rec.Spec.TemplateID || got.Spec.BuildArgs != nil || !got.Spec.HasBuildArgs {
+		t.Fatalf("unexpected sanitized record: %+v", got)
+	}
+	if rec.Error != raw || rec.Logs[1] != raw || rec.SyncErrors["abc123"] != raw || rec.Spec.BuildArgs["OPTION"] != "abc123" {
+		t.Fatalf("sanitization mutated its input: %+v", rec)
+	}
+}
+
+func TestBuildArgRedactionDoesNotExposeShortValueInMarker(t *testing.T) {
+	redact := newBuildArgRedactor(map[string]string{"TOKEN": "A"})
+	got := redact.replace("received A")
+	if !strings.HasPrefix(got, "received ") || strings.Contains(got, "A") || got == "received " || redact.replace(got) != got {
+		t.Fatalf("redaction marker was unsafe or unstable: %q", got)
+	}
+}
+
+func TestLineWriterRedactsSplitArgumentsBeforeTruncating(t *testing.T) {
+	var lines []string
+	w := lineWriter{
+		logf:   func(line string) { lines = append(lines, line) },
+		redact: newBuildArgRedactor(map[string]string{"OPTION": "abcDEFG", "OTHER": "abc"}),
+	}
+	prefix := string(bytes.Repeat([]byte("."), maxBuildLogBytes-2))
+	for _, chunk := range []string{prefix + "a", "bc", "DE", "FG\nabc", "\nabc", "DEFG"} {
+		_, _ = w.Write([]byte(chunk))
+	}
+	w.flush()
+	if want := []string{prefix + "[R", "[REDACTED]", "[REDACTED]"}; !slices.Equal(lines, want) {
+		t.Fatalf("streamed diagnostics = %q; want %q", lines, want)
+	}
+}
+
 func TestMemoryMetadataScrubsArgumentsBeforeStorage(t *testing.T) {
 	m := &memoryMetadata{names: make(map[string]*BuildRecord)}
 	rec := BuildRecord{BuildID: "first", Status: StatusBuilding, Spec: BuildSpec{
@@ -56,7 +103,9 @@ func TestMemoryMetadataScrubsArgumentsBeforeStorage(t *testing.T) {
 	if m.names["app"].Spec.BuildArgs != nil {
 		t.Fatal("reservation retained execution arguments")
 	}
-	rec.Status = StatusReady
+	rec.Status = StatusError
+	rec.Error = "build failed using private"
+	rec.SyncErrors = map[string]string{"node": "refused private"}
 	if err := m.UpdateTemplateBuild(t.Context(), rec); err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +117,8 @@ func TestMemoryMetadataScrubsArgumentsBeforeStorage(t *testing.T) {
 		t.Fatalf("summary: %+v, %v", rows, err)
 	}
 	got, err := m.LookupTemplate(t.Context(), "alias")
-	if err != nil || got.Spec.Dockerfile != rec.Spec.Dockerfile || got.Spec.BuildArgs != nil || !got.Spec.HasBuildArgs {
+	if err != nil || got.Spec.Dockerfile != rec.Spec.Dockerfile || got.Spec.BuildArgs != nil || !got.Spec.HasBuildArgs ||
+		got.Error != "build failed using [REDACTED]" || got.SyncErrors["node"] != "refused [REDACTED]" {
 		t.Fatalf("detail: %+v, %v", got, err)
 	}
 }
