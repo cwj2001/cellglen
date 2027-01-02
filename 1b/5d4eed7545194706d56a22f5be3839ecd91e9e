@@ -1,0 +1,23 @@
+CHANGELOG.md
+  s_efcd1ca014a8b8::t_dccab3d2168be0 11
+scripts/check-versions.py
+  s_efcd1ca014a8b8::t_02ba527fc135c8 43-45
+scripts/test_check_versions.py
+  s_efcd1ca014a8b8::t_ac0c41a0e00ef1 21,48-63
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1b5d4eed7545194706d56a22f5be3839ecd91e9e",
+  "prompts": {},
+  "sessions": {
+    "s_efcd1ca014a8b8": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "109a01d8-4f08-4a26-b649-fc3a5dbe4622",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
