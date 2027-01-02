@@ -22,6 +22,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+
+	"github.com/cwj2001/cellglen/internal/fctemplate"
 )
 
 const (
@@ -318,6 +320,9 @@ func (b *RemotePoolBuilder) BuildAndPublish(ctx context.Context, req BuildReques
 	for _, candidate := range candidates {
 		if candidate.status.AvailableSlots == 0 {
 			break
+		}
+		if spec.Preset == fctemplate.CodeInterpreterPresetName && candidate.status.Vsock {
+			continue
 		}
 		manifest, retry, err := b.dispatch(ctx, candidate.endpoint, req, payload, logf)
 		if !retry {

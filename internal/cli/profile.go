@@ -13,6 +13,8 @@ import (
 	"reflect"
 	"strings"
 	"syscall"
+
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 )
 
 var errInput = errors.New("invalid private input or configuration")
@@ -79,6 +81,7 @@ type profile struct {
 	ClusterID         string `json:"clusterId"`
 	ManagementOrigin  string `json:"managementOrigin"`
 	DataOrigin        string `json:"dataOrigin"`
+	SandboxDomain     string `json:"sandboxDomain,omitempty"`
 	CAFile            string `json:"caFile"`
 	ManagementKeyFile string `json:"managementKeyFile"`
 	OperatorTLS       struct {
@@ -488,6 +491,14 @@ func loadProfile(path, name string) (profile, error) {
 	for n, q := range f.Profiles {
 		if strings.TrimSpace(n) == "" || q.ClusterID == "" || !validOrigin(q.ManagementOrigin) || (q.DataOrigin != "" && !validOrigin(q.DataOrigin)) || q.Timeout < 0 || q.Timeout > 300 {
 			return p, hintErr("invalid profile fields in " + safePathForDiag(path))
+		}
+		domain, err := guestproxy.NormalizeSandboxDomain(q.SandboxDomain)
+		if err != nil {
+			return p, hintErr("invalid profile sandboxDomain in " + safePathForDiag(path))
+		}
+		if domain != q.SandboxDomain {
+			q.SandboxDomain = domain
+			f.Profiles[n] = q
 		}
 		if !filepath.IsAbs(q.CAFile) || (q.ManagementKeyFile != "" && !filepath.IsAbs(q.ManagementKeyFile)) || (q.OperatorTLS.CertFile == "") != (q.OperatorTLS.KeyFile == "") || (q.OperatorTLS.CertFile != "" && (!filepath.IsAbs(q.OperatorTLS.CertFile) || !filepath.IsAbs(q.OperatorTLS.KeyFile))) {
 			return p, hintErr("profile certificate/key paths must be absolute in " + safePathForDiag(path))

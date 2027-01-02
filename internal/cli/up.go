@@ -33,6 +33,7 @@ type upOptions struct {
 	recipe             templatePreset
 	listen             string
 	sandboxDomain      string
+	httpPorts          []int
 	memoryPoolMB       int
 	memoryPoolExplicit bool
 	enableDiskQuota    bool
@@ -185,11 +186,14 @@ func defaultUpEnv() upEnv {
 // for docker/podman/tar/mkfs.ext4) and hands off a 0600 regular file owned by
 // target inside a private 0700 staging directory under <deployDir>/templates.
 func buildRootfsAsRootForUser(ctx context.Context, exePath, deployDir string, preset templatePreset, withS3FS bool, target upServiceUser, out, diag io.Writer) (string, func(), error) {
-	sourceDir, err := locateTemplateSourceForExe("", exePath)
+	opts := fctemplate.BuildOptions{WithS3FS: withS3FS, Stdout: out, Stderr: diag}
+	fctemplate.ApplyPresetDefaults(&opts, preset.name)
+	var err error
+	opts.Source, err = locateTemplateRecipe("", exePath, false, opts.WithCodeInterpreter)
 	if err != nil {
 		return "", nil, err
 	}
-	envdPath, err := locateEnvdForExe("", exePath)
+	opts.Envd, err = locateEnvdForExe("", exePath)
 	if err != nil {
 		return "", nil, err
 	}
@@ -211,19 +215,7 @@ func buildRootfsAsRootForUser(ctx context.Context, exePath, deployDir string, pr
 		return "", nil, err
 	}
 	diskPath := filepath.Join(stageDir, "rootfs.ext4")
-	err = fctemplate.BuildRootfs(ctx, fctemplate.BuildOptions{
-		Envd:                envdPath,
-		Source:              sourceDir,
-		BaseImage:           preset.baseImage,
-		WithS3FS:            withS3FS,
-		WithCodeInterpreter: preset.withCodeInterpreter,
-		VCPUs:               1,
-		Memory:              preset.memory,
-		DiskMiB:             preset.diskSizeMiB,
-		Stdout:              out,
-		Stderr:              diag,
-	}, diskPath)
-	if err != nil {
+	if err := fctemplate.BuildRootfs(ctx, opts, diskPath); err != nil {
 		cleanup()
 		return "", nil, err
 	}
@@ -325,6 +317,8 @@ func parseUpArgs(args []string) (upOptions, helpKind, error) {
 	f.StringVar(&o.preset, "preset", "base", "")
 	f.StringVar(&o.listen, "listen", "127.0.0.1:8443", "")
 	f.StringVar(&o.sandboxDomain, "sandbox-domain", "", "")
+	var httpPortFlags stringList
+	f.Var(&httpPortFlags, "http-port", "")
 	f.IntVar(&o.memoryPoolMB, "memory-pool-mb", 0, "")
 	f.BoolVar(&o.enableDiskQuota, "enable-disk-quota", false, "")
 	f.BoolVar(&o.withS3FS, "with-s3fs", false, "")
@@ -353,6 +347,10 @@ func parseUpArgs(args []string) (upOptions, helpKind, error) {
 		return o, helpNone, err
 	}
 	o.sandboxDomain = domain
+	o.httpPorts, err = parseHTTPPortFlags(httpPortFlags)
+	if err != nil {
+		return o, helpNone, err
+	}
 	f.Visit(func(fl *flag.Flag) {
 		if fl.Name == "memory-pool-mb" {
 			o.memoryPoolExplicit = true
@@ -449,6 +447,9 @@ func buildUpSudoHint(opts upOptions, exePath, username string) string {
 	if opts.sandboxDomain != "" {
 		parts = append(parts, "--sandbox-domain", opts.sandboxDomain)
 	}
+	for _, port := range opts.httpPorts {
+		parts = append(parts, "--http-port", strconv.Itoa(port))
+	}
 	if opts.memoryPoolExplicit {
 		parts = append(parts, "--memory-pool-mb", strconv.Itoa(opts.memoryPoolMB))
 	}
@@ -543,7 +544,17 @@ func executeUp(ctx context.Context, opts upOptions, mode string, diag io.Writer,
 		"--node-uid", strconv.Itoa(targetUser.UID),
 		"--set-default-profile",
 	}
+	if opts.preset != "base" {
+		initArgs = append(initArgs, "--template-alias", "base="+templateID)
+	}
+	for _, port := range opts.httpPorts {
+		initArgs = append(initArgs, "--http-port", strconv.Itoa(port))
+	}
 	if preset.withCodeInterpreter {
+		const codeInterpreterPort = 49999
+		if !slices.Contains(opts.httpPorts, codeInterpreterPort) {
+			initArgs = append(initArgs, "--http-port", strconv.Itoa(codeInterpreterPort))
+		}
 		initArgs = append(initArgs, "--memory-mb", strconv.Itoa(preset.memory), "--disk-mb", strconv.Itoa(preset.diskSizeMiB))
 	}
 	if opts.sandboxDomain != "" {

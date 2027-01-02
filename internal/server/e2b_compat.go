@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -15,9 +16,11 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/phasetrace"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 )
 
 type volumeMount struct {
@@ -31,6 +34,31 @@ func (s *sandboxGateway) notImplemented(w http.ResponseWriter, r *http.Request) 
 
 func (s *sandboxGateway) unmatched(w http.ResponseWriter, r *http.Request) {
 	reject(w, http.StatusNotFound, "not found")
+}
+
+// Dispatch by field presence, not value: a malformed native operation must
+// never become an implicit connect. Each handler retains its strict schema.
+func (s *sandboxGateway) e2bResume(w http.ResponseWriter, r *http.Request) {
+	var raw json.RawMessage
+	if managementjson.DecodeOptional(w, r, &raw, 64<<10) != nil {
+		reject(w, http.StatusBadRequest, "invalid resume request")
+		return
+	}
+	if len(raw) == 0 {
+		raw = json.RawMessage("{}")
+	}
+	fields, err := decodeStrictJSONObject(raw)
+	if err != nil {
+		reject(w, http.StatusBadRequest, "invalid resume request")
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	r.ContentLength = int64(len(raw))
+	if _, native := fields["operationID"]; native {
+		s.resume(w, r)
+		return
+	}
+	s.connect(w, r)
 }
 
 // e2bPause implements E2B v2.55.0 POST /sandboxes/{id}/pause (204, 409 if already paused).
@@ -759,12 +787,20 @@ func (s *sandboxGateway) e2bTemplateAlias(w http.ResponseWriter, r *http.Request
 		reject(w, http.StatusNotFound, "template not found")
 		return
 	}
-	catalog, builds, err := s.visibleTemplates(r.Context(), true)
-	if rec := builds[alias]; rec != nil {
-		alias = rec.Spec.TemplateID
+	resolved, _, _, err := s.resolveUserTemplateAlias(r.Context(), alias)
+	if errors.Is(err, templatebuild.ErrNotReady) || errors.Is(err, templatebuild.ErrDeleting) {
+		reject(w, http.StatusNotFound, "template not found")
+		return
 	}
+	if err != nil {
+		templateBuildError(w, err)
+		return
+	}
+	catalog, _, err := s.visibleTemplates(r.Context(), true)
 	for _, entry := range catalog.Templates {
-		if entry.TemplateID == alias && !entry.degradedOnly {
+		// An unrelated static entry remains discoverable during an outage,
+		// but a partial namespace never authorizes alias substitution.
+		if entry.TemplateID == resolved && !entry.degradedOnly && (err == nil || resolved == alias) {
 			writeJSON(w, http.StatusOK, map[string]any{"templateID": entry.TemplateID, "public": true, "readyNodes": entry.ReadyNodes})
 			return
 		}

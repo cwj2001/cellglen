@@ -993,6 +993,9 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 		observability.MarkTraceAuthorized(r.Context())
 	}
 	transport.relay = true
+	if selection.TrafficToken != "" {
+		r = r.WithContext(guestproxy.WithTrafficTokenAuth(r.Context(), selection.TrafficToken))
+	}
 	r, finishStreamIO := guestproxy.BindStreamIO(w, r)
 	defer finishStreamIO()
 	if selection.WebSocket {

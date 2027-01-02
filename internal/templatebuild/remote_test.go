@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/testpg"
@@ -52,6 +53,69 @@ func TestRemoteManagerNegotiatesBuilderProfile(t *testing.T) {
 	p, err := m.BuilderProfile(t.Context())
 	if err != nil || p.Arch != runtime.GOARCH || !p.OCINative {
 		t.Fatalf("remote image profile: %+v, %v", p, err)
+	}
+}
+
+func TestRemoteInterpreterUsesCompatibleBuilderAndPublishesLaunchPlan(t *testing.T) {
+	serverTLS, clientTLS := remoteTLSFixture(t)
+	artifacts := templatebuild.StoreConfig{LocalDir: t.TempDir()}
+	dir := t.TempDir()
+	isolated, err := templatebuild.NewTestBuilderServer(templatebuild.BuilderDaemonConfig{
+		ID: "vsock", Listen: "localhost:0", WorkDir: dir, Store: artifacts, TLS: serverTLS, MaxConcurrentBuilds: 2,
+		Firecracker: templatebuild.FirecrackerBuildConfig{
+			Vsock: true, Helper: filepath.Join(dir, "helper"), Envd: filepath.Join(dir, "envd"), Source: filepath.Join(dir, "source"),
+		},
+	}, templatebuild.FakeBuilder{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var incompatibleDispatches atomic.Int32
+	first := remoteWrappedDaemon(t, isolated, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == remoteBuildPath {
+			incompatibleDispatches.Add(1)
+		}
+		isolated.ServeHTTP(w, r)
+	}))
+	daemon := remoteDaemon(t, "interpreter", 1, serverTLS, artifacts, templatebuild.FakeBuilder{})
+	second := remoteWrappedDaemon(t, daemon, daemon)
+	m, err := templatebuild.NewManager(remoteManagerConfig(artifacts, clientTLS, first.URL, second.URL), nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	build, err := m.StartBuild(t.Context(), templatebuild.BuildSpec{TemplateID: "notebook", Preset: "code-interpreter", DiskSizeMB: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitRemoteFixture(t, m, build, templatebuild.StatusReady)
+	if incompatibleDispatches.Load() != 0 {
+		t.Fatal("interpreter request sent to a vsock builder")
+	}
+	artifactStore, err := templatebuild.OpenStore(artifacts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, manifest, err := artifactStore.OpenBundle(t.Context(), build.Spec.TemplateID, build.BuildID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bundle.Close()
+	dest := t.TempDir()
+	if _, err := templatebuild.UnpackBundle(t.Context(), bundle, manifest, dest); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dest, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var app imagespec.Manifest
+	if err := json.Unmarshal(data, &app); err != nil {
+		t.Fatal(err)
+	}
+	if p := app.Launch; p == nil || p.Mode != imagespec.ApplicationMode || p.User != "user" ||
+		!slices.Equal(p.Command, []string{"/bin/sh", "-c", "/usr/local/bin/cellglen-code-interpreter"}) ||
+		p.Readiness == nil || p.Readiness.Kind != "http" || p.Readiness.Port != 49999 || p.Readiness.Path != "/health" {
+		t.Fatalf("remote bundle launch plan: %+v", p)
 	}
 }
 

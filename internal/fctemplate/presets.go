@@ -4,7 +4,11 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+
+	"github.com/cwj2001/cellglen/internal/imagespec"
 )
+
+const CodeInterpreterPresetName = "code-interpreter"
 
 type PresetSpec struct {
 	Name                   string
@@ -44,7 +48,7 @@ func Presets() []PresetSpec {
 		{Name: "python", DefaultID: "python", BaseImage: "python:3.12-alpine", Description: "Python 3.12 on Alpine", RecommendedMemoryMiB: 512, RecommendedDiskMiB: 1024},
 		{Name: "node", DefaultID: "node", BaseImage: "node:22-alpine", Description: "Node.js 22 on Alpine", RecommendedMemoryMiB: 512, RecommendedDiskMiB: 1024},
 		{
-			Name: "code-interpreter", DefaultID: "code-interpreter", BaseImage: "python:3.12-slim",
+			Name: CodeInterpreterPresetName, DefaultID: CodeInterpreterPresetName, BaseImage: "python:3.12-slim",
 			Description:            "Python with preinstalled scientific and plotting packages",
 			IncludeCodeInterpreter: true,
 			PythonPackages:         []string{"numpy", "pandas", "matplotlib", "pillow"},
@@ -64,6 +68,38 @@ func LookupPreset(name string) (PresetSpec, bool) {
 		}
 	}
 	return PresetSpec{}, false
+}
+
+// ApplyPresetDefaults expands a stock preset without replacing explicit build
+// geometry or application commands. The browser recipe has its own options.
+func ApplyPresetDefaults(o *BuildOptions, presetName string) {
+	if presetName == "" || presetName == BrowserPresetName {
+		return
+	}
+	p, ok := LookupPreset(presetName)
+	if !ok {
+		return
+	}
+	if o.BaseImage == "" {
+		o.BaseImage = p.BaseImage
+	}
+	if o.VCPUs == 0 {
+		o.VCPUs = 1
+	}
+	if o.Memory == 0 {
+		o.Memory = p.RecommendedMemoryMiB
+	}
+	if o.DiskMiB == 0 {
+		o.DiskMiB = p.RecommendedDiskMiB
+	}
+	o.WithCodeInterpreter = p.IncludeCodeInterpreter
+	if !o.WithCodeInterpreter {
+		return
+	}
+	if o.StartCmd == "" {
+		o.StartCmd = "/usr/local/bin/cellglen-code-interpreter"
+	}
+	o.readiness = imagespec.Probe{Kind: "http", Port: 49999, Path: "/health", TimeoutSeconds: 30}
 }
 
 func PresetNames() []string {

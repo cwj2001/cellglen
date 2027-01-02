@@ -65,6 +65,9 @@ func decodeConfig(source io.Reader) (Config, error) {
 	if err := cfg.validatePostgresPool(); err != nil {
 		return cfg, err
 	}
+	if err := ValidateTemplateAliases(cfg.TemplateAliases); err != nil {
+		return cfg, err
+	}
 	return cfg, validateSchedulingConfig(cfg)
 }
 
@@ -263,6 +266,9 @@ func (cfg *Config) normalizeScopedPortCookie() error {
 // NormalizeConfigFields applies controller defaults and validates configuration
 // fields without reading referenced files or constructing runtime resources.
 func NormalizeConfigFields(cfg Config) (Config, error) {
+	if err := ValidateTemplateAliases(cfg.TemplateAliases); err != nil {
+		return cfg, err
+	}
 	if err := cfg.validateSpawnConfig(); err != nil {
 		return cfg, err
 	}

@@ -419,6 +419,50 @@ func TestUpLiveExecutionPrivilegeDropAndIdempotency(t *testing.T) {
 	}
 }
 
+func TestUpPassesPresetOnboardingToInitAndCapture(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		preset    string
+		portFlags []string
+		wantPorts []int
+		wantAlias string
+	}{
+		{name: "base does not alias itself", preset: "base"},
+		{name: "other preset aliases base", preset: "python", wantAlias: "python"},
+		{name: "interpreter gets its private port", preset: "code-interpreter", wantAlias: "code-interpreter", wantPorts: []int{49999}},
+		{name: "explicit app port is preserved", preset: "code-interpreter", wantAlias: "code-interpreter", portFlags: []string{"--http-port", "8080"}, wantPorts: []int{8080, 49999}},
+		{name: "explicit interpreter port is not repeated", preset: "code-interpreter", wantAlias: "code-interpreter", portFlags: []string{"--http-port=49999", "--http-port=8080"}, wantPorts: []int{49999, 8080}},
+		{name: "base allows an explicit app port", preset: "base", portFlags: []string{"--http-port=8080"}, wantPorts: []int{8080}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, state := newFakeUpEnv(0, "alice")
+			runAsUser := env.runAsUser
+			env.runAsUser = func(ctx context.Context, u upServiceUser, exe string, args []string, out, diag io.Writer) error {
+				if args[0] == "init" {
+					opts, _, err := parseInitArgs(args[1:])
+					if err != nil {
+						t.Fatalf("generated invalid init flags: %v", err)
+					}
+					if opts.sandboxDomain != "apps.example" || !slices.Equal(opts.httpPorts, tc.wantPorts) ||
+						opts.templateAliases["base"] != tc.wantAlias || (tc.wantAlias == "" && len(opts.templateAliases) != 0) {
+						t.Fatalf("wrong init config: domain=%q ports=%v aliases=%v", opts.sandboxDomain, opts.httpPorts, opts.templateAliases)
+					}
+				}
+				return runAsUser(ctx, u, exe, args, out, diag)
+			}
+			args := append([]string{"--preset", tc.preset, "--memory-pool-mb", "3072", "--sandbox-domain", "Apps.Example"}, tc.portFlags...)
+			var diag bytes.Buffer
+			if exit := runUpWithEnv(t.Context(), args, "table", io.Discard, &diag, env); exit != 0 {
+				t.Fatalf("up: exit=%d diag=%s", exit, &diag)
+			}
+			if len(state.userCalls) != 3 || !strings.Contains(state.userCalls[2], ":template build --preset "+tc.preset+" ") ||
+				!strings.Contains(state.userCalls[2], "--rootfs ") {
+				t.Fatalf("preset or prebuilt rootfs missing from capture: %v", state.userCalls)
+			}
+		})
+	}
+}
+
 func TestUpHelpAdvertisesOnlySupportedPresets(t *testing.T) {
 	var out, diag bytes.Buffer
 	if code := Run(t.Context(), []string{"up", "--help"}, bytes.NewReader(nil), &out, &diag); code != 0 {

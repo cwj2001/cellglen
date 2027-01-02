@@ -60,11 +60,19 @@ After abnormal runtime termination, authorized E2B guest routes (`/health`, `/fi
 | Vault values | `Secret` | `Secret` / `AsyncSecret` | `/secrets` accepts values but only returns metadata. Use a deployment-bound SDK client or explicit CellGlen connection options. A rule resolved for a running sandbox uses the value from when the rule was applied. Reapply the complete policy to activate a rotated value. |
 | Static credential routes | Raw HTTP or CLI | Raw HTTP or CLI | Use native `egress.credentialRoutes` or `cellglen sandbox create --credential`. These are operator-defined routes backed by private host files, separate from the encrypted vault. |
 
+### Optional E2B Code Interpreter
+
+A newly built `code-interpreter` preset starts an unprivileged application on **authenticated HTTP port 49999**, not in `envd`. It includes NumPy, pandas, matplotlib and Pillow. Other presets do not start this service. `up --preset code-interpreter` declares the port on a new installation. When configuring nodes manually, declare it in `httpPorts`, **never** in `publicAppPorts`.
+
+- The [Python example](https://github.com/cwj2001/cellglen/tree/main/examples/e2b-code-interpreter) pairs `e2b==2.55.0` with `e2b-code-interpreter==2.10.3`. Loopback coverage exercises the port-49999 wire contract, not a live VM or every Code Interpreter SDK release. This is a Python and Bash service, not a full Jupyter server. It supports context creation, listing, restart and deletion, streaming output and errors, rich Python display and figure capture. There are up to 16 contexts and 16 concurrent connections, a 4 MiB request limit and bounded output. A disconnect or timeout can terminate the context worker and lose its state.
+- Create, connect and explicit resume descriptors include `trafficAccessToken`. Send it as `E2b-Traffic-Access-Token` to declared HTTP applications. Both credentials must match if `X-Access-Token` is also supplied. The traffic credential cannot authorize `envd` (49983) or TCP. List, inspect and suspend do not issue these credentials.
+- Fresh creates (including batch items) and `GET /templates/aliases/{alias}` prefer an exact managed or static name, then one configured `templateAliases` mapping, then `code-interpreter-v1` → `code-interpreter` when the latter exists. New non-base `up` deployments map `base` to their template. These mappings do not change pinned restores or failover.
+- `POST /sandboxes/{id}/connect` and `/resume` support E2B connect bodies. A resume with `operationID` instead invokes native resume. Network updates accept either `allowInternetAccess` or `allow_internet_access`, not both, and only `false` for `allowPublicTraffic`.
+
 ### Separate extensions and out-of-scope cloud surfaces
 
 | Surface | Boundary |
 | --- | --- |
-| Code Interpreter / REPL SDKs | Newly built `code-interpreter` templates preinstall `numpy`, `pandas`, `matplotlib` and `pillow`. Run Python through ordinary guest commands. The custom persistent kernel protocol is retired; the E2B Code Interpreter SDK and its `runCode` / `run_code` session protocol are not supported. |
 | Native volumes, checkpoints, rewind, RL rollouts & raw TCP | CellGlen extensions documented in the [HTTP API](api.md): writable `virtio-blk` workspace volumes (`/v2/volumes`), same-ID in-place `rewind`, `fork-from-step`, `POST /v2/sandboxes/batch`, deterministic rollouts, create intents, S3 checkpoints, and authenticated `tcpPorts` raw TCP tunnels (`cellglen tcp forward`). HTTP `CONNECT` returns `403`. |
 | Guest `/workspace/checkpoints` | Removed. Use Git for file history or VM [step checkpoints and rewind](api.md#step-checkpoints-and-rewind) for execution state. Upgrading does not delete existing `/.workspace-checkpoints` directories on persistent guest disks. Back up any files you need before removing them manually. |
 | Teams, billing, cloud IAM, webhooks, desktop and browser SDKs | Outside the supported surface. |

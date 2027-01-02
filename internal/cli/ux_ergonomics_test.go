@@ -72,7 +72,7 @@ func TestKubectlStyleHelpAndAdvancedHelp(t *testing.T) {
 
 	// 3. Primary command groups return clean per-group help with Examples and zero config reads.
 	groups := []string{
-		"up", "serve", "cluster", "service", "host", "doctor", "artifacts", "init", "upgrade",
+		"up", "serve", "cluster", "service", "host", "doctor", "artifacts", "init", "env", "ca", "upgrade",
 		"template", "sandbox", "exec", "file", "snapshot", "checkpoint",
 		"node", "egress", "diagnostics", "config",
 	}

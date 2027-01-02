@@ -309,8 +309,16 @@ func TestValidateBuildOptionsRejections(t *testing.T) {
 		{"explicit s3fs conflict", func(o *BuildOptions) {
 			o.WithS3FS, o.BuildArgs = true, map[string]string{"INCLUDE_S3FS": "0"}
 		}},
-		{"explicit code interpreter conflict", func(o *BuildOptions) {
-			o.WithCodeInterpreter, o.BuildArgs = true, map[string]string{"INCLUDE_CODE_INTERPRETER": "0"}
+		{"reserved interpreter arg without preset", func(o *BuildOptions) {
+			o.BuildArgs = map[string]string{"INCLUDE_CODE_INTERPRETER": "1"}
+		}},
+		{"reserved interpreter arg with preset", func(o *BuildOptions) {
+			ApplyPresetDefaults(o, CodeInterpreterPresetName)
+			o.BuildArgs = map[string]string{"INCLUDE_CODE_INTERPRETER": "0"}
+		}},
+		{"code interpreter with vsock", func(o *BuildOptions) {
+			ApplyPresetDefaults(o, CodeInterpreterPresetName)
+			o.Vsock = true
 		}},
 		{"oversized start command", func(o *BuildOptions) { o.StartCmd = strings.Repeat("a", 2049) }},
 		{"start command NUL", func(o *BuildOptions) { o.StartCmd = "echo \x00" }},
@@ -393,6 +401,52 @@ func TestPrepareInlineBuildContext(t *testing.T) {
 		if !strings.Contains(suffix, fragment) {
 			t.Errorf("composed recipe missing %q", fragment)
 		}
+	}
+}
+
+func TestInterpreterPresetBuildIsolation(t *testing.T) {
+	source, err := filepath.Abs("../../scripts/fc-template")
+	if err != nil {
+		t.Fatal(err)
+	}
+	envd := filepath.Join(t.TempDir(), "envd")
+	if err := os.WriteFile(envd, []byte("guest envd"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"base", "python", "node", "browser", "vsock", CodeInterpreterPresetName} {
+		t.Run(name, func(t *testing.T) {
+			work := t.TempDir()
+			o := BuildOptions{Source: source, Envd: envd, Out: work, Vsock: name == "vsock"}
+			switch name {
+			case BrowserPresetName:
+				p := DefaultBrowserPreset()
+				o.Browser, o.VCPUs, o.Memory, o.DiskMiB = &p, p.VCPUs, p.MemoryMiB, p.DiskMiB
+			case "vsock":
+				ApplyPresetDefaults(&o, "base")
+			default:
+				ApplyPresetDefaults(&o, name)
+			}
+			if err := ValidateBuildOptions(o); err != nil {
+				t.Fatal(err)
+			}
+			if err := prepareBuildContext(o, work); err != nil {
+				t.Fatal(err)
+			}
+			if err := WriteAppManifest(o); err != nil {
+				t.Fatal(err)
+			}
+			argv := ContainerBuildArgsWithOptions("image", work, o)
+			wantInterpreter := name == CodeInterpreterPresetName
+			if got := slices.Contains(argv, "INCLUDE_CODE_INTERPRETER=1"); got != wantInterpreter {
+				t.Fatalf("interpreter package stage selected = %t, build argv: %q", got, argv)
+			}
+			for _, asset := range []string{"codeinterp_server.py", applicationLauncher, "manifest.json"} {
+				_, err := os.Stat(filepath.Join(work, asset))
+				if wantInterpreter && err != nil || !wantInterpreter && !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("unexpected %s in build output: %v", asset, err)
+				}
+			}
+		})
 	}
 }
 

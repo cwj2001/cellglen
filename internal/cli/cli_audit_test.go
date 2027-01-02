@@ -148,7 +148,7 @@ func TestCLIInvalidArgumentsReturnActionableHintsBeforeProfileLoad(t *testing.T)
 
 func TestCLIHelpListsSandboxNetworkAndAllGroupsRenderHelp(t *testing.T) {
 	groups := []string{
-		"up", "artifacts", "init", "cluster", "host", "service", "serve", "doctor",
+		"up", "artifacts", "init", "env", "ca", "cluster", "host", "service", "serve", "doctor",
 		"template", "sandbox", "exec", "file", "tcp", "snapshot", "checkpoint",
 		"node", "secret", "egress", "diagnostics", "config",
 	}
@@ -207,21 +207,44 @@ func TestCLIHelpListsSandboxNetworkAndAllGroupsRenderHelp(t *testing.T) {
 	}
 }
 
+func TestRemoteRefusalDoesNotEchoNestedSandboxTokens(t *testing.T) {
+	for _, field := range []string{"envdAccessToken", "TrAfFiCAccessToken"} {
+		t.Run(field, func(t *testing.T) {
+			const secret = "private-sandbox-capability"
+			data := map[string]any{
+				"code": "bad_request", "message": "refused " + secret, "hint": "do not expose " + secret,
+				"nested": []any{map[string]any{field: secret}},
+			}
+			got := remoteJSONError(data, http.StatusBadRequest, "", nil)
+			if got.ServerCode != "bad_request" || got.Message != "" || got.Hint != "" {
+				t.Fatalf("wrong safe refusal: %+v", got)
+			}
+		})
+	}
+}
+
 func TestCLIBatch2HardeningRegressions(t *testing.T) {
 	// 1. sandbox connect returning HTTP 201 (wake from pause/hibernate) succeeds,
 	//    writes handle with real token, and redacts token in receipt!
 	var connectSecret = "tok-super-secret-wake-201"
+	const trafficSecret = "private-traffic-capability"
 	h := newOpsHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v2/sandboxes/sbx-wake/connect":
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"sandboxID":       "sbx-wake",
-				"templateID":      "base",
-				"state":           "running",
-				"envdAccessToken": connectSecret,
-				"envdVersion":     "0.10.0+cellglen.native1",
+				"sandboxID":          "sbx-wake",
+				"templateID":         "base",
+				"state":              "running",
+				"envdAccessToken":    connectSecret,
+				"trafficAccessToken": trafficSecret,
+				"envdVersion":        "0.10.0+cellglen.native1",
+				"nested": []any{map[string]any{
+					"envdAccessToken":    connectSecret + "-nested",
+					"TrAfFiCAccessToken": trafficSecret + "-nested",
+					"state":              "running",
+				}},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/files":
 			w.WriteHeader(http.StatusNotFound)
@@ -254,8 +277,19 @@ func TestCLIBatch2HardeningRegressions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(receiptBytes), connectSecret) {
-		t.Fatalf("sandbox connect receipt leaked raw envdAccessToken: %s", string(receiptBytes))
+	output, err := json.Marshal(env["data"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range [][]byte{output, receiptBytes, []byte(diag)} {
+		for _, secret := range []string{connectSecret, trafficSecret, "envdAccessToken", "trafficAccessToken"} {
+			if bytes.Contains(bytes.ToLower(data), []byte(strings.ToLower(secret))) {
+				t.Fatal("sandbox connect emitted a sandbox token or its field")
+			}
+		}
+	}
+	if !bytes.Contains(output, []byte(`"nested":[{"state":"running"}]`)) {
+		t.Fatalf("redaction discarded unrelated response data: %s", output)
 	}
 	handlePath, _ := env["handle"].(string)
 	if handlePath == "" {
@@ -264,6 +298,9 @@ func TestCLIBatch2HardeningRegressions(t *testing.T) {
 	handleBytes, err := os.ReadFile(handlePath)
 	if err != nil || !strings.Contains(string(handleBytes), connectSecret) {
 		t.Fatalf("handle file missing real token: err=%v", err)
+	}
+	if bytes.Contains(handleBytes, []byte(trafficSecret)) {
+		t.Fatal("command persisted traffic token in an envd handle")
 	}
 
 	// 2. Data client has Timeout == 0 (for long streaming exec) while keeping ResponseHeaderTimeout > 0.

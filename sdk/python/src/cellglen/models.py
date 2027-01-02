@@ -52,6 +52,7 @@ class SandboxInfo(Model):
     client_id: str | None = wire("clientID")
     envd_version: str | None = wire("envdVersion")
     envd_access_token: str | None = wire("envdAccessToken", secret=True)
+    traffic_access_token: str | None = wire("trafficAccessToken", secret=True)
     domain: str | None = None
     state: str | None = None
     cellglen_state: str | None = wire("cellglenState")

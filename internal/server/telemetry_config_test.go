@@ -45,6 +45,27 @@ func persistTelemetryConfig(t *testing.T, data []byte) string {
 	return path
 }
 
+func TestTemplateAliasesConfig(t *testing.T) {
+	cfg, _ := telemetryConfigFixtures()
+	cfg.TemplateAliases = make(map[string]string)
+	for i := range 64 {
+		cfg.TemplateAliases[fmt.Sprintf("alias-%d", i)] = "python"
+	}
+	if _, err := server.NormalizeConfigFields(cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.TemplateAliases["overflow"] = "python"
+	for _, aliases := range []map[string]string{
+		cfg.TemplateAliases, {"": "python"}, {"base": ""}, {"a/b": "python"},
+		{"base": "bad target"}, {"base": "base"}, {"a": "b", "b": "c"}, {"a": "b", "b": "a"},
+	} {
+		cfg.TemplateAliases = aliases
+		if _, err := server.NormalizeConfigFields(cfg); err == nil {
+			t.Errorf("accepted invalid template aliases: %v", aliases)
+		}
+	}
+}
+
 func TestUnexpectedExitSweepConfig(t *testing.T) {
 	for _, tc := range []struct{ input, want int }{{-2, 0}, {-1, -1}, {0, 5}, {1, 1}, {300, 300}, {301, 0}} {
 		controller, node := telemetryConfigFixtures()

@@ -28,6 +28,7 @@ type Config struct {
 	PostgresMaxOpenConns         PostgresPoolLimit                   `json:"postgresMaxOpenConns,omitempty"`
 	PostgresMaxIdleConns         PostgresPoolLimit                   `json:"postgresMaxIdleConns,omitempty"`
 	TemplateID                   string                              `json:"templateId"`
+	TemplateAliases              map[string]string                   `json:"templateAliases,omitempty"`
 	ManagementBodyTimeoutSeconds int                                 `json:"managementBodyTimeoutSeconds"`
 	DefaultTimeoutSeconds        int                                 `json:"defaultTimeoutSeconds"`
 	MaxTimeoutSeconds            int                                 `json:"maxTimeoutSeconds"`

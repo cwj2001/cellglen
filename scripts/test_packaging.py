@@ -44,6 +44,8 @@ def make_synthetic_release(root: Path, version: str = "v0.1.0-test", include_env
     (stage / "scripts" / "fc-template" / "init.sh").write_text("#!/bin/sh\n", encoding="utf-8")
     (stage / "scripts" / "fc-template" / "init.sh").chmod(0o755)
     (stage / "scripts" / "fc-template" / "artifacts.json").write_text("{}\n", encoding="utf-8")
+    interpreter = Path("scripts/fc-template/codeinterp_server.py")
+    (stage / interpreter).write_bytes((REPO_ROOT / interpreter).read_bytes())
 
     lines = []
     for p in sorted(stage.rglob("*")):
@@ -134,6 +136,9 @@ class PackagingAndInstallerTest(unittest.TestCase):
             self.assertTrue((prefix / "share" / "cellglen" / "NOTICE").is_file())
             self.assertTrue((prefix / "share" / "cellglen" / "THIRD_PARTY_NOTICES.txt").is_file())
             self.assertTrue((prefix / "share" / "cellglen" / "fc-template" / "Dockerfile").is_file())
+            interpreter = prefix / "share" / "cellglen" / "fc-template" / "codeinterp_server.py"
+            self.assertEqual(interpreter.read_bytes(), (REPO_ROOT / "scripts/fc-template/codeinterp_server.py").read_bytes())
+            self.assertEqual(interpreter.stat().st_mode & 0o777, 0o644)
             self.assertTrue((prefix / "share" / "cellglen" / "systemd" / "render.py").is_file())
 
             # Archive without bundled envd still installs cleanly with fallback guidance.
@@ -309,6 +314,23 @@ class PackagingAndInstallerTest(unittest.TestCase):
                     0,
                     f"large >64KiB {kind} archive bypassed check: {res.stdout}\n{res.stderr}",
                 )
+
+    def test_install_rejects_unverified_interpreter_asset(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage, _, _, _ = make_synthetic_release(root)
+            checksums = stage / "SHA256SUMS"
+            checksums.write_text(
+                "".join(line for line in checksums.read_text().splitlines(keepends=True) if "codeinterp_server.py" not in line),
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                ["bash", str(INSTALL_SCRIPT), "--dry-run", "--from-dir", str(stage), "--prefix", str(root / "prefix")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("release asset not listed in SHA256SUMS: scripts/fc-template/codeinterp_server.py", res.stderr)
 
     def test_release_workflow_pins_all_actions_by_sha(self):
         text = RELEASE_WORKFLOW.read_text(encoding="utf-8")

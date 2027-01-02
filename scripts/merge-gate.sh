@@ -46,6 +46,22 @@ python3 -B validation/merge_gate.py "$evidence/go-test.jsonl" --exit-code "$go_s
 {
   python3 -B -m unittest discover -s validation -p 'test_*.py'
   python3 -B -m unittest discover -s scripts -p 'test_*.py'
+  # These are not Python packages. Discover separately so equal module names
+  # never collide and a missing/renamed suite cannot pass with zero tests.
+  for suite in scripts/fc-template examples/e2b-code-interpreter \
+    examples/smolagents-code-agent examples/langgraph-sandbox-agent examples/zero-trust-demo; do
+    echo "Testing $suite"
+    python3 -B - "$suite" <<'PY'
+import sys
+import unittest
+
+suite = unittest.defaultTestLoader.discover(sys.argv[1], pattern="test_*.py")
+if not suite.countTestCases():
+    sys.exit(f"No tests collected in {sys.argv[1]}")
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+sys.exit(not result.wasSuccessful())
+PY
+  done
   if python3 -B -c 'import pytest, httpx' 2>/dev/null; then
     PYTHONPATH=sdk/python/src:sdk/python/tests python3 -B -m pytest -p no:cacheprovider sdk/python/tests
   else

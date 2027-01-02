@@ -51,7 +51,13 @@ Provision a separate caller-owned `0600` CLI config pointing to a readable CA bu
 | `templateID` | Prepared template ID | `python` after `up --preset python` |
 | CA trust | Deployment CA bundle | `$HOME/cellglen-local/tls/ca.crt` |
 
-Keep TLS verification enabled for all deployments.
+Keep TLS verification enabled. Load both SDK origins, credentials and CA trust from the CLI profile in the shell that will run the examples:
+
+```sh
+cellglen config check && eval "$(cellglen env)"
+```
+
+**`cellglen env` writes the management API key to stdout.** Disable shell tracing first. Do not log its output, share it, or commit it. Use `--profile NAME` to select another profile and `--shell fish|powershell|dotenv|json` for other formats. Read dotenv output with interpolation disabled. `cellglen ca path` prints the bundle path; `cellglen ca print` prints PEM certificates without the API key.
 
 <a id="3-run-with-official-e2b-javascript-sdk-v2"></a>
 
@@ -71,7 +77,7 @@ import { E2B } from 'e2b'
 
 const client = new E2B({
   apiUrl: process.env.CELLGLEN_API_URL,
-  sandboxUrl: process.env.CELLGLEN_SANDBOX_URL || process.env.CELLGLEN_API_URL,
+  sandboxUrl: process.env.E2B_SANDBOX_URL,
   apiKey: process.env.CELLGLEN_API_KEY,
   retries: 0,
 })
@@ -92,16 +98,10 @@ try {
 }
 ```
 
-Export your deployment variables and run:
+Run in the shell configured above:
 
 ```sh
-export CELLGLEN_API_URL="https://127.0.0.1:8443"
-export CELLGLEN_SANDBOX_URL="https://127.0.0.1:8443"
-export CELLGLEN_API_KEY="$(tr -d '\n' < "$HOME/cellglen-local/client/api-key")"
-export CELLGLEN_TEMPLATE_ID="python"
-export NODE_EXTRA_CA_CERTS="$HOME/cellglen-local/tls/ca.crt"
-
-node first-sandbox.mjs
+CELLGLEN_TEMPLATE_ID=python node first-sandbox.mjs
 ```
 
 For a production-guarded example with local run markers, explicit `storageMode: "none"`, byte-level readback checks, and `--cleanup` recovery, see [`docs/examples/first-sandbox.mjs`](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.mjs) and [`client.example.json`](https://github.com/cwj2001/cellglen/blob/main/docs/examples/client.example.json).
@@ -126,7 +126,7 @@ from e2b import Sandbox
 sandbox = Sandbox.create(
     template=os.environ.get("CELLGLEN_TEMPLATE_ID", "python"),
     api_url=os.environ["CELLGLEN_API_URL"],
-    sandbox_url=os.environ.get("CELLGLEN_SANDBOX_URL") or os.environ["CELLGLEN_API_URL"],
+    sandbox_url=os.environ["E2B_SANDBOX_URL"],
     api_key=os.environ["CELLGLEN_API_KEY"],
     timeout=300,
     retries=0,
@@ -142,22 +142,28 @@ finally:
     print("Sandbox deleted:", sandbox.sandbox_id)
 ```
 
-Export the variables (always set `E2B_CONNECTION_RETRIES=0` **before** importing `e2b`) and run:
+In the configured shell, set `E2B_CONNECTION_RETRIES=0` **before** importing `e2b`:
 
 ```sh
-export CELLGLEN_API_URL="https://127.0.0.1:8443"
-export CELLGLEN_SANDBOX_URL="https://127.0.0.1:8443"
-export CELLGLEN_API_KEY="$(tr -d '\n' < "$HOME/cellglen-local/client/api-key")"
-export CELLGLEN_TEMPLATE_ID="python"
-export SSL_CERT_FILE="$HOME/cellglen-local/tls/ca.crt"
-export SSL_CERT_DIR=""
-export E2B_CONNECTION_RETRIES=0
-
-python first_sandbox.py
+E2B_CONNECTION_RETRIES=0 CELLGLEN_TEMPLATE_ID=python python first_sandbox.py
 ```
 
 - See the repository's full [sync](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox.py) and [async](https://github.com/cwj2001/cellglen/blob/main/docs/examples/first-sandbox-async.py) clients.
 - If passing an egress `network` allowlist in Python, include `allow_public_traffic: False` (otherwise the SDK defaults to `true`, which CellGlen rejects).
+
+### Optional: stateful code cells
+
+Use a **new** deployment prepared with `cellglen up --preset code-interpreter` instead of `python` in the installation instructions. For manual deployments, build the `code-interpreter` preset and declare `--http-port 49999` at `init` (or set `httpPorts` on each remote execution node). Never add this code execution port to `publicAppPorts`. Existing images without the service need a rebuild.
+
+Install packages **before** loading the deployment CA into your shell. From the repository root in a fresh Python environment:
+
+```sh
+python -m pip install e2b==2.55.0 e2b-code-interpreter==2.10.3
+eval "$(cellglen env)"
+python examples/e2b-code-interpreter/run.py --offline-model
+```
+
+The two cells share state and print `21.0`. `--offline-model` avoids a model provider, **not** the sandbox: these examples create and delete a real sandbox. See the [smolagents CodeAgent](https://github.com/cwj2001/cellglen/tree/main/examples/smolagents-code-agent) and [LangGraph](https://github.com/cwj2001/cellglen/tree/main/examples/langgraph-sandbox-agent) examples for agent workflows.
 
 ## 5. Zero-trust egress & credential-brokering demo
 

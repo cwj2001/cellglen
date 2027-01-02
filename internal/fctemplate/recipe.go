@@ -83,6 +83,12 @@ func prepareBuildContext(o BuildOptions, work string) (err error) {
 	if err = copyFile(o.Envd, filepath.Join(work, "envd")); err != nil {
 		return err
 	}
+	if o.WithCodeInterpreter {
+		const asset = "codeinterp_server.py"
+		if err = copyFile(filepath.Join(o.Source, asset), filepath.Join(work, asset)); err != nil {
+			return err
+		}
+	}
 	file := filepath.Join(work, "Dockerfile")
 	inline := dockerfile != ""
 	if !inline {
@@ -150,10 +156,14 @@ func WriteAppManifest(o BuildOptions) error {
 	if err := validateAppCommands(o); err != nil || o.StartCmd == "" {
 		return err
 	}
-	ready := o.ReadyCmd
-	if ready == "" {
-		// Exercise the launcher without requiring application-specific readiness.
-		ready = ":"
+	probe := o.readiness
+	if o.ReadyCmd != "" || probe.Kind == "" {
+		ready := o.ReadyCmd
+		if ready == "" {
+			// Exercise the launcher without requiring application-specific readiness.
+			ready = ":"
+		}
+		probe = imagespec.Probe{Kind: "command", Command: []string{"/bin/sh", "-c", ready}, TimeoutSeconds: 30}
 	}
 	manifest := imagespec.Manifest{
 		Version: 2,
@@ -163,7 +173,7 @@ func WriteAppManifest(o BuildOptions) error {
 			Command:    []string{"/bin/sh", "-c", o.StartCmd},
 			User:       applicationUser,
 			WorkingDir: "/",
-			Readiness:  &imagespec.Probe{Kind: "command", Command: []string{"/bin/sh", "-c", ready}, TimeoutSeconds: 30},
+			Readiness:  &probe,
 		},
 	}
 	data, err := json.MarshalIndent(manifest, "", "  ")

@@ -14,10 +14,18 @@ from cellglen import (
     PendingOperation,
     ProtocolError,
     RateLimitError,
+    SandboxInfo,
     Secret,
     UnavailableError,
     UnsupportedError,
 )
+
+
+def test_descriptor_credentials_excluded_from_repr():
+    info = SandboxInfo.from_dict({**DESCRIPTOR, "trafficAccessToken": "application-token"})
+    assert info.traffic_access_token == "application-token"
+    assert "application-token" not in repr(info) and "guest-token" not in repr(info)
+
 
 API = "https://api.example.test"
 DATA = "https://guest.example.test"

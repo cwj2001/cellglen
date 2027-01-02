@@ -91,21 +91,26 @@ func dataTarget(ctx context.Context, base url.URL, transport, upgradeTransport *
 		return url.URL{}, nil, &Error{Code: "access_denied", Cleaned: true}
 	}
 	base.Path = "/v1/executions/" + id
+	selected := guestproxy.TargetSelection(ctx, id, token, guestPort)
+	trafficToken := selected.TrafficToken
+	if trafficToken != "" && (len(trafficToken) < 32 || guestPort == core.EnvdPort || selected.IsTCPTunnel() ||
+		selected.BootstrapPortCookie || selected.CookieToken) {
+		return url.URL{}, nil, &Error{Code: "access_denied", Cleaned: true}
+	}
 	if auth, signed := guestproxy.TCPSNIAuthFromContext(ctx); signed {
 		if token != "" || id != auth.SandboxID || guestPort != int(auth.Port) || guestPort == core.EnvdPort || time.Now().Unix() >= auth.ExpUnix {
 			return url.URL{}, nil, &Error{Code: "access_denied", Cleaned: true}
 		}
 		return base, &tcpSNIRelay{base: base, auth: auth, transport: upgradeTransport, node: node, inc: inc, cluster: cluster, generation: generation}, nil
 	}
-	selected := guestproxy.TargetSelection(ctx, id, token, guestPort)
-	alternate := selected.SignedFile != nil && guestPort == core.EnvdPort || selected.PublicApp && guestPort != core.EnvdPort
-	if len(token) < 32 && !alternate {
+	alternate := trafficToken != "" || selected.SignedFile != nil && guestPort == core.EnvdPort || selected.PublicApp && guestPort != core.EnvdPort
+	if len(token) < 32 && (token != "" || !alternate) {
 		return url.URL{}, nil, &Error{Code: "access_denied", Cleaned: true}
 	}
 	return base, &dataTransport{
 		base: base, transport: transport, upgradeTransport: upgradeTransport,
 		node: node, inc: inc, cluster: cluster, generation: generation,
-		id: id, token: token, guestPort: guestPort, prefix: base.Path,
+		id: id, token: token, trafficToken: trafficToken, guestPort: guestPort, prefix: base.Path,
 		signedFile: selected.SignedFile, publicApp: selected.PublicApp, portTokenAuth: portTokenAuthMode(selected),
 	}, nil
 }

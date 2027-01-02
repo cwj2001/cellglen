@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
@@ -74,6 +75,7 @@ func writeValidSyntheticTemplate(opts fctemplate.BuildOptions) error {
 		DiskSizeMB:          opts.DiskMiB,
 		DrivePath:           firecracker.JailDisk,
 		VolumeSlots:         opts.VolumeSlots,
+		Vsock:               opts.Vsock,
 		FirecrackerSHA256:   pin,
 		KernelSHA256:        pin,
 		EnvdSHA256:          pin,
@@ -599,6 +601,54 @@ func TestUpRejectsBrowserPreset(t *testing.T) {
 	}
 }
 
+func TestCodeInterpreterPrebuiltCapture(t *testing.T) {
+	dir, recipeDir, _, helperFile, envdFile := setupTemplateStubFixture(t, "")
+	rootfs := filepath.Join(dir, "prebuilt.ext4")
+	if err := os.WriteFile(rootfs, []byte("prebuilt guest image"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	origBuild := templateBuildFunc
+	t.Cleanup(func() { templateBuildFunc = origBuild })
+	templateBuildFunc = func(_ context.Context, opts fctemplate.BuildOptions) error {
+		if opts.Rootfs != rootfs || opts.Source != "" {
+			t.Fatalf("prebuilt capture options: %+v", opts)
+		}
+		if err := writeValidSyntheticTemplate(opts); err != nil {
+			return err
+		}
+		return fctemplate.WriteAppManifest(opts)
+	}
+	dest := filepath.Join(dir, "notebook")
+	args := []string{"template", "build", "--preset", "code-interpreter", "--out", dest,
+		"--helper", helperFile, "--envd", envdFile, "--disk-size-mib", "1"}
+	var out, diag bytes.Buffer
+	if code := Run(t.Context(), append(args, "--source", recipeDir, "--dry-run"), bytes.NewReader(nil), &out, &diag); code != 2 ||
+		!strings.Contains(diag.String(), "template_source_not_found") {
+		t.Fatalf("recipe missing the interpreter asset should be rejected: exit=%d diag=%s", code, &diag)
+	}
+	out.Reset()
+	diag.Reset()
+	if code := Run(t.Context(), append(args, "--rootfs", rootfs), bytes.NewReader(nil), &out, &diag); code != 0 {
+		t.Fatalf("prebuilt interpreter capture: exit=%d diag=%s", code, &diag)
+	}
+	data, err := os.ReadFile(filepath.Join(dest, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var app imagespec.Manifest
+	if err := json.Unmarshal(data, &app); err != nil {
+		t.Fatal(err)
+	}
+	p := app.Launch
+	if p == nil || p.Mode != imagespec.ApplicationMode || p.User != "user" ||
+		!slices.Equal(p.Command, []string{"/bin/sh", "-c", "/usr/local/bin/cellglen-code-interpreter"}) {
+		t.Fatalf("prebuilt launch plan: %+v", p)
+	}
+	if r := p.Readiness; r == nil || r.Kind != "http" || r.Port != 49999 || r.Path != "/health" || r.TimeoutSeconds != 30 {
+		t.Fatalf("prebuilt readiness: %+v", r)
+	}
+}
+
 func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 	var captured fctemplate.BuildOptions
 	origBuild := templateBuildFunc
@@ -609,6 +659,9 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 	t.Cleanup(func() { templateBuildFunc = origBuild })
 
 	dir, recipeDir, _, helperFile, envdFile := setupTemplateStubFixture(t, "")
+	if err := os.WriteFile(filepath.Join(recipeDir, "codeinterp_server.py"), []byte("#!/usr/bin/env python3\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
 
 	// 1. Built-in presets default the ID, base image and four volume slots, with s3fs off.
 	for _, tc := range []struct {
@@ -734,6 +787,21 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 		}
 	}
 
+	t.Run("vsock base build", func(t *testing.T) {
+		dest := filepath.Join(dir, "isolated")
+		var out, diag bytes.Buffer
+		code := Run(t.Context(), []string{"template", "build", "--preset", "base", "--vsock",
+			"--out", dest, "--helper", helperFile, "--envd", envdFile, "--source", recipeDir, "--disk-size-mib", "1"},
+			bytes.NewReader(nil), &out, &diag)
+		if code != 0 {
+			t.Fatalf("vsock build: %s", &diag)
+		}
+		manifest, err := fctemplate.Read(dest)
+		if err != nil || !manifest.Vsock {
+			t.Fatalf("vsock template: manifest=%+v, error=%v", manifest, err)
+		}
+	})
+
 	t.Run("code interpreter plan and build", func(t *testing.T) {
 		args := []string{"template", "build", "--preset", "code-interpreter", "--id", "notebook",
 			"--out", filepath.Join(dir, "notebook"), "--helper", helperFile, "--envd", envdFile, "--source", recipeDir}
@@ -750,12 +818,13 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 		if code := Run(t.Context(), append(args, "--with-s3fs", "--disk-size-mib", "1", "--memory", "768"), bytes.NewReader(nil), &out, &diag); code != 0 {
 			t.Fatalf("build: %s", diag.String())
 		}
-		if !captured.WithCodeInterpreter || !captured.WithS3FS || captured.BaseImage != "python:3.12-slim" || captured.Memory != 768 || captured.DiskMiB != 1 {
+		if !captured.WithCodeInterpreter || !captured.WithS3FS || captured.BaseImage != "python:3.12-slim" ||
+			captured.Memory != 768 || captured.DiskMiB != 1 || captured.StartCmd != "/usr/local/bin/cellglen-code-interpreter" {
 			t.Fatalf("unexpected interpreter build: %+v", captured)
 		}
 	})
 
-	// 5. Rejections: --preset + --image conflict, unknown preset, empty explicit --id with preset.
+	// 5. Rejections for incompatible flags or invalid preset and ID values.
 	for _, tc := range []struct {
 		name     string
 		args     []string
@@ -770,6 +839,11 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 			name:     "preset and empty image conflict",
 			args:     []string{"template", "build", "--preset", "base", "--image", "", "--out", "/tmp/x"},
 			wantHint: "--preset and --image",
+		},
+		{
+			name:     "code interpreter with vsock",
+			args:     []string{"template", "build", "--preset", "code-interpreter", "--vsock", "--out", "/tmp/x"},
+			wantHint: "cannot be used with --vsock",
 		},
 		{
 			name:     "unknown preset",
