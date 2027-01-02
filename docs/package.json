@@ -5,9 +5,9 @@
   "engines": { "node": ">=22" },
   "scripts": {
     "dev": "vitepress dev . --host 127.0.0.1",
-    "build": "vitepress build .",
+    "build": "node scripts/generate-llms.mjs && vitepress build .",
     "preview": "node scripts/preview.mjs",
-    "check": "node --test scripts/*.test.mjs && node scripts/check-links.mjs",
+    "check": "node scripts/generate-llms.mjs && node --test scripts/*.test.mjs && node scripts/check-links.mjs",
     "check:built": "node scripts/check-links.mjs --built"
   },
   "devDependencies": {

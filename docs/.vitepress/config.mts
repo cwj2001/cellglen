@@ -1,10 +1,56 @@
-import { defineConfig } from 'vitepress'
+import { readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { defineConfig, type HeadConfig } from 'vitepress'
+import { base, siteUrl } from '../scripts/site.mjs'
+import { version } from './version'
+
+const scenarios = [
+  { text: 'Agent in a sandbox', link: '/scenarios/agent-in-sandbox' },
+  { text: 'Agent uses a sandbox', link: '/scenarios/agent-use-sandbox' },
+  { text: 'Agentic RL', link: '/scenarios/agentic-rl' }
+]
+const comparisons = { text: 'Comparisons', link: '/concepts/comparisons' }
 
 export default defineConfig({
   title: 'CellGlen',
   description: 'Self-hosted, E2B-compatible Firecracker microVM sandboxes on Linux.',
   lang: 'en-US',
-  base: process.env.DOCS_BASE || '/',
+  base,
+  sitemap: { hostname: siteUrl },
+  transformHead({ page, title, description, pageData }) {
+    const route = page.replace(/(^|\/)index\.md$/, '$1').replace(/\.md$/, '')
+    const url = new URL(route, siteUrl).href
+    const image = new URL('og-card.png', siteUrl).href
+    const summary = pageData.description || `${pageData.title} — ${description}`
+    const head: HeadConfig[] = [
+      ['link', { rel: 'canonical', href: url }],
+      ['meta', { property: 'og:type', content: route ? 'article' : 'website' }],
+      ['meta', { property: 'og:url', content: url }],
+      ['meta', { name: 'twitter:card', content: 'summary_large_image' }]
+    ]
+    for (const [key, content] of Object.entries({ title, description: summary, image })) {
+      head.push(['meta', { property: `og:${key}`, content }], ['meta', { name: `twitter:${key}`, content }])
+    }
+    if (!route) {
+      head.push(['script', { type: 'application/ld+json' }, JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'SoftwareSourceCode',
+        name: 'CellGlen',
+        url,
+        description: summary,
+        codeRepository: 'https://github.com/cwj2001/cellglen',
+        license: 'https://spdx.org/licenses/Apache-2.0.html',
+        runtimePlatform: 'Linux x86_64',
+        version
+      }).replaceAll('<', '\\u003c')])
+    }
+    return head
+  },
+  async buildEnd({ outDir }) {
+    const file = join(outDir, 'robots.txt')
+    const robots = await readFile(file, 'utf8')
+    await writeFile(file, robots.replace(/^Sitemap: .*$/m, `Sitemap: ${siteUrl}sitemap.xml`))
+  },
   cleanUrls: true,
   lastUpdated: false,
   srcExclude: ['node_modules/**', 'scripts/**'],
@@ -18,7 +64,9 @@ export default defineConfig({
     logo: '/mark.svg',
     nav: [
       { text: 'Get started', link: '/getting-started/overview', activeMatch: '/getting-started/' },
-      { text: 'Guides', link: '/guides/commands-and-files', activeMatch: '/guides/|/concepts/|/architecture/' },
+      { text: 'Scenarios', items: scenarios, activeMatch: '/scenarios/' },
+      comparisons,
+      { text: 'Guides', link: '/guides/commands-and-files', activeMatch: '/guides/|/concepts/(?!comparisons)|/architecture/' },
       { text: 'Operations', link: '/operations/deployment', activeMatch: '/operations/' },
       { text: 'Reference', link: '/reference/api', activeMatch: '/reference/' }
     ],
@@ -30,7 +78,9 @@ export default defineConfig({
         { text: 'Multi-node cluster', link: '/getting-started/cluster' },
         { text: 'Configuration walkthrough', link: '/getting-started/configuration' }
       ] },
+      { text: 'Scenarios', items: scenarios },
       { text: 'Understand CellGlen', items: [
+        comparisons,
         { text: 'Architecture', link: '/concepts/architecture' },
         { text: 'Firecracker runtime internals', link: '/architecture/firecracker-runtime' },
         { text: 'Lifecycle and outcomes', link: '/concepts/lifecycle' }

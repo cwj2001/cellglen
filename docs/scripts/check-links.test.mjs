@@ -38,6 +38,19 @@ test('source checks reject a renamed guide, missing README image, missing srcset
   ])
 })
 
+test('translated and new example READMEs resolve links from their own directories', (t) => {
+  const f = fixture(t)
+  f.put('README.md', '# Project')
+  f.put('CONTRIBUTING.md', '# Contribute')
+  f.put('docs/index.md', '# Docs')
+  f.put('README.zh-CN.md', '[Docs](docs/index.md) [Missing](missing.md)')
+  f.put('examples/another-tool/README.md', '[Docs](../../docs/index.md) [Missing](missing.md)')
+  assert.deepEqual(checkSourceLinks(f.root).errors, [
+    'README.zh-CN.md: missing source target missing.md',
+    'examples/another-tool/README.md: missing source target missing.md'
+  ])
+})
+
 for (const base of ['/', '/cellglen/']) {
   test(`built clean URLs, fragments, and assets resolve under ${base}`, (t) => {
     const f = fixture(t)

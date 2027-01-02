@@ -6,8 +6,8 @@
 </p>
 
 <p align="center">
-  Self-hosted Firecracker microVM sandboxes for AI coding agents and reinforcement learning on Linux <code>/dev/kvm</code>.<br>
-  Manage lifecycles, commands, and files with the <code>cellglen</code> CLI, HTTP API, native Python SDK, or official E2B SDKs (<code>2.55.0</code>).
+  Run an agent inside a microVM, give an external agent an isolated tool, or branch a training rollout.<br>
+  Self-hosted Firecracker on Linux x86_64 with <code>/dev/kvm</code>. No Kubernetes required. Apache-2.0.
 </p>
 
 <p align="center">
@@ -22,99 +22,67 @@
   <a href="docs/getting-started/cluster.md"><strong>Cluster</strong></a> &nbsp;·&nbsp;
   <a href="docs/operations/benchmarks.md"><strong>Benchmarks</strong></a> &nbsp;·&nbsp;
   <a href="https://cwj2001.github.io/cellglen/"><strong>Docs</strong></a> &nbsp;·&nbsp;
-  <a href="ROADMAP.md"><strong>Roadmap</strong></a>
+  <a href="ROADMAP.md"><strong>Roadmap</strong></a> &nbsp;·&nbsp;
+  <a href="README.zh-CN.md"><strong>简体中文</strong></a>
 </p>
 
 ## Why CellGlen
 
-- **Minimal ops, zero Kubernetes:** No Kubernetes, etcd, or containerd. Start on one Linux KVM host with SQLite (`cellglen up`), or scale with PostgreSQL holding only cold policy and vault—execution nodes own live state locally, with built-in Prometheus metrics, W3C `traceparent` correlation, and redacted `debug bundle` triage.
-- **Zero-trust isolation & dynamic egress:** Each sandbox boots its own Linux kernel in a jailed Firecracker microVM with [dynamic per-sandbox `nftables` egress](docs/guides/egress.md) (default-deny) and kernel NFLOG audit, [host-side HTTPS credential brokering](docs/guides/credentials.md) (raw keys stay out of guest config), and optional NIC-less `virtio-vsock` mode.
-- **Stateful agent & RL workspaces:** Hibernate and wake with state intact, [rewind in place or branch checkpoints](docs/guides/checkpoints.md) for parallel rollouts, and [attach persistent volumes](docs/reference/api.md#live-workspace-volumes) live without restarting a prepared VM.
-- **Self-hosted with E2B SDKs:** Keep code, network boundaries, and compute on your own Linux `/dev/kvm` hardware while using the official [E2B Python and JS SDKs](docs/reference/compatibility.md) (`2.55.0`), CLI, or HTTP API.
+| Scenario | What runs where |
+| --- | --- |
+| [Agent-in-Sandbox](docs/scenarios/agent-in-sandbox.md) | Run the agent next to its working tree. Keep upstream keys on the host and wake the same VM when a reviewer replies. |
+| [Agent-Uses-Sandbox](docs/scenarios/agent-use-sandbox.md) | Keep the planner outside. Execute generated code in a disposable guest, then verify its output in your application. |
+| [Agentic RL](docs/scenarios/agentic-rl.md) | Capture a named step, rewind in place or fork independent branches to compare actions from the same state. |
+
+**Defense in depth.** Each sandbox boots its own kernel in a jailed Firecracker microVM. Use NIC-less `virtio-vsock` for offline jobs or [default-deny `nftables` egress](docs/guides/egress.md) with DNS checks, NFLOG audit and optional [host-side credential brokering](docs/guides/credentials.md). Host memory cgroups contain OOM failures. In supported guests, PID 1 stays outside workload groups so process limits can protect the management path. [Security boundaries](docs/operations/security.md) · [When to choose another runtime](docs/concepts/comparisons.md#when-not-to-choose-cellglen)
 
 ## Quick start
 
-Prepare a Linux `/dev/kvm` host and [install CellGlen](docs/getting-started/installation.md), then bootstrap the `python` preset under your non-root service account:
+[Install CellGlen](docs/getting-started/installation.md) on a Linux x86_64 KVM host. For a non-root service account named `cellglen`, bootstrap the Python template:
 
 ```sh
 sudo cellglen up --user cellglen --preset python
 ```
 
-Set `CELLGLEN_API_URL` and `CELLGLEN_API_KEY`, plus `SSL_CERT_FILE` for local CA trust. Set `CELLGLEN_SANDBOX_URL` only if you use a separate data gateway.
+As that service user, activate a Python virtual environment in a source checkout and run `python -m pip install ./sdk/python`. This [native SDK](sdk/python/README.md) example changes a guest file and rewinds the sandbox without creating a second VM.
 
-**Native [CellGlen Python SDK](sdk/python/README.md)** (`pip install ./sdk/python` from this checkout):
+**Disable shell tracing first.** `cellglen env` emits the management API key and TLS settings. Use a trusted profile, never log the export, and keep the client in the `&&` chain so it cannot run with stale credentials.
 
-```python
+```sh
+cellglen config check &&
+  settings=$(cellglen env) && eval "$settings" &&
+  python - <<'PY'
 import os
 from cellglen import CellGlenClient
 
 with CellGlenClient(
     os.environ["CELLGLEN_API_URL"], os.environ["CELLGLEN_API_KEY"],
-    data_url=os.environ.get("CELLGLEN_SANDBOX_URL"),
+    data_url=os.environ["E2B_SANDBOX_URL"],
 ) as client:
-    box = client.create("python", timeout=300)
+    box = client.create("python", timeout=300, storageMode="none")
     try:
-        print(box.exec(["python3", "-c", "print(6 * 7)"]).stdout.decode().strip())
+        path = "/tmp/plan.txt"
+        box.put_file(path, b"baseline")
+        box.step("ready")
+        box.put_file(path, b"candidate")
+        assert box.get_file(path) == b"candidate"
+        box.rewind("ready")
+        assert box.get_file(path) == b"baseline"
     finally:
         box.delete()
+PY
 ```
 
-**Official E2B Python SDK** (`pip install e2b==2.55.0`):
+Rewind restores VM state, not external side effects. For the CLI or official E2B Python and JavaScript SDKs (`2.55.0`), follow the [full quickstart](docs/getting-started/quickstart.md) and [compatibility matrix](docs/reference/compatibility.md). Without an `Idempotency-Key`, set `retries=0` on the E2B client and create call.
 
-```python
-import os, e2b
+## Examples
 
-api_url = os.environ["CELLGLEN_API_URL"]
-api_key = os.environ["CELLGLEN_API_KEY"]
-client = e2b.E2B(
-    api_key=api_key,
-    api_url=api_url,
-    sandbox_url=os.environ.get("CELLGLEN_SANDBOX_URL", api_url),
-    retries=0,
-)
+The first three examples use the **`code-interpreter`** preset, not the `python` template above. Their planners need no model key, but execution requires a live sandbox.
 
-sandbox = client.Sandbox.create(template="python", timeout=300, retries=0)
-try:
-    result = sandbox.commands.run("python3 -c 'print(6 * 7)'")
-    print(result.stdout.strip())
-finally:
-    client.Sandbox.kill(sandbox.sandbox_id)
-```
-
-<details>
-<summary>JavaScript SDK (<code>e2b@2.55.0</code>, Node.js 22+) and <code>cellglen</code> CLI examples</summary>
-
-```js
-import { E2B } from 'e2b'
-
-const apiUrl = process.env.CELLGLEN_API_URL
-const apiKey = process.env.CELLGLEN_API_KEY
-if (!apiUrl || !apiKey) throw new Error('Set CELLGLEN_API_URL and CELLGLEN_API_KEY')
-
-const client = new E2B({
-  apiUrl,
-  sandboxUrl: process.env.CELLGLEN_SANDBOX_URL || apiUrl,
-  apiKey,
-  retries: 0,
-})
-const sandbox = await client.Sandbox.create('python', { retries: 0 })
-try {
-  const { stdout } = await sandbox.commands.run('python3 -c "print(6 * 7)"')
-  console.log(stdout.trim())
-} finally {
-  await client.Sandbox.kill(sandbox.sandboxId)
-}
-```
-
-Or drive the same deployment directly with the CLI:
-
-```sh
-cellglen sandbox create --template python
-```
-
-</details>
-
-**Next:** [Full quickstart & CA trust setup](docs/getting-started/quickstart.md) · [Multi-node HA cluster](docs/getting-started/cluster.md) · [Zero-trust egress demo](examples/zero-trust-demo/README.md) · [SDK compatibility matrix](docs/reference/compatibility.md)
+- [LangGraph](examples/langgraph-sandbox-agent/README.md) — separate planning, execution and verification.
+- [smolagents](examples/smolagents-code-agent/README.md) — share one Python namespace across actions.
+- [E2B Code Interpreter](examples/e2b-code-interpreter/README.md) — run two cells in an authenticated context.
+- [Isolation and credential brokering](examples/zero-trust-demo/README.md) — test policy, audit and storage boundaries on a disposable deployment.
 
 ## How it works
 
@@ -127,22 +95,26 @@ cellglen sandbox create --template python
   </a>
 </p>
 
-See [Architecture](docs/concepts/architecture.md), [Firecracker runtime internals](docs/architecture/firecracker-runtime.md), and [Limits & non-goals](docs/reference/limits.md).
+Start on one host with SQLite or run a [PostgreSQL-backed cluster](docs/getting-started/cluster.md). Execution nodes own live VM state. See [architecture](docs/concepts/architecture.md), [Firecracker internals](docs/architecture/firecracker-runtime.md) and [limits](docs/reference/limits.md).
+
+- **Optional Kubernetes deployment:** [CellGlen Helm chart](deploy/helm/cellglen/) in `oci://ghcr.io/cwj2001/charts` (chart name `cellglen`). Execution nodes still need KVM.
+- **Operations:** [Three Grafana dashboards and Prometheus alerts](deploy/observability/) cover cluster health, node runtime and security/egress.
 
 ## Performance
 
 <p align="center">
-  <a href="docs/operations/benchmarks.md#v098-live-kvm">
+  <a href="docs/operations/benchmarks.md#v099-live-kvm">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/public/readme/performance-dark.svg">
-      <img src="docs/public/readme/performance-light.svg" width="100%" alt="Historical KVM and bare-metal results through v0.9.2: admission, restore latency, fault recovery, observability and density.">
+      <img src="docs/public/readme/performance-light.svg" width="100%" alt="Candidate KVM medians: v0.9.9 solo Alpine dirty forks and Wake + Tool, and a separate v0.9.8 two-node networked standby trial. Values and comparison scopes follow.">
     </picture>
   </a>
 </p>
 
-In [v0.9.8 live KVM qualification](docs/operations/benchmarks.md#v098-live-kvm), hardened networked standby reduced median time to Ready from **310.2 ms to 148.5 ms** on two nodes (52.1%). All 16 parallel fork children were ready in 2.326 s. In a separate 32-vCPU single-host comparison, 50-turn Wake P50 was **228.72 ms**, 25.6% lower than v0.9.6. These are candidate measurements, not service guarantees.
+- [v0.9.9 candidate `daf3d8ff`, solo ASB v2 Profile A](docs/operations/benchmarks.md#v099-live-kvm) vs. solo v0.9.8, **same Alpine 3.25.0 disk** on nested KVM (16 vCPUs, 31 GiB, hybrid, standby off): 16-way dirty fork **branch P50** fell from 7,495.9 to 3,384.5 ms (−54.9%). Across 50 dirty turns, **Wake + Tool P50** fell from 1,766.4 to 1,505.6 ms (−14.8%). Wake alone did not improve. The harness corrected the `envd` token headers. The separate Debian comparison used different images and showed a slower fork.
+- [v0.9.8 candidate `1d023c7b`, two-node KVM Suite N1](docs/operations/benchmarks.md#v098-live-kvm): **Ready P50** was 310.2 ms cold vs. 148.5 ms with hardened networked standby (−52.1%). This compares modes within one build. The report does not identify the rootfs distribution; two N3 tests were skipped because the image lacked `s3fs`.
 
-See [benchmarks & sizing](docs/operations/benchmarks.md#v098-live-kvm) for workloads, skips and caveats, [memory backend sizing](docs/reference/configuration.md#firecracker-memory-backend-selection) for `file` vs. `uffd`, and [benchmark tools](validation/benchmarks/README.md) for reproduction.
+These are candidate measurements, not service guarantees. Review [sizing guidance](docs/operations/benchmarks.md#capacity-sizing-and-host-tuning), [memory backends](docs/reference/configuration.md#firecracker-memory-backend-selection) and [benchmark tool precautions](validation/benchmarks/README.md) before testing on your hardware.
 
 ## Documentation
 
