@@ -1,0 +1,21 @@
+internal/server/templates_provenance_test.go
+  s_45817880810013::t_c0e0051b85f0ed 10-11,77-140
+internal/templatebuild/store_logs.go
+  s_45817880810013::t_b050c71e301cc9 25-31,113,130-138,182-183
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5245c9b17376161d6a469e3c5a261f649691a9fc",
+  "prompts": {},
+  "sessions": {
+    "s_45817880810013": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "d498f538-6375-497e-a228-410c7fe3af86",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
