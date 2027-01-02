@@ -40,6 +40,9 @@ def main() -> None:
             actual = label(path, pattern)
             if actual != version:
                 raise SystemExit(f"{path}: expected {version} from {home}, found {actual}")
+
+    # Historical releases can coexist, but the current release needs exactly one heading.
+    label("CHANGELOG.md", rf"^## \[({re.escape(version)})\] - ")
     print(f"Documentation, Helm and Python versions agree: {version}")
 
 

@@ -18,7 +18,7 @@ class VersionCheckTest(unittest.TestCase):
         self.files = ["docs/.vitepress/version.ts", "deploy/helm/cellglen/Chart.yaml",
                       "sdk/python/pyproject.toml", "sdk/python/src/cellglen/__init__.py",
                       "docs/index.md", "docs/getting-started/installation.md"]
-        for relative in [CHECK, *self.files]:
+        for relative in [CHECK, *self.files, "CHANGELOG.md"]:
             target = self.root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / relative, target)
@@ -44,6 +44,22 @@ class VersionCheckTest(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(relative, result.stderr)
             path.write_text(original)
+
+    def test_rejects_v_prefix_in_changelog_heading(self):
+        changelog = self.root / "CHANGELOG.md"
+        heading = f"## [{self.version}] - "
+        changelog.write_text(changelog.read_text().replace(heading, f"## [v{self.version}] - "))
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("CHANGELOG.md", result.stderr)
+
+    def test_rejects_duplicate_current_changelog_heading(self):
+        changelog = self.root / "CHANGELOG.md"
+        with changelog.open("a") as file:
+            file.write(f"\n## [{self.version}] - 2027-01-01\n\n- Duplicate release.\n")
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("CHANGELOG.md", result.stderr)
 
     def test_missing_app_version_is_not_a_match(self):
         chart = self.root / "deploy/helm/cellglen/Chart.yaml"

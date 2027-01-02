@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Further release plans are tracked in [ROADMAP.md](ROADMAP.md).
 
-## [v0.9.9] - 2027-01-02
+## [0.9.9] - 2027-01-02
 
 ### Performance (Track A, [#86](https://github.com/cwj2001/cellglen/pull/86))
 
