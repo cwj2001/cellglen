@@ -396,6 +396,7 @@ done
 for asset in \
   scripts/fc-template/Dockerfile \
   scripts/fc-template/init.sh \
+  scripts/fc-template/codeinterp_server.py \
   scripts/fc-template/artifacts.json \
   operations/systemd/README.md \
   operations/systemd/render.py; do
@@ -405,6 +406,10 @@ for asset in \
     exit 1
   fi
 done
+if ! grep -Eq '^[[:xdigit:]]{64} [ *](\./)?scripts/fc-template/codeinterp_server[.]py$' "$source_dir/SHA256SUMS"; then
+  echo "error: release asset not listed in SHA256SUMS: scripts/fc-template/codeinterp_server.py" >&2
+  exit 1
+fi
 
 has_envd=0
 if [[ -e "$source_dir/share/cellglen/envd" ]]; then
@@ -464,6 +469,7 @@ for doc in LICENSE NOTICE THIRD_PARTY_NOTICES.txt; do
 done
 install -m 0644 "$source_dir/scripts/fc-template/Dockerfile" "$share_dir/fc-template/Dockerfile"
 install -m 0755 "$source_dir/scripts/fc-template/init.sh" "$share_dir/fc-template/init.sh"
+install -m 0644 "$source_dir/scripts/fc-template/codeinterp_server.py" "$share_dir/fc-template/codeinterp_server.py"
 install -m 0644 "$source_dir/scripts/fc-template/artifacts.json" "$share_dir/fc-template/artifacts.json"
 install -m 0644 "$source_dir/operations/systemd/README.md" "$share_dir/systemd/README.md"
 install -m 0755 "$source_dir/operations/systemd/render.py" "$share_dir/systemd/render.py"

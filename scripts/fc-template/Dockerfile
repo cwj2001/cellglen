@@ -107,6 +107,8 @@ FROM platform-s3fs-${INCLUDE_S3FS} AS platform-ci-0
 
 FROM platform-s3fs-${INCLUDE_S3FS} AS platform-ci-1
 RUN pip install --no-cache-dir numpy pandas matplotlib pillow
+COPY codeinterp_server.py /usr/local/bin/cellglen-code-interpreter
+RUN chmod 755 /usr/local/bin/cellglen-code-interpreter
 
 FROM platform-ci-${INCLUDE_CODE_INTERPRETER}
 COPY envd /usr/local/bin/envd

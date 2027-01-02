@@ -17,6 +17,12 @@ Run CellGlen upgrades inside a stopped maintenance window — mixed-version roll
 | **Helper policy (`/etc/cellglen/vmm-helper.json`)** | Tiered live vs. drain-gated rules since `v0.7.1` | Expanding `slots`/`maxCaptureMiB`, updating `controlAddresses`/`controlCIDRs`, updating `egressAudit`, and monotonic egress ceiling widening can be applied live via `cellglen host policy-apply` without draining active sandboxes (`vmm-helper daemon` detects changes automatically or on `SIGHUP`). Narrowing ceilings or changing `uidBase`, `stateDir`, or `networkIPv6` still requires draining all sandboxes and snapshots first. |
 | **Host reboot, replacement, or resource changes** | Crash recovery across boots requires unchanged `runtimeCPU` policy and parent limits. Changing quotas or shrinking a pool requires a drained node. | Publish checkpoints and drain before planned reboots. See [cluster recovery order](backup-and-recovery.md#bring-a-multi-node-cluster-back-in-order). |
 
+### Upgrading from v0.9.8 to v0.9.9
+
+1. Save the previous controller configuration, private client profile and matching template artifacts. In a **stopped** window use the installer from the same release as the archive. Upgrade controllers, gateways, nodes, helpers and CLI together. Rebuild the `code-interpreter` template to add the service and declare `49999` in `httpPorts`, never `publicAppPorts`.
+2. Check [credential compatibility](security.md#what-each-credential-permits) before reopening traffic. Existing master `X-Access-Token` clients still work on `envd` and declared HTTP ports. `E2b-Traffic-Access-Token` is application-only: both must match when sent together, and `49983` always rejects the traffic header with `401`.
+3. **Rollback while stopped:** drain and run preflight first. Use the previous release's installer with its matching archive, restore the saved controller configuration and client profile, and use the matching templates. Older binaries may reject `templateAliases` or profile `sandboxDomain`. Do not downgrade live nodes or assume reinstalling binaries restores state.
+
 ### Upgrading from v0.9.7 to v0.9.8
 
 1. Upgrade `vmm-helper` and the `cellglen` node agent together. Restart `cellglen-vmm-helper.service` before enabling networked standbys in [the local `standbyPool`](../reference/configuration.md#local-warm-standby-pool). Restart the node agent to apply pool changes.

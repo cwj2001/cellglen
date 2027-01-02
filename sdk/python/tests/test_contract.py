@@ -14,10 +14,24 @@ from cellglen import (
     PendingOperation,
     ProtocolError,
     RateLimitError,
+    SandboxInfo,
     Secret,
     UnavailableError,
     UnsupportedError,
 )
+
+
+def test_sandbox_info_positional_arguments_keep_domain_and_state():
+    info = SandboxInfo("sbx-a", "base", "cluster", "0.12.4", "master", "apps.example.test", "running")
+    assert (info.domain, info.state) == ("apps.example.test", "running")
+    assert info.traffic_access_token is None
+
+
+def test_descriptor_credentials_excluded_from_repr():
+    info = SandboxInfo.from_dict({**DESCRIPTOR, "trafficAccessToken": "application-token"})
+    assert info.traffic_access_token == "application-token"
+    assert "application-token" not in repr(info) and "guest-token" not in repr(info)
+
 
 API = "https://api.example.test"
 DATA = "https://guest.example.test"

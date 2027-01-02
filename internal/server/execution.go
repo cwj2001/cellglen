@@ -301,6 +301,32 @@ func (d *executionRouter) templateStatus(templateID string) (known bool, complet
 	return known, complete
 }
 
+// Static reservations exist even when artifacts failed to load. Check
+// ownership and whether absence is authoritative against the same observation.
+func (d *executionRouter) staticTemplateStatus(templateID string) (exactStaticExists, catalogComplete bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	catalogComplete = true
+	for _, n := range d.byID {
+		catalogComplete = catalogComplete && n.capabilityObserved
+		if !exactStaticExists {
+			i, found := slices.BinarySearchFunc(n.info.TemplateCatalog, templateID, func(t nodeagent.TemplateInfo, id string) int {
+				return strings.Compare(t.TemplateID, id)
+			})
+			if found && n.info.TemplateCatalog[i].Managed != nil {
+				exactStaticExists = n.info.TemplateCatalog[i].IsStatic()
+			} else {
+				// Older nodes report only their configured default as static.
+				exactStaticExists = templateID != "" && n.config.TemplateID == templateID
+			}
+		}
+		if exactStaticExists && !catalogComplete {
+			break
+		}
+	}
+	return exactStaticExists, catalogComplete
+}
+
 func (d *executionRouter) nodeTemplate(n *executionNode, templateID string) (nodeagent.TemplateInfo, bool) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()

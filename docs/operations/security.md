@@ -19,7 +19,7 @@ CellGlen isolates workloads in Firecracker microVMs, enforces a node-level egres
 | **Application → controller (`apiUrl`)** | Client verifies HTTPS; controller checks `X-API-KEY` against `apiKeySha256` (or `previousApiKeySha256`). Deployment-wide key — enforce per-user IAM in your app. |
 | **Controller → worker (remote)** | TLS 1.3 mTLS: controller checks node cert chain, SAN, and node-ID CN; node checks client chain and `controllerIdentity` CN. |
 | **Worker → controller heartbeat** | Node checks controller chain, SAN, and role CN; controller checks node chain, CN, and cluster/node/incarnation headers. |
-| **Application → data (`sandboxUrl`)** | Owning node validates `X-Access-Token`, `E2b-Sandbox-Id`, `E2b-Sandbox-Port`, state, and lease (expiry, delete, suspend, capture, or storage refresh closes streams). |
+| **Application → data (`sandboxUrl`)** | The owning node verifies the supplied credentials, sandbox ID, port, state and lease. Expiry, delete, suspend, capture or storage refresh closes streams. |
 | **Data gateway → worker (optional)** | Gateway uses `publicTls` for clients and a data-only mTLS cert (`dataGatewayIdentities`) toward nodes; holds no management API key or PG credentials. |
 | **Controller → PostgreSQL** | `0600` DSN in `0700` dir; default `postgresTlsPolicy: "strict"` requires `sslmode=verify-full` remotely (`verify-ca` skips hostname check; `insecure` for temporary tests only). Keep `/dataset` and checkpoint S3 keys separate. |
 
@@ -32,12 +32,16 @@ CellGlen isolates workloads in Firecracker microVMs, enforces a node-level egres
 | **Controller-role mTLS cert** | Node RPCs, `node list/policy/drain/ready/action`, cluster administration | Data gateways or SDK clients |
 | **Node-role mTLS cert** | Authenticated heartbeats and node peer identity | Controller admin routes or impersonating another node |
 | **Gateway data-role mTLS cert** | Relaying authorized data traffic to explicitly pinned nodes | Management routes, PostgreSQL, or controller admin |
-| **Sandbox token (`X-Access-Token`)** | `envd` (`49983`) and declared guest `httpPorts` while unexpired | Other sandboxes, management API, or end-user identity |
+| **Sandbox master (`envdAccessToken` in `X-Access-Token`)** | `envd` (`49983`), declared application `httpPorts`, and authenticated tunnels on granted `tcpPorts` | Other sandboxes, management API or end-user identity |
+| **Application traffic (`trafficAccessToken` in `E2b-Traffic-Access-Token`)** | Only this sandbox's declared non-`envd` HTTP ports, including WebSockets and SSE | `49983` (always `401`), TCP tunnels or management |
+| **Scoped preview (`v2_` token in `X-Access-Token`)** | One sandbox and HTTP port until token or lease expiry | Other ports, `envd`, TCP or management |
 | **Dataset S3 credentials** | Read-only `/dataset` FUSE mount (`ro,nosuid,nodev,noexec`) | Checkpoint bucket writes or deletes |
 | **Checkpoint-store credentials** | Host-only sparse zstd S3 checkpoint publish/restore | Inside guest microVMs |
 | **Broker `secretFile` values** | Host-side injection into approved HTTPS requests (`egressBroker`) | Guest env vars or operational logs |
 | **Resident `vmm-helper` daemon socket** | Root-owned `/run/cellglen/vmm-helper.sock` (`0660 root:<nodeGID>`, mutual `SO_PEERCRED` auth) for sandbox lifecycle verbs and `SCM_RIGHTS` NFLOG FD passing | Administrative verbs (`policy-apply`), nested `daemon`, non-`nodeUID` peers, or general root access |
 | **Root `vmm-helper` sudo rule (fallback)** | Exact-path `NOPASSWD` `sudo` for `vmm-helper` only when the resident daemon socket is absent or disabled (`CELLGLEN_VMM_HELPER_SOCKET=off`) | `cellglen`, `docker`, `mkfs.ext4`, `vmm-helper daemon` (refuses `SUDO_UID`), or general root access |
+
+Send the least powerful credential that fits the request. On an application port, **both headers must match** if both are supplied: a valid master cannot rescue a bad traffic token, or vice versa. The traffic header always returns `401` on `49983`, even with a valid master or signed URL. A failed token check never falls back to a cookie or anonymous access.
 
 ## Layered isolation model
 
@@ -73,7 +77,8 @@ Give a sandbox orchestrator a controller-issued `SpawnCapability`, not the deplo
 
 ### Declared application HTTP & private-file hygiene
 
-- **Declared HTTP, `publicAppPorts`, WebSockets & signed file URLs**: only `envd` (`49983`) is exposed by default. For declared `httpPorts`, the node checks token/lease (unless the port is explicitly listed in `publicAppPorts`), strips `E2b-Sandbox-Id`, `E2b-Sandbox-Port`, `X-Access-Token`, `X-API-KEY`, and internal headers, passes application `Authorization` through, and forwards validated RFC 6455 WebSocket upgrades while returning `403` for `CONNECT` and non-WebSocket upgrades ([Declared application HTTP](../guides/application-http.md)). Signed `envd` `/files` URLs (`v1_` SHA-256 and `v2_` HMAC-SHA256) verify path, operation, username, and expiration without placing `envdAccessToken` in URLs.
+- **[Declared HTTP](../guides/application-http.md)**: only `envd` (`49983`) is exposed by default. `allowPublicTraffic: false` asserts authenticated-only access; it never opens a port. Keep `publicAppPorts` empty for that guarantee: operator opt-ins are separate and still subject to the live lease. Never make code execution port `49999` public.
+- **Forwarding**: the proxy strips both sandbox token headers, routing headers, `X-API-KEY` and private metadata before forwarding to applications. It preserves application `Authorization` and validated WebSocket upgrades. Signed `envd` file URLs verify the operation, path, username and expiration without placing the master token in the URL.
 - **Sensitive captures & permissions**: local full snapshots (`snapshot.mem`), local diff hibernations (`hibernation.json` + `.zst` payloads under `worker.home/snapshots/<id>/`), and S3 `manifest v1`/`v2` checkpoints contain guest RAM and private disk (standard file deletion does not wipe underlying disk blocks). Keep private dirs `0700`, secret files `0600` (no symlinks/hardlinks), and sanitize diagnostics/receipts before sharing.
 
 ## Credential renewal and compromise response

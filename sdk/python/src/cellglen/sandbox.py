@@ -127,6 +127,7 @@ class _Sandbox:
     def __init__(self, info: SandboxInfo) -> None:
         self.info = info
         self._access_token = info.envd_access_token
+        self._traffic_access_token = info.traffic_access_token
 
     @property
     def id(self) -> str:
@@ -140,6 +141,7 @@ class _Sandbox:
         self.info = info
         if info.envd_access_token is not None:
             self._access_token = info.envd_access_token
+            self._traffic_access_token = info.traffic_access_token
         return info
 
     def _headers(self, port: int = 49983, token: str | None = None) -> dict[str, str]:
@@ -155,11 +157,15 @@ class _Sandbox:
         headers = {**self._headers(), "Accept-Encoding": "gzip" if gzip else "identity"}
         return {"data": True, "headers": headers, "params": present(path=path, username=username, format="tar")}
 
-    def _ready(self, info: SandboxInfo, token: str | None) -> SandboxInfo:
-        if not token:
-            raise ProtocolError("Missing guest access token after connect")
+    def _ready(self, info: SandboxInfo, connected: SandboxInfo | None) -> SandboxInfo:
+        # Keep the ready observation's metadata, but restore the credentials
+        # together so a rotated master never pairs with an old traffic token.
         if not info.envd_access_token:
-            info = replace(info, envd_access_token=token)
+            token = connected.envd_access_token if connected else self._access_token
+            if not token:
+                raise ProtocolError("Missing guest access token after connect")
+            traffic = connected.traffic_access_token if connected else self._traffic_access_token
+            info = replace(info, envd_access_token=token, traffic_access_token=traffic)
         return self._update(info)
 
 
@@ -178,10 +184,10 @@ class Sandbox(_Sandbox):
         """Wait for startup and refresh this handle without losing its admission token."""
         deadline = ready_deadline(timeout, poll_interval)
         info = self._client._wait_ready(self.id, deadline, poll_interval)
-        token = info.envd_access_token or self._access_token
-        if not token:
-            token = self._client._connect_info(self.id, deadline=deadline).envd_access_token
-        return self._ready(info, token)
+        connected = None
+        if not (info.envd_access_token or self._access_token):
+            connected = self._client._connect_info(self.id, deadline=deadline)
+        return self._ready(info, connected)
 
     def update_network(self, *, allow_internet_access: bool | None = None,
                        allow_out: list[str] | None = None, deny_out: list[str] | None = None,
@@ -319,10 +325,10 @@ class AsyncSandbox(_Sandbox):
         """Wait for startup and refresh this handle without losing its admission token."""
         deadline = ready_deadline(timeout, poll_interval)
         info = await self._client._wait_ready(self.id, deadline, poll_interval)
-        token = info.envd_access_token or self._access_token
-        if not token:
-            token = (await self._client._connect_info(self.id, deadline=deadline)).envd_access_token
-        return self._ready(info, token)
+        connected = None
+        if not (info.envd_access_token or self._access_token):
+            connected = await self._client._connect_info(self.id, deadline=deadline)
+        return self._ready(info, connected)
 
     async def update_network(self, *, allow_internet_access: bool | None = None,
                              allow_out: list[str] | None = None, deny_out: list[str] | None = None,

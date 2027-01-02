@@ -29,7 +29,7 @@ X-API-KEY: <raw management API key>
 
 - **Key verification**: matches `apiKeySha256` or optional `previousApiKeySha256` during rotation. Duplicate, empty or invalid keys return `401`, even if a valid spawn token is also present. Cookies and Bearer tokens never grant admin access.
 - **Bodies & responses**: send `Content-Type: application/json` with a single strict JSON object (`<= 64 KiB` unless noted, bounded by `managementBodyTimeoutSeconds`; empty body allowed on routes like pause/connect). JSON replies include `Cache-Control: no-store`; `204` has no body.
-- **Handle tokens as secrets**: create, connect, restore, and resume replies include `envdAccessToken`. Batch creates and step forks use `accessToken` in individual results.
+- **Handle tokens as secrets**: create, connect, restore and resume descriptors include `envdAccessToken` and `trafficAccessToken`. List, inspect and suspend never issue them. Batch creates and step forks use `accessToken` in individual results; connect to the returned ID to obtain the application credential.
 
 ### Standard errors vs. protocol envelopes
 
@@ -75,7 +75,8 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 | `POST /v2/sandboxes` or `POST /sandboxes` | [Create request](#create-request); a snapshot ID in `templateID` restores that snapshot | `201` ready descriptor by default; `202` on [async admission](#asynchronous-create-and-readiness) |
 | `POST /v2/sandboxes/batch` | [Batch](#batch-sandbox-operations) of `1..64` items | `200` with per-item results; `202` if at least one item was accepted asynchronously |
 | `POST /v2/sandboxes/{id}/checkpoints/step/fork` | [Named step and branch count](#fork-from-a-step) | New sandbox IDs and per-branch outcomes |
-| `POST /v2/sandboxes/{id}/connect` | Optional `timeout` in seconds and `memory`; `memory: false` returns `400` | `200` for running sandboxes (waits during startup); `201` after resuming a paused, hibernated, or remote-hibernated sandbox. Both return a descriptor for the same ID. |
+| `POST /v2/sandboxes/{id}/connect` or `POST /sandboxes/{id}/connect` | Optional `timeout` in seconds and `memory`; `memory: false` returns `400` | `200` for running sandboxes (waits during startup); `201` after resuming a paused, hibernated, or remote-hibernated sandbox. Both return a descriptor for the same ID. |
+| `POST /sandboxes/{id}/resume` | Connect body or `{"operationID":"..."}` | With `operationID`, uses native resume; otherwise uses connect. |
 | `POST /sandboxes/{id}/pause` | Empty or optional `memory`; `memory: false` returns `400`. Optional `X-CellGlen-Suspend-Level`: `resident` (default), `hibernate`, or `remote`. | `204`; `409` if already suspended |
 | `POST /sandboxes/{id}/fork` | Optional `count` (`1..20`, default `1`) and `timeout` in seconds | `201` array with one `{sandbox: <descriptor>}` or `{error: {code, message}}` per requested fork; inspect every item |
 | `GET /sandboxes/{id}/metrics` | No body or query parameters | `200` array with one current sample, or `[]` for a suspended sandbox; `502` if guest metrics cannot be read or decoded |
@@ -84,7 +85,7 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 | `POST /v2/sandboxes/{id}/tcp-endpoint` | `{"port":6379,"ttlSeconds":300}` | `200` [TLS endpoint](#native-tls-endpoints) for an exposed TCP port |
 | `POST /sandboxes/{id}/timeout` | `{"timeout": seconds}` | `204` (extend-only; never shortens or revives) |
 | `POST /v1/sandboxes/{id}/suspend` | `{"level":"resident\|hibernate\|remote","operationID":"..."}` | `200` token-free details in `paused`, `hibernated`, or `remote-hibernated` |
-| `POST /v1/sandboxes/{id}/resume` | `{"operationID":"..."}` | `200` running details + original `envdAccessToken` |
+| `POST /v1/sandboxes/{id}/resume` | `{"operationID":"..."}` | `200` running details + original `envdAccessToken` and `trafficAccessToken` |
 | `GET /v2/sandboxes/{id}` or `GET /sandboxes/{id}` | No body | `200` token-free sandbox details; see [failure visibility](#details-and-list) |
 | `GET /v2/sandboxes` | [List filters](#details-and-list) | `200` JSON array; `X-Next-Token` when another page exists, `X-Total-Running` only when the state selection includes `running` |
 | `DELETE /sandboxes/{id}` | No body | `204` after owned removal |
@@ -169,7 +170,7 @@ A volume can be shared when **all** attachments request `readOnly: true`. Writab
 
 Send `Prefer: respond-async` or append `?async=true` to `POST /v2/sandboxes`, `POST /sandboxes`, `POST /v2/sandboxes/batch`, or `POST /v1/create-intents`. Without opt-in, the E2B create routes wait for startup and return `201 Created` on success.
 
-- **Sandbox create:** `202 Accepted` means the owning execution node committed admission to its SQLite journal, not that the guest is ready. The response includes `sandboxID`, `envdAccessToken`, `state`, provisional timestamps, and `Location: /v2/sandboxes/{id}`. It can omit `envdVersion` before readiness. Accepted responses carry `Retry-After: 1`; the header form also returns `Preference-Applied: respond-async`.
+- **Sandbox create:** `202 Accepted` means the owning execution node committed admission to its SQLite journal, not that the guest is ready. The response includes `sandboxID`, `envdAccessToken`, `trafficAccessToken`, `state`, provisional timestamps, and `Location: /v2/sandboxes/{id}`. It can omit `envdVersion` before readiness. Accepted responses carry `Retry-After: 1`; the header form also returns `Preference-Applied: respond-async`.
 - **Wait or poll:** Call `POST /v2/sandboxes/{id}/connect` with the management key, or send the first exec request with the sandbox access token. The owner waits on startup in `queued` or `starting` and rechecks readiness before serving the request. The same behavior applies through the local data path, controller relay, and standalone data gateway. Waiters are limited per node and time out after at most `30 s`; disconnecting releases the waiter, not the create. Guest `GET /health` bypasses the wait. To poll without waiting, use `GET /sandboxes/{id}` or `GET /v2/sandboxes/{id}`.
 - **CellGlen Python SDK:** use `box = cg.create("python", respond_async=True)` then `box.wait_ready()` (await both calls with the async client). `cg.wait_ready(sandbox_id)` polls without connecting. Failed startup details include `errorCode`, exposed as `.error_code`.
 - **Cancel:** `DELETE /sandboxes/{id}` can cancel a queued or starting sandbox. A `204` confirms removal; a subsequent details request returns `404`, not `state: failed`. Interrupted queued work is retired on node recovery rather than restarted.
@@ -180,7 +181,7 @@ Send `Prefer: respond-async` or append `?async=true` to `POST /v2/sandboxes`, `P
 
 Workload egress defaults to **deny**. Choose **either** the E2B selector fields **or** the mutually exclusive native `egress` object:
 
-- **E2B selectors**: `allow_internet_access` (`bool`) and/or `network: {"allowOut": [...], "denyOut": [...], "allowPublicTraffic": false}`.
+- **E2B selectors**: `allow_internet_access` (or `allowInternetAccess`, not both) and/or `network: {"allowOut": [...], "denyOut": [...], "allowPublicTraffic": false}`.
   - Entries accept numeric IP/CIDRs and canonical exact FQDNs (`api.example.com`) or subdomain wildcards (`*.cdn.example.com`, at least two suffix labels—`*` and `*.com` are rejected). URLs, ports, and zone IDs return `400`.
   - Requested set is `(baseline - denyOut) union allowOut`, where `baseline` is all TCP/UDP only when `allow_internet_access: true` (otherwise empty).
   - `allowPublicTraffic` accepts only `false`. In an E2B Python SDK create network object, set `allow_public_traffic=False`; the CellGlen Python SDK takes wire keys inside `network`, e.g. `network={"allowPublicTraffic": False}`. Unsupported fields include `egressProxy`, `maskRequestHost`, and `httpsPorts`.
@@ -222,7 +223,8 @@ Use `network.rules` on `POST /v2/sandboxes` or top-level `rules` on `PUT /sandbo
 ### Update a running sandbox
 
 - **Replace semantics**: `PUT /sandboxes/{id}/network` **replaces** the policy (`allow_internet_access`, `allowOut`, `denyOut`, and `rules` at top level, or native `egress`); omitted fields are cleared, and `{}` resets egress to deny and removes broker grants (storage access is separate).
-- **CellGlen Python SDK**: `box.update_network(allow_out=["api.example.org"])` or `cg.update_network(box.id, ...)`. Live updates do not accept `allowPublicTraffic` or `maskRequestHost`.
+- The wire API also accepts `allowInternetAccess` instead of `allow_internet_access`; supplying both returns `400`. On create and update, `allowPublicTraffic: false` asserts authenticated-only traffic. It never publishes a port or changes the operator's `publicAppPorts`. `true` and `maskRequestHost` return `400`.
+- **CellGlen Python SDK**: `box.update_network(allow_out=["api.example.org"])` or `cg.update_network(box.id, ...)`.
 - **Status & vault updates**: returns `204` on success, `400` on invalid/empty intersection or disallowed route, `404` if missing/expired, `409` if suspended, `410` if failed, and `501` if unsupported. An air-gapped `vsock` guest has no NIC: updates return `409` (`immutable_network_mode`). Create a networked sandbox instead. Reapply the complete network policy after updating `/secrets`.
 
 ### Creation and connect response
@@ -232,7 +234,8 @@ clientID: string           cluster identity
 sandboxID: string          exact sandbox identity
 templateID: string
 envdVersion: string        execution-observed guest envd version
-envdAccessToken: string    secret data-plane capability
+envdAccessToken: string    sandbox master credential
+trafficAccessToken: string application HTTP credential
 domain: string             configured sandboxDomain (omitted when unset)
 egress: object             effective policy and digest
 ```
@@ -359,7 +362,7 @@ E2B views report both hibernation levels as `state: "paused"` and preserve `hibe
 | --- | --- |
 | `GET /v1/templates` | `200` object: optional `defaultTemplateID`, `complete`, and `templates`. Entries contain `templateID`, `cpuCount`, `memoryMB`, `diskSizeMB`, `readyNodes`, and optional `default` and `manifestSHA256`. |
 | `GET /v2/templates` | `200` array of observed node templates; no query filtering or pagination. Rows contain `templateID`, `buildID`, `aliases`, `names`, `public`, `cpuCount`, `memoryMB`, `diskSizeMB`, `createdAt`, `updatedAt`, `createdBy`, `lastSpawnedAt`, `spawnCount`, `buildCount`, `buildStatus`, and `envdVersion`. Compatibility fields (`buildID`, `spawnCount`, etc.) are static placeholders, not build history. |
-| `GET /templates/aliases/{alias}` | `200` `{templateID, public}` for an observed template ID (`public: true`) or a ready snapshot ID (`public: false`); otherwise `404`. This route still requires the management key. |
+| `GET /templates/aliases/{alias}` | `200` `{templateID, public}` for a visible template or [single-hop alias](configuration.md#controller-server-config) (`public: true`) or ready snapshot ID (`public: false`); `404` if absent. Incomplete catalogs or unavailable metadata block alias substitution with `503`. Requires the management key. |
 | `DELETE /templates/{templateID}` | `204` after snapshot removal; `501` for an observed static node template; `404` for an unknown ID. |
 
 ## Online template builds
@@ -368,12 +371,16 @@ All routes require `X-API-KEY`. `GET /v3/templates` is a read-only catalog query
 
 | Method and path | Request / Query | Response |
 | --- | --- | --- |
-| `GET /v3/templates` | No body | `200` array of observed and managed templates; `tags` belong to the matching managed manifest generation |
+| `GET /v3/templates` | No body | `200` catalog; `managed`, `tags` and recipe summary fields refer to the matching manifest generation. No Dockerfile body or build arguments. |
+| `GET /v3/templates/{templateID}` | No body | `200` template details including `buildID`, aliases, geometry, `manifestSHA256` and `readyNodes`. Managed builds include recipe provenance and the Dockerfile when supplied. |
+| `GET /v3/templates/{templateID}/builds/{buildID}` | No body | Same detail, restricted to the requested build; `404` if the generation does not match. |
 | `POST /v3/templates/pull` | `{image, alias?, cpuCount?, memoryMB?, diskSizeMB?}` | `202` building or `200` ready. Returns `templateID`, `buildID`, `manifestDigest`, `status` and `cacheHit`. A registry miss returns `404 image_not_found`, distinct from `404 image_not_cached` on a create without automatic import. |
 | `POST /v3/templates` | `{templateID?, alias\|name?, baseImage\|fromImage\|image?, dockerfile?, buildArgs?, cpuCount?, memoryMB?, diskSizeMB?, startCmd?, readyCmd?, withS3FS?, tags?}` | `202` `{templateID, buildID, status, alias, aliases, names, tags?, cpuCount, memoryMB, diskSizeMB, createdAt}`; `409` on ID/alias conflict |
 | `POST /v3/templates/{templateID}/builds/{buildID}` | Empty or JSON object | `202` idempotent acknowledgment only; submission already queues the build (`404` if unknown) |
 | `GET /v3/templates/{templateID}/builds/{buildID}/status` | Optional `?logsOffset=N` | `200` build info plus `logs`, `logEntries`, `logsOffset`, `manifestSHA256`, `bundleSHA256`, `bundleBytes`, `syncedNodes`, `syncErrors`, `updatedAt`, `finishedAt`, and optional `error`/`reason` |
 | `DELETE /v3/templates/{templateID}` | No body | `204` after removing a managed template from store and synced nodes; `409` if a build is in progress or sandboxes use it |
+
+Use `cellglen template inspect ID` or the Python client's `inspect_template(ID)` (also available asynchronously) to read details. Managed summaries include `baseImage`, `preset`, `hasDockerfile`, `dockerfileSHA256` and `hasBuildArgs`. Build argument values are not returned. Treat Dockerfile contents as sensitive and never embed secrets in recipes.
 
 When `autoSyncNodes` is enabled (default), completed bundles are pushed to execution nodes over private controller-role mTLS (`SyncTemplate`) and registered without restarting nodes.
 
@@ -489,6 +496,8 @@ X-Access-Token: <envdAccessToken>
 Or via `Host` authority `<port>-<sandboxID>.<sandboxDomain>` (returned as `domain` in sandbox descriptors). Set the target port to `49983` for `envd` or to an operator-declared guest `httpPort` (canonical decimal integer only). Explicit headers or a matching `sandboxDomain` `Host` dispatch directly to data routing before management or health probes.
 
 For a failed sandbox, authenticated native `envd` requests (`/exec`, `/pty` and `/pty/...`) and authorized application HTTP requests return `410 Gone` with `code`, `error_code` (`"sandbox_oom_killed"` or `"sandbox_failed"`), `message`, and `hint`. E2B-compatible `envd` routes, including `/health`, `/files`, `/process.Process/*`, and `/filesystem.Filesystem/*`, return `502` instead. Authentication and port/path policy still apply.
+
+The master `X-Access-Token` still authorizes both `envd` and declared application `httpPorts`. For applications only, use `E2b-Traffic-Access-Token: <trafficAccessToken>` instead. When both are supplied, **both must match**. On `49983` the traffic header always returns `401`, even with the master. It never authorizes TCP or falls back to anonymous, cookie or signed-file access. See the [credential matrix](../operations/security.md#what-each-credential-permits).
 
 ### `envd` target (port `49983`)
 

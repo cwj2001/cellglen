@@ -28,6 +28,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/deploymentcheck"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/fctemplate"
@@ -51,6 +52,8 @@ Options:
   --profile-name NAME           Generated cellglen CLI profile name (default: local)
   --template-id ID              Default logical template ID (default: base)
   --template-dir ABS_PATH       Template directory (default: <dir>/templates/<template-id>)
+  --template-alias ALIAS=ID     User-facing template alias (repeatable)
+  --http-port PORT              Declare an authenticated sandbox HTTP port (repeatable)
   --vcpus N                     Default template vCPUs (default: 1)
   --memory-mb N                 Default template memory MiB (default: 512)
   --disk-mb N                   Default template raw disk MiB (default: 1024)
@@ -153,6 +156,8 @@ type initOptions struct {
 	profileName        string
 	templateID         string
 	templateDir        string
+	templateAliases    map[string]string
+	httpPorts          []int
 	vcpus              int
 	memoryMB           int
 	diskMB             int
@@ -253,6 +258,45 @@ func resolveCPUQuota(quota, period uint64, vcpus int, explicit bool) uint64 {
 	return quota
 }
 
+func parseHTTPPortFlags(values []string) ([]int, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	ports := make([]int, len(values))
+	for i, value := range values {
+		port, err := strconv.Atoi(value)
+		if err != nil || strconv.Itoa(port) != value {
+			return nil, hintErr("--http-port must be an integer in 1..65535")
+		}
+		ports[i] = port
+	}
+	if _, err := core.DeclaredGuestPorts(ports); err != nil {
+		return nil, hintErr("--http-port must be unique, in 1..65535, and not the reserved envd port")
+	}
+	return ports, nil
+}
+
+func parseTemplateAliasFlags(values []string) (map[string]string, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	aliases := make(map[string]string, len(values))
+	for _, value := range values {
+		alias, id, ok := strings.Cut(value, "=")
+		if !ok {
+			return nil, hintErr("--template-alias must be ALIAS=ID")
+		}
+		if _, duplicate := aliases[alias]; duplicate {
+			return nil, hintErr("--template-alias must not repeat an alias")
+		}
+		aliases[alias] = id
+	}
+	if err := server.ValidateTemplateAliases(aliases); err != nil {
+		return nil, hintErr("--template-alias requires up to 64 valid aliases, without self-maps or chains")
+	}
+	return aliases, nil
+}
+
 func parseInitArgs(args []string) (initOptions, helpKind, error) {
 	var o initOptions
 	if hk := checkSubHelp(args); hk != helpNone {
@@ -266,6 +310,9 @@ func parseInitArgs(args []string) (initOptions, helpKind, error) {
 	profileName := f.String("profile-name", "local", "")
 	templateID := f.String("template-id", "base", "")
 	templateDir := f.String("template-dir", "", "")
+	var httpPortFlags, aliasFlags stringList
+	f.Var(&httpPortFlags, "http-port", "")
+	f.Var(&aliasFlags, "template-alias", "")
 	vcpus := f.Int("vcpus", 1, "")
 	memoryMB := f.Int("memory-mb", 512, "")
 	diskMB := f.Int("disk-mb", 1024, "")
@@ -310,6 +357,14 @@ func parseInitArgs(args []string) (initOptions, helpKind, error) {
 	}
 	if f.NArg() != 0 {
 		return o, helpNone, hintErr("unexpected positional argument")
+	}
+	httpPorts, err := parseHTTPPortFlags(httpPortFlags)
+	if err != nil {
+		return o, helpNone, err
+	}
+	templateAliases, err := parseTemplateAliasFlags(aliasFlags)
+	if err != nil {
+		return o, helpNone, err
 	}
 
 	targetDir := *dir
@@ -522,6 +577,8 @@ func parseInitArgs(args []string) (initOptions, helpKind, error) {
 		profileName:        *profileName,
 		templateID:         *templateID,
 		templateDir:        tplDir,
+		templateAliases:    templateAliases,
+		httpPorts:          httpPorts,
 		vcpus:              *vcpus,
 		memoryMB:           *memoryMB,
 		diskMB:             *diskMB,
@@ -776,6 +833,8 @@ func executeInit(opts initOptions) (initResult, string, string, int) {
 		SandboxDomain:                opts.sandboxDomain,
 		DataDir:                      dataDir,
 		TemplateID:                   opts.templateID,
+		TemplateAliases:              opts.templateAliases,
+		HTTPPorts:                    opts.httpPorts,
 		ManagementBodyTimeoutSeconds: 10,
 		DefaultTimeoutSeconds:        300,
 		MaxTimeoutSeconds:            3600,
@@ -883,6 +942,7 @@ func executeInit(opts initOptions) (initResult, string, string, int) {
 		ClusterID:         opts.clusterID,
 		ManagementOrigin:  mgmtOrigin,
 		DataOrigin:        mgmtOrigin,
+		SandboxDomain:     opts.sandboxDomain,
 		CAFile:            caCertPath,
 		ManagementKeyFile: apiKeyPath,
 		Timeout:           30,

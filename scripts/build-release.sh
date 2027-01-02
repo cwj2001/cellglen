@@ -154,6 +154,7 @@ install -m 0644 "$repo_root/operations/systemd/README.md" "$stage_dir/operations
 install -m 0755 "$repo_root/operations/systemd/render.py" "$stage_dir/operations/systemd/render.py"
 install -m 0644 "$repo_root/scripts/fc-template/Dockerfile" "$stage_dir/scripts/fc-template/Dockerfile"
 install -m 0755 "$repo_root/scripts/fc-template/init.sh" "$stage_dir/scripts/fc-template/init.sh"
+install -m 0644 "$repo_root/scripts/fc-template/codeinterp_server.py" "$stage_dir/scripts/fc-template/codeinterp_server.py"
 install -m 0644 "$repo_root/scripts/fc-template/artifacts.json" "$stage_dir/scripts/fc-template/artifacts.json"
 if [[ -f "$repo_root/scripts/install.sh" ]]; then
   install -m 0755 "$repo_root/scripts/install.sh" "$stage_dir/scripts/install.sh"

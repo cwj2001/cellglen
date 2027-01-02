@@ -73,6 +73,10 @@ jobs:
           python3 -m pip install pytest 'httpx>=0.27' typing-extensions
           PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=sdk/python/src:sdk/python/tests \
             python3 -B -m pytest -p no:cacheprovider sdk/python/tests
+      - name: Install locked Python SDKs for loopback examples
+        run: |
+          python3 -m venv "$RUNNER_TEMP/example-sdks"
+          "$RUNNER_TEMP/example-sdks/bin/python" -m pip install --only-binary=:all: --require-hashes -r examples/requirements-linux-py312.lock
       - name: Install Helm chart validation dependencies
         run: |
           python3 -m pip install PyYAML==6.0.3 jsonschema==4.25.1
@@ -130,6 +134,8 @@ jobs:
       - name: Run regression gate
         env:
           TMPDIR: ${{ env.REFLINK_TMPDIR }}
+          CELLGLEN_EXAMPLE_PYTHON: ${{ runner.temp }}/example-sdks/bin/python
+          CELLGLEN_REQUIRE_EXAMPLE_SDKS: '1'
         run: bash scripts/merge-gate.sh "$RUNNER_TEMP/merge-gate-evidence"
       - name: Check qualification CLI and evidence privacy boundaries
         run: python3 -B -m unittest discover -s validation/qualification -p 'test_*.py'

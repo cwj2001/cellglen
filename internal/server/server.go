@@ -133,6 +133,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	if err != nil {
 		return nil, err
 	}
+	cfg.TemplateAliases = maps.Clone(cfg.TemplateAliases)
 	var certExpiry time.Time
 	if cfg.TLS != nil {
 		if err := cfg.BindControllerTLS(); err != nil {
@@ -367,6 +368,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/create-intents", s.sandboxWriteAPI(observability.OpCreate, s.postCreateIntent))
 	mux.HandleFunc("GET /v1/create-intents/{descriptor}", s.api(s.getCreateIntent))
 	mux.HandleFunc("POST /v2/sandboxes/{id}/connect", s.api(s.connect))
+	mux.HandleFunc("POST /sandboxes/{id}/connect", s.api(s.connect))
+	mux.HandleFunc("POST /sandboxes/{id}/resume", s.api(s.e2bResume))
 	mux.HandleFunc("POST /v2/sandboxes/{id}/tcp-endpoint", s.mintTCPEndpoint)
 	mux.HandleFunc("POST /v2/sandboxes/{id}/ports/{port}/token", s.mintPortToken)
 	mux.HandleFunc("POST /v2/sandboxes/{id}/prewarm", s.managementInput(s.prewarm))
@@ -859,6 +862,13 @@ func (s *sandboxGateway) requestForTemplate(node *executionNode, templateID stri
 	return nodeagent.CreateRequest{ID: id, OperationID: id, TemplateID: templateID, TimeoutSeconds: seconds}, err
 }
 
+// Keep credentials out of sandboxDetails: that projection is also used by
+// list, inspect and suspend, which do not grant access to the guest.
+func attachAccessTokens(result map[string]any, instance core.Instance) {
+	result["envdAccessToken"] = instance.AccessToken
+	result["trafficAccessToken"] = guestproxy.DeriveTrafficAccessToken(instance.AccessToken, instance.ID)
+}
+
 // Missing runtime metadata must not hide authoritative paused/hibernated state.
 func (s *sandboxGateway) descriptor(instance core.Instance, details bool) (map[string]any, bool) {
 	version, ok := instance.EnvdVersion()
@@ -868,7 +878,8 @@ func (s *sandboxGateway) descriptor(instance core.Instance, details bool) (map[s
 	if details {
 		return e2bState(s.sandboxDetails(instance, version), instance.State), true
 	}
-	result := map[string]any{"clientID": s.cfg.ClusterID, "sandboxID": instance.ID, "templateID": instance.TemplateID, "envdVersion": version, "envdAccessToken": instance.AccessToken}
+	result := map[string]any{"clientID": s.cfg.ClusterID, "sandboxID": instance.ID, "templateID": instance.TemplateID, "envdVersion": version}
+	attachAccessTokens(result, instance)
 	if domain := s.liveConfig().SandboxDomain; domain != "" {
 		result["domain"] = domain
 	}
@@ -1144,7 +1155,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if request.Image == "" {
 		lookup := trace.Start(phasetrace.CategoryCreate, "template")
-		templateID, manifest, resolvedBuildID, err = s.resolveTemplate(r.Context(), templateID)
+		templateID, manifest, resolvedBuildID, err = s.resolveUserTemplateAlias(r.Context(), templateID)
 		lookup.End()
 		if err != nil {
 			templateBuildError(w, err)

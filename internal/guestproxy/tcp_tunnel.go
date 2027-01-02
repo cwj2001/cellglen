@@ -105,6 +105,9 @@ func selectTCPTunnel(r *http.Request, policy TCPTunnelPolicy) (TCPTunnelRequest,
 	if r == nil {
 		return TCPTunnelRequest{}, &Error{Status: http.StatusForbidden, Message: "missing sandbox TCP upgrade request"}
 	}
+	if _, present := strictHeader(r.Header, HeaderTrafficAccessToken); present || TrafficTokenFromContext(r.Context()) != "" {
+		return TCPTunnelRequest{}, invalidCredentials()
+	}
 	if r.ProtoMajor != 1 || r.ProtoMinor != 1 {
 		return TCPTunnelRequest{}, &Error{Status: http.StatusUpgradeRequired, Message: "sandbox TCP tunnels require HTTP/1.1"}
 	}

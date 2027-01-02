@@ -54,6 +54,7 @@ func TestEmbeddedExecutionTuningConfig(t *testing.T) {
 		return append([]byte("{"+fields+","), data[1:]...)
 	}
 	if err := os.WriteFile(path, withFields(`
+		"templateAliases":{"base":"test"},
 		"standbyPool":{"enabled":true,"maxTotalStandbys":2,"maxMemoryBytes":1073741824,"idleTTLSeconds":30,"templates":[{"templateId":"test","targetCount":1}]},
 		"enableRangeUffdRestore":true,
 		"tieredDemotion":{"sweepInterval":"1h","tier1MaxIdleDuration":"30m"},
@@ -67,6 +68,9 @@ func TestEmbeddedExecutionTuningConfig(t *testing.T) {
 	cfg, err = NormalizeConfigFields(cfg)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cfg.TemplateAliases["base"] != "test" {
+		t.Fatal("embedded execution tuning lost the configured template alias")
 	}
 	app := &Server{sandboxGateway: &sandboxGateway{cfg: cfg}}
 	node := app.localNodeConfig(core.NodeConfig{ID: "local", TemplateID: "test"})

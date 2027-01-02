@@ -7,12 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 )
 
 var errInput = errors.New("invalid private input or configuration")
@@ -79,6 +83,7 @@ type profile struct {
 	ClusterID         string `json:"clusterId"`
 	ManagementOrigin  string `json:"managementOrigin"`
 	DataOrigin        string `json:"dataOrigin"`
+	SandboxDomain     string `json:"sandboxDomain,omitempty"`
 	CAFile            string `json:"caFile"`
 	ManagementKeyFile string `json:"managementKeyFile"`
 	OperatorTLS       struct {
@@ -322,8 +327,31 @@ func exactObjectNames(fields map[string]json.RawMessage, typ reflect.Type, wireT
 }
 
 func validOrigin(s string) bool {
-	u, e := url.Parse(s)
-	return e == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.RawQuery == "" && u.Fragment == "" && (u.Path == "" || u.Path == "/") && u.Opaque == ""
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" ||
+		strings.Contains(s, "#") || (u.EscapedPath() != "" && u.EscapedPath() != "/") {
+		return false
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return false
+		}
+	}
+	host := u.Hostname()
+	ip, err := netip.ParseAddr(host)
+	if strings.HasPrefix(u.Host, "[") {
+		return err == nil && ip.Is6() && ip.Zone() == ""
+	}
+	if err == nil {
+		return ip.Is4()
+	}
+	host = strings.TrimSuffix(host, ".")
+	_, err = guestproxy.NormalizeSandboxDomain(host)
+	return host != "" && err == nil
 }
 func defaultConfigPath() (string, error) {
 	base := os.Getenv("XDG_CONFIG_HOME")
@@ -488,6 +516,14 @@ func loadProfile(path, name string) (profile, error) {
 	for n, q := range f.Profiles {
 		if strings.TrimSpace(n) == "" || q.ClusterID == "" || !validOrigin(q.ManagementOrigin) || (q.DataOrigin != "" && !validOrigin(q.DataOrigin)) || q.Timeout < 0 || q.Timeout > 300 {
 			return p, hintErr("invalid profile fields in " + safePathForDiag(path))
+		}
+		domain, err := guestproxy.NormalizeSandboxDomain(q.SandboxDomain)
+		if err != nil {
+			return p, hintErr("invalid profile sandboxDomain in " + safePathForDiag(path))
+		}
+		if domain != q.SandboxDomain {
+			q.SandboxDomain = domain
+			f.Profiles[n] = q
 		}
 		if !filepath.IsAbs(q.CAFile) || (q.ManagementKeyFile != "" && !filepath.IsAbs(q.ManagementKeyFile)) || (q.OperatorTLS.CertFile == "") != (q.OperatorTLS.KeyFile == "") || (q.OperatorTLS.CertFile != "" && (!filepath.IsAbs(q.OperatorTLS.CertFile) || !filepath.IsAbs(q.OperatorTLS.KeyFile))) {
 			return p, hintErr("profile certificate/key paths must be absolute in " + safePathForDiag(path))

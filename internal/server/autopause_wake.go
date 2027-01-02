@@ -167,14 +167,17 @@ func (w wakeDataTarget) wakeInstance(ctx context.Context, selected guestproxy.Re
 	if i.Owner != w.node.info.Owner {
 		return core.Instance{}, &guestproxy.Error{Status: http.StatusUnauthorized, Message: "invalid sandbox credentials"}
 	}
+	// Use the same credential checks as node admission, including both
+	// credentials when supplied. No caller may join a wake on just routing.
+	publicAppPorts := w.s.liveConfig().PublicAppPorts
 	var problem *guestproxy.Error
 	if core.IsDirectPortMappings(i.Ports) && selected.GuestPort != core.EnvdPort {
 		w.s.router.mu.RLock()
 		allowed := w.node.info.AllowsHTTPPort(selected.GuestPort)
 		w.s.router.mu.RUnlock()
-		problem = selected.CheckDirectAccess(&i, w.s.liveConfig().PublicAppPorts, allowed)
+		problem = selected.CheckDirectAccess(&i, publicAppPorts, allowed)
 	} else {
-		problem = selected.CheckAccess(&i, w.s.liveConfig().PublicAppPorts)
+		problem = selected.CheckAccess(&i, publicAppPorts)
 	}
 	if problem != nil {
 		return core.Instance{}, problem

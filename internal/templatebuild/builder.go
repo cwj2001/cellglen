@@ -217,7 +217,7 @@ func (b *FirecrackerBuilder) build(ctx context.Context, req BuildRequest, holder
 	defer stderr.flush()
 	o.Helper, o.Envd, o.Source = cfg.Helper, cfg.Envd, cfg.Source
 	o.Slot, o.Group = slot, cfg.Group
-	o.VolumeSlots, o.Balloon, o.Vsock = cfg.VolumeSlots, cfg.Balloon, cfg.Vsock
+	o.VolumeSlots, o.Balloon = cfg.VolumeSlots, cfg.Balloon
 	o.Stdout, o.Stderr = &stdout, &stderr
 	return b.withBaseImage(ctx, holder, func(path string) (BuildArtifact, error) {
 		o.BaseImageDiskPath = path
@@ -324,7 +324,7 @@ func buildOptions(req BuildRequest, cfg FirecrackerBuildConfig, client *oci.Clie
 		Out: req.OutDir, BaseImage: spec.BaseImage, DockerfileContent: spec.Dockerfile,
 		BuildArgs: spec.BuildArgs, StartCmd: spec.StartCmd, ReadyCmd: spec.ReadyCmd,
 		WithS3FS: spec.WithS3FS, VCPUs: spec.CPUCount, Memory: spec.MemoryMB, DiskMiB: spec.DiskSizeMB,
-		ContainerRuntime: cfg.ContainerRuntime,
+		ContainerRuntime: cfg.ContainerRuntime, Vsock: cfg.Vsock,
 	}
 	if spec.Preset != fctemplate.BrowserPresetName && (spec.ShmMiB != 0 || len(spec.ChromiumFlags) != 0) {
 		return o, errors.New("shmMiB and chromiumFlags require the browser preset")
@@ -354,14 +354,10 @@ func buildOptions(req BuildRequest, cfg FirecrackerBuildConfig, client *oci.Clie
 		o.VCPUs, o.Memory, o.DiskMiB = p.VCPUs, p.MemoryMiB, p.DiskMiB
 		return o, nil
 	}
-	p, ok := fctemplate.LookupPreset(spec.Preset)
-	if !ok {
+	if _, ok := fctemplate.LookupPreset(spec.Preset); !ok {
 		return o, errors.New("unknown template preset")
 	}
-	o.BaseImage, o.WithCodeInterpreter = p.BaseImage, p.IncludeCodeInterpreter
-	o.VCPUs = defaultInt(o.VCPUs, 1)
-	o.Memory = defaultInt(o.Memory, p.RecommendedMemoryMiB)
-	o.DiskMiB = defaultInt(o.DiskMiB, p.RecommendedDiskMiB)
+	fctemplate.ApplyPresetDefaults(&o, spec.Preset)
 	return o, nil
 }
 

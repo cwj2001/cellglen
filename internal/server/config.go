@@ -28,6 +28,7 @@ type Config struct {
 	PostgresMaxOpenConns         PostgresPoolLimit                   `json:"postgresMaxOpenConns,omitempty"`
 	PostgresMaxIdleConns         PostgresPoolLimit                   `json:"postgresMaxIdleConns,omitempty"`
 	TemplateID                   string                              `json:"templateId"`
+	TemplateAliases              map[string]string                   `json:"templateAliases,omitempty"`
 	ManagementBodyTimeoutSeconds int                                 `json:"managementBodyTimeoutSeconds"`
 	DefaultTimeoutSeconds        int                                 `json:"defaultTimeoutSeconds"`
 	MaxTimeoutSeconds            int                                 `json:"maxTimeoutSeconds"`
@@ -63,9 +64,9 @@ type Config struct {
 	StorageBindings              []core.StorageBinding               `json:"storageBindings"`
 	CheckpointStore              *checkpointstore.Config             `json:"checkpointStore,omitempty"`
 	EnableRangeUFFDRestore       bool                                `json:"enableRangeUffdRestore,omitempty"`
-	TieredDemotion               *nodeagent.TieredDemoterConfig       `json:"tieredDemotion,omitempty"`
-	BalloonReclaim               *nodeagent.BalloonReclaimConfig      `json:"balloonReclaim,omitempty"`
-	StandbyPool                  *nodeagent.StandbyPoolConfig         `json:"standbyPool,omitempty"`
+	TieredDemotion               *nodeagent.TieredDemoterConfig      `json:"tieredDemotion,omitempty"`
+	BalloonReclaim               *nodeagent.BalloonReclaimConfig     `json:"balloonReclaim,omitempty"`
+	StandbyPool                  *nodeagent.StandbyPoolConfig        `json:"standbyPool,omitempty"`
 	CheckpointGC                 *CheckpointGCConfig                 `json:"checkpointGC,omitempty"`
 	TemplateBuild                *templatebuild.Config               `json:"templateBuild,omitempty"`
 	OCIImageResolver             templatebuild.OCIImageResolver      `json:"-"`

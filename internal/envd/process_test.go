@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -629,6 +630,140 @@ func TestProcessStartCleanEnvAndNonZeroExit(t *testing.T) {
 	if cleanOut.String() != "NONE|NONE|yes\n" {
 		t.Fatalf("clearEnv leaked environment: %q", cleanOut.String())
 	}
+}
+
+func TestApplicationStartBrokerEnvironment(t *testing.T) {
+	t.Setenv("AMBIENT_CANARY", "daemon-only")
+	root := t.TempDir()
+	brokerDir := filepath.Join(root, "broker")
+	_, h, _ := newTestServer(t, func(c *Config) {
+		c.CgroupRoot = root
+		c.BrokerCADir = brokerDir
+		c.SystemCABundlePath = filepath.Join(root, "missing-ca")
+		c.PasswdPath = filepath.Join(root, "missing-passwd")
+		c.GroupPath = filepath.Join(root, "missing-group")
+		c.DefaultEnvs = map[string]string{
+			"IMAGE_CANARY":  "image-only",
+			"SSL_CERT_FILE": "/image/ca.pem",
+		}
+	})
+	ca, _ := generateTestCAPEM(t, "Application Broker Test")
+	init, err := json.Marshal(map[string]any{
+		"accessToken": testTokenA,
+		"brokerCA":    ca,
+		"envVars":     map[string]string{"INIT_CANARY": "init-only"},
+		"brokerEnvVars": map[string]string{
+			"BROKER_KEY":   "broker-placeholder",
+			"OVERRIDE_KEY": "another-placeholder",
+			"BASH_ENV":     "/unapproved/path",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := doReq(t, h, http.MethodPost, "/init", "", bytes.NewReader(init), nil); r.Code != http.StatusNoContent {
+		t.Fatalf("init: %d %s", r.Code, r.Body)
+	}
+
+	explicit := map[string]string{"OVERRIDE_KEY": "instance-value", "AWS_CA_BUNDLE": ""}
+	bundle := filepath.Join(brokerDir, "ca-bundle.pem")
+	wantBroker := map[string]string{
+		"BROKER_KEY":          "broker-placeholder",
+		"OVERRIDE_KEY":        "instance-value",
+		"SSL_CERT_FILE":       bundle,
+		"REQUESTS_CA_BUNDLE":  bundle,
+		"CURL_CA_BUNDLE":      bundle,
+		"NODE_EXTRA_CA_CERTS": filepath.Join(brokerDir, "ca.pem"),
+		"GIT_SSL_CAINFO":      bundle,
+		"AWS_CA_BUNDLE":       "",
+	}
+
+	start := func(t *testing.T, tag string, optIn bool, want map[string]string) {
+		t.Helper()
+		req := StartRequest{
+			Process: &ProcessConfig{Cmd: "/usr/bin/env", Args: []string{"-0"}, Envs: explicit, Cwd: new("/"), ClearEnv: true},
+			Tag:     &tag,
+			Stdin:   new(false),
+		}
+		body, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		headers := map[string]string{"Content-Type": "application/connect+json", "Authorization": "Basic cm9vdDo="}
+		if optIn {
+			headers["X-Cellglen-Application-Env"] = "broker-v1"
+		}
+		r := doReq(t, h, http.MethodPost, "/process.Process/Start", testTokenA, bytes.NewReader(connectFrame(body)), headers)
+		if r.Code != http.StatusOK {
+			t.Fatalf("Start: %d %s", r.Code, r.Body)
+		}
+		events, end := readAllConnectJSONFrames(t, r.Body)
+		if end["error"] != nil {
+			t.Fatalf("Start stream error: %v", end)
+		}
+		var output bytes.Buffer
+		exited := false
+		for _, e := range events {
+			if e.Event.Data != nil {
+				output.Write(e.Event.Data.Stdout)
+			}
+			if e.Event.End != nil {
+				exited = e.Event.End.Exited && e.Event.End.ExitCode == 0
+			}
+		}
+		got := make(map[string]string)
+		for _, entry := range strings.Split(strings.TrimSuffix(output.String(), "\x00"), "\x00") {
+			key, value, ok := strings.Cut(entry, "=")
+			if !ok {
+				t.Fatalf("invalid child environment: %q", output.String())
+			}
+			got[key] = value
+		}
+		if !exited || !maps.Equal(got, want) {
+			t.Fatalf("child exited cleanly=%t, environment=%v; want %v", exited, got, want)
+		}
+	}
+
+	t.Run("launch", func(t *testing.T) { start(t, "platform-application", true, wantBroker) })
+	t.Run("command_probe", func(t *testing.T) { start(t, "platform-readiness", true, wantBroker) })
+	t.Run("no_opt_in", func(t *testing.T) { start(t, "platform-application", false, explicit) })
+	t.Run("system_stays_isolated", func(t *testing.T) { start(t, "_system", true, explicit) })
+	t.Run("inventory_excludes_broker_overlay", func(t *testing.T) {
+		const tag = "platform-application"
+		body, err := json.Marshal(StartRequest{
+			Process: &ProcessConfig{Cmd: "/bin/sh", Args: []string{"-c", "read -r line"}, Envs: explicit, Cwd: new("/"), ClearEnv: true},
+			Tag:     new(tag),
+			Stdin:   new(true),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// A disconnected Start stream leaves the managed process running.
+		ctx, disconnect := context.WithCancel(t.Context())
+		disconnect()
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/process.Process/Start", bytes.NewReader(connectFrame(body)))
+		req.Header.Set("Content-Type", "application/connect+json")
+		req.Header.Set(accessTokenHeader, testTokenA)
+		req.Header.Set("X-Cellglen-Application-Env", "broker-v1")
+		req.SetBasicAuth("root", "")
+		h.ServeHTTP(httptest.NewRecorder(), req)
+		headers := map[string]string{"Content-Type": "application/json", "Authorization": "Basic cm9vdDo="}
+		defer doReq(t, h, http.MethodPost, "/process.Process/CloseStdin", testTokenA, strings.NewReader(`{"process":{"tag":"`+tag+`"}}`), headers)
+
+		r := doReq(t, h, http.MethodPost, "/process.Process/List", testTokenA, strings.NewReader("{}"), headers)
+		var list ListResponse
+		if r.Code != http.StatusOK || json.Unmarshal(r.Body.Bytes(), &list) != nil || len(list.Processes) != 1 ||
+			list.Processes[0].Config == nil || !maps.Equal(list.Processes[0].Config.Envs, explicit) {
+			t.Fatalf("managed process inventory should contain only explicit envs: %d %s", r.Code, r.Body)
+		}
+	})
+
+	r := doReq(t, h, http.MethodPost, "/broker/ca", testTokenA, strings.NewReader(`{"caPem":""}`), map[string]string{"Authorization": "Basic cm9vdDo="})
+	if r.Code != http.StatusNoContent {
+		t.Fatalf("remove broker CA: %d %s", r.Code, r.Body)
+	}
+	t.Run("no_broker", func(t *testing.T) { start(t, "platform-readiness", true, explicit) })
 }
 
 func TestProcessProtoCodecStdinConnectSignalAndTimeout(t *testing.T) {

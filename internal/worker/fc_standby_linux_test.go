@@ -505,8 +505,18 @@ func TestPrepareStandbyAndProvisionThroughReadiness(t *testing.T) {
 			if len(data) < 5 {
 				t.Fatalf("truncated process request: %q", data)
 			}
-			var request struct{ Tag string }
+			var request struct {
+				Tag     string
+				Process struct {
+					Envs     map[string]string
+					ClearEnv bool
+				}
+			}
 			fcMust(t, json.Unmarshal(data[5:], &request))
+			if !request.Process.ClearEnv || !reflect.DeepEqual(request.Process.Envs, i.EnvVars) ||
+				r.Header.Get("X-Cellglen-Application-Env") != "broker-v1" {
+				t.Fatal("application and readiness must use explicit instance vars and opt in to guest broker vars")
+			}
 			steps = append(steps, request.Tag)
 			status = http.StatusOK
 			h.Set("Content-Type", "application/connect+json")

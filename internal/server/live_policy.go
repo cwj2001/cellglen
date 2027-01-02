@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"reflect"
 	"time"
@@ -222,7 +223,11 @@ func (s *Server) prepareControllerPolicy(p controlstreams.PolicyBundle, local *C
 	s.router.mu.RLock()
 	cfg := s.cfg
 	s.router.mu.RUnlock()
+	old := s.liveConfig()
+	// Aliases are local configuration, not part of the published policy overlay.
+	cfg.TemplateAliases = old.TemplateAliases
 	if local != nil {
+		cfg.TemplateAliases = maps.Clone(local.TemplateAliases)
 		if v := local.EventSink; v != nil {
 			if v.JSONLPath != "" && (cfg.EventSink == nil || v.JSONLPath != cfg.EventSink.JSONLPath) {
 				return nil, nil, errors.New("reload cannot change pinned event path")
@@ -252,7 +257,6 @@ func (s *Server) prepareControllerPolicy(p controlstreams.PolicyBundle, local *C
 	if err := overlayController(&cfg, p); err != nil {
 		return nil, nil, err
 	}
-	old := s.liveConfig()
 	state := &controllerRuntime{cfg: cfg, bindings: s.bindings, otlp: s.currentOTLP(), sink: s.currentSink(), writes: s.writeGuard, metadata: s.metadataGuard}
 	if prev := s.runtime.Load(); prev != nil {
 		state.writes, state.metadata = prev.writes, prev.metadata

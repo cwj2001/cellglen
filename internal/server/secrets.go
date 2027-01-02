@@ -428,7 +428,7 @@ func (s *sandboxGateway) e2bUpdateNetwork(w http.ResponseWriter, r *http.Request
 	}
 	for k := range fields {
 		switch k {
-		case "allow_internet_access", "allowOut", "denyOut", "rules", "egress":
+		case "allow_internet_access", "allowInternetAccess", "allowOut", "denyOut", "allowPublicTraffic", "rules", "egress":
 		default:
 			reject(w, http.StatusBadRequest, "unsupported field in network update request")
 			return
@@ -444,35 +444,22 @@ func (s *sandboxGateway) e2bUpdateNetwork(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	// Build the egress selector projection expected by egress.DecodeRequest.
-	projection := make(map[string]json.RawMessage, 3)
-	if v, ok := fields["allow_internet_access"]; ok {
-		projection["allow_internet_access"] = v
+	// Updates flatten the network object; share create's spelling, conflict
+	// and authenticated-only policy checks after restoring that nesting.
+	network := make(map[string]json.RawMessage, 3)
+	for _, key := range []string{"allowOut", "denyOut", "allowPublicTraffic"} {
+		if raw, ok := fields[key]; ok {
+			network[key] = raw
+		}
 	}
-	if v, ok := fields["egress"]; ok {
-		projection["egress"] = v
-	}
-	netObj := make(map[string]json.RawMessage, 2)
-	if v, ok := fields["allowOut"]; ok {
-		netObj["allowOut"] = v
-	}
-	if v, ok := fields["denyOut"]; ok {
-		netObj["denyOut"] = v
-	}
-	if len(netObj) > 0 {
-		netRaw, mErr := json.Marshal(netObj)
-		if mErr != nil {
+	if len(network) != 0 {
+		fields["network"], err = json.Marshal(network)
+		if err != nil {
 			reject(w, http.StatusBadRequest, "invalid network update request")
 			return
 		}
-		projection["network"] = netRaw
 	}
-	projRaw, err := json.Marshal(projection)
-	if err != nil {
-		reject(w, http.StatusBadRequest, "invalid network update request")
-		return
-	}
-	policy, err := egress.DecodeRequest(projRaw)
+	policy, err := decodeEgressFields(fields)
 	if err != nil {
 		reject(w, http.StatusBadRequest, "invalid network update selectors")
 		return

@@ -382,6 +382,7 @@ type dataTransport struct {
 	node, inc, cluster string
 	generation         uint64
 	id, token, prefix  string
+	trafficToken       string
 	guestPort          int
 }
 
@@ -395,6 +396,7 @@ func (t *dataTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	guestproxy.StripPrivateHeaders(out.Header, strippedLocalDataHeaders[:])
 	guestproxy.StripPrivateHeaders(out.Trailer, strippedLocalDataHeaders[:])
+	delete(out.Trailer, "X-Access-Token")
 	if guestproxy.HasValidatedAppForwarding(r, t.id, t.guestPort) {
 		if v := r.Header.Values(HeaderPublicHost); len(v) == 1 {
 			out.Header[HeaderPublicHost] = []string{v[0]}
@@ -403,13 +405,16 @@ func (t *dataTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	headers(out, t.node, t.inc, t.cluster, t.generation)
 	out.Header.Set("E2b-Sandbox-Id", t.id)
 	out.Header.Set("E2b-Sandbox-Port", strconv.Itoa(t.guestPort))
-	if t.signedFile != nil || t.publicApp {
-		out.Header.Del("X-Access-Token")
-		if t.publicApp {
-			out.Header.Set(HeaderPublicApp, "1")
-		}
-	} else {
+	if t.token != "" {
 		out.Header.Set("X-Access-Token", t.token)
+	} else {
+		out.Header.Del("X-Access-Token")
+	}
+	if t.trafficToken != "" {
+		out.Header.Set(guestproxy.HeaderTrafficAccessToken, t.trafficToken)
+	}
+	if t.publicApp {
+		out.Header.Set(HeaderPublicApp, "1")
 	}
 	if t.portTokenAuth != "" {
 		out.Header.Set(HeaderPortTokenAuth, t.portTokenAuth)

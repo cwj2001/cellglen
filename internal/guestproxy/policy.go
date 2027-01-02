@@ -4,7 +4,10 @@ package guestproxy
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/url"
@@ -16,9 +19,13 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 )
 
+// HeaderTrafficAccessToken selects sandbox HTTP application access.
+const HeaderTrafficAccessToken = "E2b-Traffic-Access-Token"
+
 type Request struct {
 	ID                  string
 	Token               string
+	TrafficToken        string
 	GuestPort           int
 	Path                string
 	RawPath             string
@@ -32,10 +39,24 @@ type Request struct {
 	tcpSNI              *TCPSNIAuth
 }
 
+type trafficTokenAuthKey struct{}
+
+// WithTrafficTokenAuth pins an explicit application credential independently
+// of the optional X-Access-Token credential.
+func WithTrafficTokenAuth(ctx context.Context, token string) context.Context {
+	return context.WithValue(ctx, trafficTokenAuthKey{}, token)
+}
+
+// TrafficTokenFromContext returns the pinned application credential, if any.
+func TrafficTokenFromContext(ctx context.Context) string {
+	token, _ := ctx.Value(trafficTokenAuthKey{}).(string)
+	return token
+}
+
 // TargetSelection recovers the authentication mode pinned by the gateway.
 // A supplied token never falls back to a signed file or public app grant.
 func TargetSelection(ctx context.Context, id, token string, guestPort int) Request {
-	selected := Request{ID: id, Token: token, GuestPort: guestPort}
+	selected := Request{ID: id, Token: token, TrafficToken: TrafficTokenFromContext(ctx), GuestPort: guestPort}
 	selected.pinPortCookieAuth(ctx)
 	if s, ok := ctx.Value(streamIOKey{}).(*streamIO); ok {
 		selected.tcp = s.tcp
@@ -46,7 +67,7 @@ func TargetSelection(ctx context.Context, id, token string, guestPort int) Reque
 		if selected.tcp == nil {
 			selected.tcp = &tcpBinding{}
 		}
-	} else if token == "" {
+	} else if token == "" && selected.TrafficToken == "" {
 		if auth, ok := SignedFileAuthFromContext(ctx); ok {
 			selected.SignedFile = &auth
 		} else {
@@ -75,6 +96,13 @@ func (r *Request) checkAccess(i *core.Instance, publicAppPorts []int, direct, al
 	}
 	var authorized bool
 	switch {
+	case r.TrafficToken != "":
+		// The application credential is never an envd, cookie, or TCP
+		// credential. A separately supplied master token must also match.
+		authorized = r.tcp == nil && r.tcpSNI == nil && validSandboxHTTPPort(r.GuestPort) &&
+			!r.BootstrapPortCookie && !r.CookieToken && i.AccessToken != "" &&
+			MatchToken(DeriveTrafficAccessToken(i.AccessToken, i.ID), r.TrafficToken) &&
+			(r.Token == "" || MatchToken(i.AccessToken, r.Token))
 	case r.BootstrapPortCookie || r.CookieToken:
 		authorized = r.tcp == nil && validSandboxHTTPPort(r.GuestPort) &&
 			strings.HasPrefix(r.Token, "v2_") && VerifyScopedPortToken(i.AccessToken, r.Token, r.ID, r.GuestPort, time.Now()) == nil
@@ -175,8 +203,12 @@ func HasSelection(r *http.Request) bool {
 	if _, ok := r.Header["X-Access-Token"]; ok {
 		return true
 	}
+	if _, ok := r.Header[HeaderTrafficAccessToken]; ok {
+		return true
+	}
 	for key := range r.Header {
-		if strings.EqualFold(key, "E2b-Sandbox-Id") || strings.EqualFold(key, "E2b-Sandbox-Port") || strings.EqualFold(key, "X-Access-Token") {
+		if strings.EqualFold(key, "E2b-Sandbox-Id") || strings.EqualFold(key, "E2b-Sandbox-Port") ||
+			strings.EqualFold(key, "X-Access-Token") || strings.EqualFold(key, HeaderTrafficAccessToken) {
 			return true
 		}
 	}
@@ -192,7 +224,8 @@ func StripPrivateHeaders(h http.Header, known []string) {
 	for key := range h {
 		if len(key) >= len("X-CellGlen-") && strings.EqualFold(key[:len("X-CellGlen-")], "X-CellGlen-") ||
 			len(key) >= len("E2b-Sandbox-") && strings.EqualFold(key[:len("E2b-Sandbox-")], "E2b-Sandbox-") ||
-			key != "X-Access-Token" && strings.EqualFold(key, "X-Access-Token") || strings.EqualFold(key, "X-API-KEY") {
+			key != "X-Access-Token" && strings.EqualFold(key, "X-Access-Token") ||
+			strings.EqualFold(key, HeaderTrafficAccessToken) || strings.EqualFold(key, "X-API-KEY") {
 			delete(h, key)
 		}
 	}
@@ -256,7 +289,8 @@ func inspectValidated(r *http.Request, escapedPath string, opts InspectOptions, 
 	ids, hasID := r.Header["E2b-Sandbox-Id"]
 	ports, hasPort := r.Header["E2b-Sandbox-Port"]
 	token, hasToken := strictHeader(r.Header, "X-Access-Token")
-	req := Request{ID: singleHeader(ids), Token: token, GuestPort: parseStrictPort(singleHeader(ports))}
+	trafficToken, hasTrafficToken := strictHeader(r.Header, HeaderTrafficAccessToken)
+	req := Request{ID: singleHeader(ids), Token: token, TrafficToken: trafficToken, GuestPort: parseStrictPort(singleHeader(ports))}
 	var appHost bool
 	if opts.SandboxDomain != "" {
 		if port, id, ok := ParseSandboxHost(r.Host, opts.SandboxDomain); ok {
@@ -278,6 +312,9 @@ func inspectValidated(r *http.Request, escapedPath string, opts InspectOptions, 
 	} else if opts.AllowScopedPortCookie && appHost {
 		req.BootstrapPortCookie = escapedPath == PortCookieBootstrapPath
 		if req.BootstrapPortCookie {
+			if hasTrafficToken {
+				return ValidatedRequest{}, invalidCredentials()
+			}
 			if r.Method != http.MethodGet && r.Method != http.MethodPost {
 				return ValidatedRequest{}, &Error{Status: http.StatusMethodNotAllowed, Message: "method not allowed for sandbox authentication"}
 			}
@@ -288,7 +325,7 @@ func inspectValidated(r *http.Request, escapedPath string, opts InspectOptions, 
 					return ValidatedRequest{}, problem
 				}
 			}
-		} else if !hasToken {
+		} else if !hasToken && !hasTrafficToken {
 			if c, _ := r.Cookie(opts.portCookieName()); c != nil && c.Value != "" {
 				req.Token, req.CookieToken = c.Value, true
 			}
@@ -297,7 +334,7 @@ func inspectValidated(r *http.Request, escapedPath string, opts InspectOptions, 
 	if !relay && req.CookieToken && !allowPortCookieOrigin(r) {
 		return ValidatedRequest{}, &Error{Status: http.StatusForbidden, Message: "sandbox authentication cookie requires a same-origin request"}
 	}
-	req, err := inspect(r, req, escapedPath, opts, hasToken, relay)
+	req, err := inspect(r, req, escapedPath, opts, hasToken, hasTrafficToken, relay)
 	if err == nil && (req.BootstrapPortCookie || req.CookieToken) &&
 		opts.ScopedPortCookieSameSite == "none" && (opts.ScopedPortCookieInsecure || r.TLS == nil) {
 		return ValidatedRequest{}, &Error{Status: http.StatusForbidden, Message: "sandbox authentication cookie requires secure TLS"}
@@ -325,19 +362,36 @@ func InspectWithTarget(r *http.Request, id, token string, guestPort int, escaped
 }
 
 func InspectWithTargetOptions(r *http.Request, id, token string, guestPort int, escapedPath string, opts InspectOptions) (Request, *Error) {
-	if s, ok := r.Context().Value(streamIOKey{}).(*streamIO); ok && s.tcp != nil {
+	ctx := r.Context()
+	trafficToken := TrafficTokenFromContext(ctx)
+	headerToken, hasTrafficHeader := strictHeader(r.Header, HeaderTrafficAccessToken)
+	if hasTrafficHeader && !MatchToken(trafficToken, headerToken) {
+		return Request{}, invalidCredentials()
+	}
+	if s, ok := ctx.Value(streamIOKey{}).(*streamIO); ok && s.tcp != nil {
+		if trafficToken != "" {
+			return Request{}, invalidCredentials()
+		}
 		// Only the local transport knows the resolved guest origin. It checks
 		// this address again under the same lock as lease registration.
 		s.tcp.target = r.URL
-		return TargetSelection(r.Context(), id, token, guestPort), nil
+		return TargetSelection(ctx, id, token, guestPort), nil
 	}
-	_, hasToken := strictHeader(r.Header, "X-Access-Token")
-	req := Request{ID: id, Token: token, GuestPort: guestPort}
-	req.pinPortCookieAuth(r.Context())
-	return inspect(r, req, escapedPath, opts, hasToken, false)
+	headerAccessToken, hasToken := strictHeader(r.Header, "X-Access-Token")
+	if trafficToken != "" && hasToken && !MatchToken(token, headerAccessToken) {
+		return Request{}, invalidCredentials()
+	}
+	req := Request{ID: id, Token: token, TrafficToken: trafficToken, GuestPort: guestPort}
+	req.pinPortCookieAuth(ctx)
+	return inspect(r, req, escapedPath, opts, hasToken, trafficToken != "", false)
 }
 
-func inspect(r *http.Request, req Request, escapedPath string, opts InspectOptions, hasToken, relay bool) (Request, *Error) {
+func inspect(r *http.Request, req Request, escapedPath string, opts InspectOptions, hasToken, hasTrafficToken, relay bool) (Request, *Error) {
+	if hasTrafficToken && (req.TrafficToken == "" || strings.ContainsAny(req.TrafficToken, ", \t\r\n\x00") ||
+		req.GuestPort == core.EnvdPort || req.BootstrapPortCookie || req.CookieToken ||
+		IsTCPTunnelUpgrade(r) || connectionHasToken(r.Header, HeaderTrafficAccessToken) || hasToken && req.Token == "") {
+		return Request{}, invalidCredentials()
+	}
 	req.WebSocket = HasUpgradeIntent(r)
 	if (req.BootstrapPortCookie || req.CookieToken) && !strings.HasPrefix(req.Token, "v2_") {
 		return Request{}, invalidCredentials()
@@ -355,7 +409,7 @@ func inspect(r *http.Request, req Request, escapedPath string, opts InspectOptio
 	if req.GuestPort != core.EnvdPort && !validSandboxHTTPPort(req.GuestPort) {
 		return Request{}, &Error{Status: http.StatusForbidden, Message: "sandbox port is not exposed"}
 	}
-	if req.Token == "" {
+	if req.Token == "" && !hasTrafficToken {
 		// Presence pins token authentication, even for empty or repeated
 		// headers. Never downgrade bad credentials to a weaker mechanism.
 		if hasToken {
@@ -466,11 +520,23 @@ func MatchValidatedOutbound(r *http.Request, id, token string, guestPort int) (R
 	b, _ := r.Context().Value(outboundBindingKey{}).(*OutboundBinding)
 	if b != nil && b.verified && !b.appRelay && b.boundURL != nil && b.boundURL == r.URL &&
 		b.method == r.Method && r.URL.Path == b.req.Path && r.URL.RawPath == b.req.RawPath &&
-		b.req.ID == id && b.req.GuestPort == guestPort && MatchToken(token, b.req.Token) &&
+		b.req.ID == id && b.req.GuestPort == guestPort &&
+		(MatchToken(token, b.req.Token) || token == "" && b.req.Token == "" && b.req.TrafficToken != "") &&
+		b.req.TrafficToken == TrafficTokenFromContext(r.Context()) &&
 		!b.req.WebSocket && b.req.SignedFile == nil && !b.req.PublicApp && len(r.Header["Upgrade"]) == 0 && !connectionUpgrade(r.Header) {
-		return b.req, true
+		if _, hasTrafficHeader := strictHeader(r.Header, HeaderTrafficAccessToken); !hasTrafficHeader {
+			return b.req, true
+		}
 	}
 	return Request{}, false
+}
+
+// DeriveTrafficAccessToken derives the stable application credential for a
+// sandbox without using the master token itself on the application data plane.
+func DeriveTrafficAccessToken(accessToken, sandboxID string) string {
+	mac := hmac.New(sha256.New, []byte(accessToken))
+	mac.Write([]byte("cellglen-traffic-v1:" + sandboxID))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func MatchToken(expected, provided string) bool {

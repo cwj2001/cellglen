@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/oci"
 	"github.com/cwj2001/cellglen/internal/startup"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -72,6 +73,7 @@ type BuildOptions struct {
 	BuildArgs         map[string]string
 	StartCmd          string
 	ReadyCmd          string
+	readiness         imagespec.Probe // native readiness default from a built-in preset
 }
 
 // ManifestSchema returns the wire schema for validated build options.
@@ -127,6 +129,12 @@ func ValidateBuildOptions(o BuildOptions) error {
 		len(o.BuildArgs) != 0 || o.StartCmd != "" || o.ReadyCmd != "" || o.Rootfs != "") {
 		return errors.New("OCI builds require a plain base image without a container recipe, application commands or prebuilt rootfs")
 	}
+	if o.WithCodeInterpreter && o.Vsock {
+		return errors.New("code-interpreter preset cannot be used with vsock")
+	}
+	if o.WithCodeInterpreter && o.DockerfileContent != "" {
+		return errors.New("code-interpreter requires the stock Dockerfile")
+	}
 	if p := o.Browser; p != nil {
 		if o.BaseImage != "" || o.Rootfs != "" || o.DockerfileContent != "" || len(o.BuildArgs) != 0 || o.WithCodeInterpreter || o.WithS3FS {
 			return errors.New("browser preset conflicts with a custom image, rootfs, Dockerfile, build arguments, code interpreter or s3fs")
@@ -168,8 +176,10 @@ func ValidateBuildOptions(o BuildOptions) error {
 		if !buildArgName.MatchString(key) || len(value) > 1024 || strings.ContainsAny(value, "\x00\r\n") {
 			return errors.New("invalid container build argument")
 		}
-		if (key == "BASE_IMAGE" && o.BaseImage != "") || (key == "INCLUDE_S3FS" && o.WithS3FS) ||
-			(key == "INCLUDE_CODE_INTERPRETER" && o.WithCodeInterpreter) {
+		if key == "INCLUDE_CODE_INTERPRETER" {
+			return errors.New("container build argument INCLUDE_CODE_INTERPRETER is reserved")
+		}
+		if (key == "BASE_IMAGE" && o.BaseImage != "") || (key == "INCLUDE_S3FS" && o.WithS3FS) {
 			return fmt.Errorf("container build argument %s conflicts with a build option", key)
 		}
 	}

@@ -12,13 +12,14 @@ Setup & Cluster:
   up                Guided single-host bootstrap (artifacts -> init -> host -> doctor -> template -> start)
   artifacts fetch   Download and verify pinned Firecracker and guest kernel
   init              Initialize a single-host local CellGlen deployment
+  env               Print SDK environment variables (stdout contains the API key)
+  ca                Print the configured CA certificate or its path
   cluster           Manage multi-machine clusters (init, bundles, join, status, publish, node-remove)
   host              Provision Linux host privileges and systemd units
   service           Manage CellGlen systemd services (status, start, stop, restart, logs)
   serve             Run a foreground CellGlen daemon role (controller, node-agent, gateway)
   doctor            Verify host, kernel, and deployment readiness
   upgrade preflight Check for upgrade blockers without changing the deployment
-
 Sandboxes & Templates:
   template          Build, pull, list, inspect, and delete Firecracker VM templates
   sandbox           Create, inspect, suspend, step, rewind, and delete sandboxes
@@ -28,7 +29,6 @@ Sandboxes & Templates:
   snapshot          Create, inspect, restore, and delete local snapshots
   checkpoint        Manage and restore shared checkpoints
   volumes           Create, list, inspect, and delete writable volumes
-
 Operations & Diagnostics:
   node              Explain node readiness, cordon, evacuate, quiesce, or ready workers
   policy            Publish, roll back, and inspect policy revisions
@@ -93,6 +93,8 @@ Options:
   --listen HOST:PORT     HTTPS listen address (default: 127.0.0.1:8443)
   --memory-pool-mb N     RAM pool MiB (auto: reserve 4 GiB, up to 4096 MiB)
   --sandbox-domain DNS   Sandbox preview suffix; issue a wildcard TLS SAN
+  --http-port PORT       Declare an authenticated sandbox HTTP port (repeatable)
+                         The code-interpreter preset also declares port 49999
   --enable-disk-quota    Enable physical disk byte & inode quota
   --with-s3fs            Include s3fs-fuse in the built guest template (default: off)
   --dry-run              Print the ordered plan without modifying host state
@@ -154,6 +156,8 @@ Options:
   --listen HOST:PORT        HTTPS listen address (default: 127.0.0.1:8443)
   --cluster-id ID           Cluster identifier (default: local)
   --template-id ID          Default template ID (default: base)
+  --template-alias ALIAS=ID User-facing template alias (repeatable)
+  --http-port PORT          Declare an authenticated sandbox HTTP port (repeatable)
   --vcpus N                 Default template vCPUs (default: 1)
   --memory-mb N             Default template memory MiB (default: 512)
   --disk-mb N               Default template disk MiB (default: 1024)
@@ -575,6 +579,7 @@ Options (build):
   --disk-size-mib N    Raw rootfs size MiB (default: 1024; code-interpreter: 2048)
   --volume-slots N     Local volume slots (default: 4 for built-in presets, 0 otherwise; max: 8)
   --vsock              Capture without a guest NIC; envd uses virtio-vsock (local only)
+                       Incompatible with --preset code-interpreter
   --balloon            Capture a balloon device with OOM deflation and statistics enabled
   --dry-run            Validate inputs and print build plan without executing
 
@@ -1086,6 +1091,10 @@ func helpTextForCommand(cmd []string, advanced bool) string {
 			return initHelp
 		}
 		return initPrimaryHelp
+	case "env":
+		return envHelp
+	case "ca":
+		return caHelp
 	case "cluster":
 		switch sub {
 		case "init":

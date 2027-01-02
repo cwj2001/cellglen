@@ -283,6 +283,12 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 	if a[0] == "init" {
 		return runInit(a[1:], mode, out, diag)
 	}
+	if a[0] == "env" {
+		return runEnv(a[1:], gf, out, diag)
+	}
+	if a[0] == "ca" {
+		return runCA(a[1:], gf, out, diag)
+	}
 	if a[0] == "upgrade" {
 		if len(a) < 2 || a[1] != "preflight" {
 			return emitHint(nil, 0, "invalid_arguments", "usage: cellglen upgrade preflight [--dir DEPLOY_DIR] [--url ORIGIN]", 2)

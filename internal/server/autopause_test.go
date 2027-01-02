@@ -82,8 +82,13 @@ func autoPauseHTTPFixtureWithApp(t *testing.T, remote bool, app http.Handler) (*
 // These routes don't need the controller's administrative PostgreSQL policy.
 func newJournalHTTPFixture(t *testing.T, cfg nodeagent.Config, engine worker.Engine, remote bool, serve func(http.Handler) *httptest.Server) *controllerHTTPFixture {
 	t.Helper()
+	return newJournalHTTPFixtureWithPool(t, cfg, engine, remote, serve, filepath.Join(t.TempDir(), "pool"))
+}
+
+func newJournalHTTPFixtureWithPool(t *testing.T, cfg nodeagent.Config, engine worker.Engine, remote bool, serve func(http.Handler) *httptest.Server, poolDir string) *controllerHTTPFixture {
+	t.Helper()
 	ctx, profile := t.Context(), cfg.Worker
-	resources, err := worker.NewNodeResourcesWithObservationSource(worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "pool"), MemoryPoolBytes: 1 << 30}, newControllerResourceObservations())
+	resources, err := worker.NewNodeResourcesWithObservationSource(worker.NodeResourceConfig{StateDir: poolDir, MemoryPoolBytes: 1 << 30}, newControllerResourceObservations())
 	if err != nil {
 		t.Fatal(err)
 	}
