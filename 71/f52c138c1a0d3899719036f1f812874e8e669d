@@ -1,0 +1,51 @@
+docs/reference/configuration.md
+  s_4c4f501febf796::t_9c2b799c055cad 341
+internal/vmm/firecracker/uffd_hotset_linux.go
+  s_45817880810013::t_db64c3c8209f7a 242-256,260-261,274,283-286,292-308,314-323,330-351,369-374,377,409-419
+internal/vmm/firecracker/uffd_linux.go
+  s_4c4f501febf796::t_b20c1ed3d9e25a 1131-1137,1608,1710-1714
+internal/vmm/firecracker/uffd_prefill_linux_test.go
+  s_4800bb55c772be::t_c8414cf8dbd350 18-112
+internal/worker/fc_engine.go
+  s_4c4f501febf796::t_c408de0bb17cfa 1393
+internal/worker/fc_hibernation_perf_linux_test.go
+  s_4800bb55c772be::t_44bffd37c79c83 1-280
+internal/worker/fc_uffd_batch_linux_test.go
+  s_4800bb55c772be::t_637438039ada97 1-226
+internal/worker/fc_uffd_linux.go
+  s_4800bb55c772be::t_1251819d3a9a7f 230-244,258-260,285-286,320-335,364,395-397,401-412,423,439,453,472,474,484,529,558,572,599,702-706,769-798,821,826-831,833,858,877,884,912,1189-1195
+internal/worker/fc_uffd_range_linux_test.go
+  s_4c4f501febf796::t_38aa33a46a4342 1078,1106,1108-1113,1120
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "71f52c138c1a0d3899719036f1f812874e8e669d",
+  "prompts": {},
+  "sessions": {
+    "s_45817880810013": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "d498f538-6375-497e-a228-410c7fe3af86",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_4800bb55c772be": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "c48b977b-a9e4-48a3-8066-c4ba620c9cfb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_4c4f501febf796": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "6cf1ed25-d43b-4100-8cd9-f6cc82d30c5d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
