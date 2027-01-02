@@ -213,8 +213,123 @@ func (s *Store) ListTemplateAliases(ctx context.Context) (map[string]string, err
 	return aliases, databaseError(rows.Err())
 }
 
-const managedTemplateColumns = `template_id,alias,build_id,status,spec_json,manifest_sha256,bundle_sha256,bundle_bytes,
- synced_nodes_json,sync_errors_json,error_message,created_at,updated_at,finished_at,owner_controller`
+const managedTemplateSummaryColumns = `template_id,alias,build_id,status,spec_json,manifest_sha256,bundle_sha256,bundle_bytes,
+ synced_nodes_json,sync_errors_json,error_message,created_at,updated_at,finished_at,owner_controller,base_image,preset,dockerfile_sha256`
+
+const managedTemplateFullColumns = managedTemplateSummaryColumns + `,dockerfile`
+
+const legacyManagedTemplateSpecs = ` FROM managed_templates
+ WHERE (spec_json LIKE '%"buildArgs"%' OR spec_json LIKE '%"dockerfile"%')`
+
+// Scrub the legacy rows in primary-key order, without a growing OFFSET or a
+// cursor held during writes. PostgreSQL locks each selected generation to
+// prevent a concurrent replacement before its update. SQLite's migration
+// transaction is already an immediate write transaction.
+func scrubManagedTemplateSpecs(ctx context.Context, tx *sql.Tx, rowLock string) error {
+	const pageSize = 32
+	const baseQuery = `SELECT template_id,spec_json,base_image,preset,dockerfile_sha256,dockerfile` + legacyManagedTemplateSpecs
+	query := baseQuery + ` ORDER BY template_id LIMIT $1` + rowLock
+	args := []any{pageSize}
+	type legacySpec struct {
+		id, spec   string
+		provenance managedTemplateProvenance
+	}
+	var page [pageSize]legacySpec
+	for {
+		rows, err := tx.QueryContext(ctx, query, args...)
+		if err != nil {
+			return databaseError(err)
+		}
+		var n int
+		for rows.Next() {
+			r := &page[n]
+			p := &r.provenance
+			if err := rows.Scan(&r.id, &r.spec, &p.baseImage, &p.preset, &p.digest, &p.body); err != nil {
+				rows.Close()
+				return databaseError(err)
+			}
+			n++
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return databaseError(err)
+		}
+		for i := range n {
+			r := &page[i]
+			if err := scrubManagedTemplateSpec(ctx, tx, r.id, r.spec, &r.provenance); err != nil {
+				return err
+			}
+		}
+		if n < pageSize {
+			return nil
+		}
+		query = baseQuery + ` AND template_id>$1 ORDER BY template_id LIMIT $2` + rowLock
+		args = []any{page[n-1].id, pageSize}
+	}
+}
+
+func scrubManagedTemplateSpec(ctx context.Context, tx *sql.Tx, id, spec string, p *managedTemplateProvenance) error {
+	data := []byte(spec)
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil {
+		return errors.New("invalid legacy managed template metadata")
+	}
+	if fields["buildArgs"] == nil && fields["dockerfile"] == nil {
+		return nil
+	}
+	var rec templatebuild.BuildRecord
+	if json.Unmarshal(data, &rec.Spec) != nil {
+		return errors.New("invalid legacy managed template metadata")
+	}
+	p.apply(&rec.Spec)
+	rec = templatebuild.SanitizeRecord(rec)
+	delete(fields, "buildArgs")
+	delete(fields, "dockerfile")
+	if rec.Spec.HasBuildArgs {
+		fields["hasBuildArgs"] = json.RawMessage("true")
+	}
+	if rec.Spec.HasDockerfile {
+		fields["hasDockerfile"] = json.RawMessage("true")
+	}
+	if rec.Spec.DockerfileSHA256 != "" {
+		fields["dockerfileSHA256"], _ = json.Marshal(rec.Spec.DockerfileSHA256)
+	}
+	body, err := json.Marshal(fields)
+	if err != nil {
+		return errors.New("invalid legacy managed template metadata")
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE managed_templates
+ SET spec_json=$1,base_image=$2,preset=$3,dockerfile=$4,dockerfile_sha256=$5 WHERE template_id=$6`,
+		string(body), nullableTemplateText(rec.Spec.BaseImage), nullableTemplateText(rec.Spec.Preset),
+		nullableTemplateText(rec.Spec.Dockerfile), nullableTemplateText(rec.Spec.DockerfileSHA256), id)
+	return databaseError(err)
+}
+
+type managedTemplateProvenance struct {
+	baseImage, preset, digest, body sql.NullString
+}
+
+// Pre-existing specs may still supply fields missing from the columns.
+func (p *managedTemplateProvenance) apply(s *templatebuild.BuildSpec) {
+	if p.baseImage.Valid {
+		s.BaseImage = p.baseImage.String
+	}
+	if p.preset.Valid {
+		s.Preset = p.preset.String
+	}
+	if p.digest.Valid {
+		s.DockerfileSHA256 = p.digest.String
+	}
+	if p.body.Valid {
+		s.Dockerfile = p.body.String
+	}
+}
+
+func nullableTemplateText(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
+}
 
 // Only the process holding the prior owner's private directory lock may
 // interrupt its work. A partially removed template must not become ready again.
@@ -242,7 +357,7 @@ func (s *Store) templateStaleTTL() time.Duration {
 func (s *Store) templateChanged(rec templatebuild.BuildRecord, status string, err error) error {
 	if err == nil && s.OnTemplateChange != nil {
 		rec.Status = status
-		s.OnTemplateChange(rec)
+		s.OnTemplateChange(templatebuild.SanitizeRecord(rec))
 	}
 	return err
 }
@@ -258,7 +373,7 @@ func (s *Store) ReserveTemplate(ctx context.Context, rec templatebuild.BuildReco
 		if i == 1 && name == rec.Spec.TemplateID {
 			break
 		}
-		if _, refreshErr := s.LookupTemplate(ctx, name); refreshErr != nil && !errors.Is(refreshErr, templatebuild.ErrNotFound) {
+		if _, refreshErr := s.lookupTemplate(ctx, name, false); refreshErr != nil && !errors.Is(refreshErr, templatebuild.ErrNotFound) {
 			err = errors.Join(err, refreshErr)
 		}
 	}
@@ -266,7 +381,10 @@ func (s *Store) ReserveTemplate(ctx context.Context, rec templatebuild.BuildReco
 }
 
 func (s *Store) reserveTemplate(ctx context.Context, rec templatebuild.BuildRecord) error {
-	spec, err := json.Marshal(rec.Spec)
+	rec = templatebuild.SanitizeRecord(rec)
+	metadata := rec.Spec
+	metadata.BaseImage, metadata.Preset, metadata.Dockerfile = "", "", ""
+	spec, err := json.Marshal(metadata)
 	if err != nil {
 		return err
 	}
@@ -277,8 +395,11 @@ func (s *Store) reserveTemplate(ctx context.Context, rec templatebuild.BuildReco
 	}
 	defer tx.Rollback()
 	id, alias := rec.Spec.TemplateID, rec.Spec.Alias
-	_, err = tx.ExecContext(ctx, `INSERT INTO managed_templates(template_id,alias,build_id,status,spec_json,created_at,updated_at,owner_controller)
- VALUES($1,$2,$3,'building',$4,$5,$6,$7)`, id, alias, rec.BuildID, string(spec), rec.CreatedAt.UnixNano(), rec.UpdatedAt.UnixNano(), s.controller)
+	_, err = tx.ExecContext(ctx, `INSERT INTO managed_templates(template_id,alias,build_id,status,spec_json,created_at,updated_at,owner_controller,
+ base_image,preset,dockerfile,dockerfile_sha256)
+ VALUES($1,$2,$3,'building',$4,$5,$6,$7,$8,$9,$10,$11)`, id, alias, rec.BuildID, string(spec), rec.CreatedAt.UnixNano(), rec.UpdatedAt.UnixNano(), s.controller,
+		nullableTemplateText(rec.Spec.BaseImage), nullableTemplateText(rec.Spec.Preset),
+		nullableTemplateText(rec.Spec.Dockerfile), nullableTemplateText(rec.Spec.DockerfileSHA256))
 	if err != nil {
 		return reservationError(err)
 	}
@@ -312,8 +433,8 @@ func (s *Store) HeartbeatTemplate(ctx context.Context, templateID, buildID, stat
 }
 
 func (s *Store) FailStaleTemplateBuild(ctx context.Context, templateID, buildID string, staleBefore, now time.Time) (bool, error) {
-	rec, owner, err := scanManagedTemplate(s.db.QueryRowContext(ctx, `SELECT `+managedTemplateColumns+` FROM managed_templates
- WHERE template_id=$1 AND build_id=$2 AND status='building'`, templateID, buildID))
+	rec, owner, err := scanManagedTemplate(s.db.QueryRowContext(ctx, `SELECT `+managedTemplateSummaryColumns+` FROM managed_templates
+ WHERE template_id=$1 AND build_id=$2 AND status='building'`, templateID, buildID), false)
 	if errors.Is(err, templatebuild.ErrNotFound) {
 		return false, nil
 	}
@@ -380,13 +501,19 @@ func templateMutation(result sql.Result, err error) error {
 	return nil
 }
 
-func scanManagedTemplate(row scanner) (templatebuild.BuildRecord, string, error) {
+func scanManagedTemplate(row scanner, full bool) (templatebuild.BuildRecord, string, error) {
 	var rec templatebuild.BuildRecord
 	var id, alias, owner string
 	var spec, nodes, failures []byte
 	var created, updated, finished int64
-	err := row.Scan(&id, &alias, &rec.BuildID, &rec.Status, &spec, &rec.ManifestSHA256, &rec.BundleSHA256, &rec.BundleBytes,
-		&nodes, &failures, &rec.Error, &created, &updated, &finished, &owner)
+	var p managedTemplateProvenance
+	dest := [...]any{&id, &alias, &rec.BuildID, &rec.Status, &spec, &rec.ManifestSHA256, &rec.BundleSHA256, &rec.BundleBytes,
+		&nodes, &failures, &rec.Error, &created, &updated, &finished, &owner, &p.baseImage, &p.preset, &p.digest, &p.body}
+	n := len(dest)
+	if !full {
+		n--
+	}
+	err := row.Scan(dest[:n]...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return rec, "", templatebuild.ErrNotFound
 	}
@@ -397,17 +524,31 @@ func scanManagedTemplate(row scanner) (templatebuild.BuildRecord, string, error)
 		json.Unmarshal(nodes, &rec.SyncedNodes) != nil || json.Unmarshal(failures, &rec.SyncErrors) != nil {
 		return templatebuild.BuildRecord{}, "", errors.New("invalid managed template metadata")
 	}
+	p.apply(&rec.Spec)
 	rec.CreatedAt, rec.UpdatedAt = time.Unix(0, created).UTC(), time.Unix(0, updated).UTC()
 	if finished != 0 {
 		rec.FinishedAt = time.Unix(0, finished).UTC()
+	}
+	rec = templatebuild.SanitizeRecord(rec)
+	if !full {
+		// A pre-upgrade writer may still have put a body in spec_json.
+		rec.Spec.Dockerfile = ""
 	}
 	return rec, owner, nil
 }
 
 func (s *Store) LookupTemplate(ctx context.Context, name string) (templatebuild.BuildRecord, error) {
-	query := `SELECT ` + managedTemplateColumns + ` FROM managed_templates
+	return s.lookupTemplate(ctx, name, true)
+}
+
+func (s *Store) lookupTemplate(ctx context.Context, name string, full bool) (templatebuild.BuildRecord, error) {
+	columns := managedTemplateSummaryColumns
+	if full {
+		columns = managedTemplateFullColumns
+	}
+	query := `SELECT ` + columns + ` FROM managed_templates
  WHERE template_id=(SELECT template_id FROM managed_template_names WHERE name=$1)`
-	rec, owner, err := scanManagedTemplate(s.db.QueryRowContext(ctx, query, name))
+	rec, owner, err := scanManagedTemplate(s.db.QueryRowContext(ctx, query, name), full)
 	if err != nil || rec.Status != templatebuild.StatusBuilding || owner == s.controller {
 		return rec, err
 	}
@@ -419,7 +560,7 @@ func (s *Store) LookupTemplate(ctx context.Context, name string) (templatebuild.
 		return templatebuild.BuildRecord{}, err
 	}
 	// A heartbeat, publication, or replacement may have won the CAS.
-	rec, _, err = scanManagedTemplate(s.db.QueryRowContext(ctx, query, name))
+	rec, _, err = scanManagedTemplate(s.db.QueryRowContext(ctx, query, name), full)
 	return rec, err
 }
 
@@ -443,14 +584,14 @@ func (s *Store) RefreshStaleTemplateBuilds(ctx context.Context, records []templa
 }
 
 func (s *Store) ListManagedTemplates(ctx context.Context) ([]templatebuild.BuildRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+managedTemplateColumns+` FROM managed_templates ORDER BY template_id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+managedTemplateSummaryColumns+` FROM managed_templates ORDER BY template_id`)
 	if err != nil {
 		return nil, databaseError(err)
 	}
 	defer rows.Close()
 	var list []templatebuild.BuildRecord
 	for rows.Next() {
-		rec, _, err := scanManagedTemplate(rows)
+		rec, _, err := scanManagedTemplate(rows, false)
 		if err != nil {
 			return nil, err
 		}
@@ -466,7 +607,7 @@ func (s *Store) BeginTemplateDelete(ctx context.Context, id string) (templatebui
 		return templatebuild.BuildRecord{}, databaseError(err)
 	}
 	defer tx.Rollback()
-	rec, owner, err := scanManagedTemplate(tx.QueryRowContext(ctx, `SELECT `+managedTemplateColumns+` FROM managed_templates WHERE template_id=$1`+s.forUpdate(), id))
+	rec, owner, err := scanManagedTemplate(tx.QueryRowContext(ctx, `SELECT `+managedTemplateSummaryColumns+` FROM managed_templates WHERE template_id=$1`+s.forUpdate(), id), false)
 	if err != nil {
 		return templatebuild.BuildRecord{}, err
 	}
@@ -592,9 +733,9 @@ func (s *Store) TemplateInstallHistory(ctx context.Context, node string) (map[st
 // LookupTemplateInstall recovers the immutable publication recorded before
 // dispatch. Neither a mutable tag nor a new build of the same ID can match.
 func (s *Store) LookupTemplateInstall(ctx context.Context, node, build string) (templatebuild.BuildRecord, error) {
-	rec, _, err := scanManagedTemplate(s.db.QueryRowContext(ctx, `SELECT `+managedTemplateColumns+` FROM managed_templates t
+	rec, _, err := scanManagedTemplate(s.db.QueryRowContext(ctx, `SELECT `+managedTemplateSummaryColumns+` FROM managed_templates t
  WHERE t.build_id=$1 AND EXISTS (SELECT 1 FROM managed_template_node_work w
- WHERE w.node_id=$2 AND w.template_id=t.template_id AND w.build_id=t.build_id AND NOT w.remove_pending)`, build, node))
+ WHERE w.node_id=$2 AND w.template_id=t.template_id AND w.build_id=t.build_id AND NOT w.remove_pending)`, build, node), false)
 	return rec, err
 }
 

@@ -181,6 +181,7 @@ func TestOnlineTemplateRequestsRejectInvalidInput(t *testing.T) {
 		`{"dockerfile":"FROM alpine\nCOPY ../host /x"}`, `{"dockerfile":"FROM alpine\nRUN --mount=type=secret cat /run/secret"}`, `{"dockerfile":"FROM alpine\n#` + strings.Repeat("a", 65536) + `"}`,
 		`{"image":"base","buildArgs":{"arg":"line\nfeed"}}`, `{"image":"base","buildArgs":{"a":"1","a":"2"}}`, `{"image":"base","tags":["bad tag"]}`, `{"image":"base","readyCmd":"true"}`,
 		`{"image":"base","cpuCount":9}`, `{"image":"base","memoryMB":127}`, `{"image":"base","diskSizeMB":-1}`, `{"image":"base","cpuCount":0}`,
+		`{"image":"base","hasBuildArgs":false}`, `{"image":"base","hasDockerfile":true}`, `{"image":"base","dockerfileSHA256":""}`,
 	} {
 		f.request(f.public, "POST", "/v3/templates", body, nil, http.StatusBadRequest)
 	}
@@ -199,6 +200,11 @@ func TestOnlineTemplateBrowserPreset(t *testing.T) {
 	rec, err := f.app.templateBuilds.GetTemplate(t.Context(), "web")
 	if err != nil || rec.Spec.Preset != "browser" || rec.Spec.ShmMiB != 512 || !slices.Equal(rec.Spec.ChromiumFlags, []string{"--headless=new", "--lang=en-GB"}) {
 		t.Fatalf("reserved browser spec: %+v, %v", rec.Spec, err)
+	}
+	got := f.request(f.public, "GET", "/v3/templates/web", "", nil, 200)
+	if got["preset"] != "browser" || got["shmMiB"] != float64(512) || got["status"] != "building" ||
+		got["readyNodes"] != float64(0) || !slices.Equal(got["chromiumFlags"].([]any), []any{"--headless=new", "--lang=en-GB"}) {
+		t.Fatalf("browser provenance: %v", got)
 	}
 }
 

@@ -55,6 +55,23 @@ func TestWorkerRuntimeConfigUpgradeAndValidation(t *testing.T) {
 	}
 }
 
+func TestWorkloadPidsMaxRuntimeConfig(t *testing.T) {
+	for _, limit := range []int{-1, 1, 31, 1048577} {
+		if err := (Config{WorkloadPidsMax: limit}).validateRuntimeConfig(); err == nil {
+			t.Errorf("accepted workloadPidsMax=%d", limit)
+		}
+	}
+	for _, limit := range []int{0, 32, 1048576} {
+		cfg := Config{WorkloadPidsMax: limit}
+		if err := cfg.validateRuntimeConfig(); err != nil {
+			t.Errorf("rejected workloadPidsMax=%d: %v", limit, err)
+		}
+	}
+	if (Config{WorkloadPidsMax: 32}).Equal(Config{WorkloadPidsMax: 1048576}) {
+		t.Error("different workload PID limits were treated as the same worker configuration")
+	}
+}
+
 func TestWorkerMemBackendSelection(t *testing.T) {
 	cfg := Config{Firecracker: "/opt/firecracker", Kernel: "/opt/kernel", Helper: "/opt/helper", Home: "/home/node", TemplateDir: "/opt/tpl", CPUCount: 1, MemoryMB: 128, DiskSizeMB: 512, OperationTimeoutSeconds: 60}
 	engine := func(mode string, probe error) *Firecracker {

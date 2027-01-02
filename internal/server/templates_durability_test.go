@@ -58,7 +58,7 @@ func TestOnlineTemplateRestartRetainsBuildAndDeletionAuthority(t *testing.T) {
 		}
 	}
 	rec, err := peer.app.templateBuilds.GetTemplate(t.Context(), "runtime")
-	if err != nil || !reflect.DeepEqual(rec.Spec.Tags, []string{"v1"}) || rec.Spec.BuildArgs["APP"] != "demo" || rec.Spec.MemoryMB != 128 {
+	if err != nil || !reflect.DeepEqual(rec.Spec.Tags, []string{"v1"}) || rec.Spec.BuildArgs != nil || !rec.Spec.HasBuildArgs || rec.Spec.MemoryMB != 128 {
 		t.Fatalf("lost canonical build specification: %+v, %v", rec.Spec, err)
 	}
 	peer.request(peer.public, "POST", "/v3/templates", `{"name":"py","image":"alpine"}`, nil, 409)

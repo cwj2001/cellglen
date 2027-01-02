@@ -289,6 +289,34 @@ class HelmChartValidationTests(HelmChartTestCase):
                 with self.assertRaises(jsonschema.ValidationError):
                     validator.validate(candidate)
 
+    def test_workload_pids_max_schema(self) -> None:
+        validator = jsonschema.Draft7Validator(self.values_schema)
+
+        def values(limit: object) -> dict:
+            return deep_merge(self.default_values, {"nodeAgent": {"worker": {"workloadPidsMax": limit}}})
+
+        for limit in (0, 32, 1048576):
+            with self.subTest(limit=limit):
+                validator.validate(values(limit))
+        for limit in (-1, *range(1, 32), 1048577, 32.5, "32", True, None):
+            with self.subTest(limit=limit), self.assertRaises(jsonschema.ValidationError):
+                validator.validate(values(limit))
+
+    def test_workload_pids_max_render(self) -> None:
+        for limit in (0, 32, 1048576):
+            with self.subTest(limit=limit):
+                docs = self.render_chart({"nodeAgent": {"worker": {"workloadPidsMax": limit}}})
+                worker = self.extract_configmap_json(docs, "-node-agent-config", "node.json")["worker"]
+                if limit == 0:
+                    self.assertNotIn("workloadPidsMax", worker)
+                else:
+                    self.assertEqual(worker["workloadPidsMax"], limit)
+        for limit in (1, 31, 1048577):
+            with self.subTest(limit=limit):
+                proc = self.helm_template({"nodeAgent": {"worker": {"workloadPidsMax": limit}}})
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertRegex(proc.stderr, r"nodeAgent[./]worker[./]workloadPidsMax")
+
     def test_standby_pool_schema(self) -> None:
         validator = jsonschema.Draft7Validator(self.values_schema)
         managed = "tpl-" + "a" * 64
@@ -460,6 +488,7 @@ class HelmChartValidationTests(HelmChartTestCase):
         self.assertEqual(na_env["CELLGLEN_VMM_HELPER_SOCKET"], "/run/cellglen/vmm-helper.sock")
         self.assertEqual(node["worker"]["helperSocket"], na_env["CELLGLEN_VMM_HELPER_SOCKET"])
         self.assertNotIn("uffdHotset", node["worker"])
+        self.assertNotIn("workloadPidsMax", node["worker"])
         self.assertNotIn("CELLGLEN_VMM_HELPER_NFT_BACKEND", na_env)
         self.assertNotIn("CELLGLEN_FC_MEM_BACKEND", na_env)
         vols = {v["name"]: v for v in na_pod["volumes"]}

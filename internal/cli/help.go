@@ -20,7 +20,7 @@ Setup & Cluster:
   upgrade preflight Check for upgrade blockers without changing the deployment
 
 Sandboxes & Templates:
-  template          Build, pull, list, and delete Firecracker VM templates
+  template          Build, pull, list, inspect, and delete Firecracker VM templates
   sandbox           Create, inspect, suspend, step, rewind, and delete sandboxes
   exec              Run and manage commands inside a sandbox
   file              Read, write, list, and manage files inside a sandbox
@@ -550,11 +550,13 @@ var templatePresetHelp = func() string {
 
 var templatePrimaryHelp = `Usage: cellglen template SUBCOMMAND [OPTIONS]
 
-Build and list Firecracker VM templates. Remote builds require templateBuild
-on the controller. Delete removes a managed template, not a local directory.
+Build, list, and inspect Firecracker VM templates. Remote builds require
+templateBuild on the controller. Delete removes a managed template, not a local
+directory.
 
 Subcommands:
   template list
+  template inspect ID [--show-dockerfile]
   template pull IMAGE [--as NAME] [--vcpus N] [--memory N] [--disk-size-mib N] [--no-wait]
   template delete ID
   template build --remote [--id ID] [--preset NAME | --image IMAGE] [--vcpus N] [--memory N] [--disk-size-mib N] [--with-s3fs] [--shm-mib N] [--chromium-flag FLAG]
@@ -582,6 +584,13 @@ Examples:
   cellglen template build --preset node --out /srv/cellglen/templates/node --with-s3fs
 
 Run 'cellglen template --help-advanced' for --helper, --envd, --source, --slot, and --group.
+`
+
+const templateInspectHelp = `Usage: ` + templateInspectSynopsis + ` [-o table|json]
+
+Show template metadata and build provenance from the management API.
+Use --show-dockerfile to include an escaped preview in the table.
+JSON output includes the full Dockerfile when present. Build arguments are never shown.
 `
 
 const sandboxPrimaryHelp = `Usage: cellglen sandbox SUBCOMMAND [OPTIONS]
@@ -1141,6 +1150,9 @@ func helpTextForCommand(cmd []string, advanced bool) string {
 	case "artifacts":
 		return artifactsPrimaryHelp
 	case "template":
+		if sub == "inspect" {
+			return templateInspectHelp
+		}
 		if advanced {
 			return templateHelp
 		}

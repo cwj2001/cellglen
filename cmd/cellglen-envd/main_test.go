@@ -119,6 +119,30 @@ func TestParseArgsCompatibilityWithInitSh(t *testing.T) {
 	}
 }
 
+func TestParseArgsWorkloadPidsMax(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		args  []string
+		want  int
+		valid bool
+	}{
+		{"default", nil, 0, true},
+		{"zero", []string{"-workload-pids-max", "0"}, 0, true},
+		{"below minimum", []string{"-workload-pids-max=31"}, 0, false},
+		{"minimum", []string{"-workload-pids-max", "32"}, 32, true},
+		{"maximum", []string{"-workload-pids-max=1048576"}, 1048576, true},
+		{"above maximum", []string{"-workload-pids-max=1048577"}, 0, false},
+		{"negative", []string{"-workload-pids-max=-1"}, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseArgs(tc.args)
+			if (err == nil) != tc.valid || tc.valid && got.workloadPidsMax != tc.want {
+				t.Fatalf("workloadPidsMax=%d, err=%v; want %d, valid=%t", got.workloadPidsMax, err, tc.want, tc.valid)
+			}
+		})
+	}
+}
+
 func TestParseArgsVsock(t *testing.T) {
 	for _, tc := range []struct {
 		args []string

@@ -246,8 +246,16 @@ class AsyncCellGlenClient:
         r = await self._http.request("GET", "/v3/templates" if managed else "/v2/templates")
         return [TemplateInfo.from_dict(item) for item in json_body(r)]
 
-    async def get_template(self, alias: str) -> TemplateInfo:
+    async def get_template(self, alias: str, *, managed: bool = False) -> TemplateInfo:
+        """Resolve an alias, or look up a template ID when managed=True."""
+        if managed:
+            return await self.inspect_template(alias)
         r = await self._http.request("GET", f"/templates/aliases/{segment(alias)}")
+        return TemplateInfo.from_dict(json_body(r))
+
+    async def inspect_template(self, template_id: str) -> TemplateInfo:
+        """Get catalog details and any available build provenance by template ID."""
+        r = await self._http.request("GET", f"/v3/templates/{segment(template_id)}")
         return TemplateInfo.from_dict(json_body(r))
 
     async def create_template(self, **spec: Any) -> TemplateInfo:

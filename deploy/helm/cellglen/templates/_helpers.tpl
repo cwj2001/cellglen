@@ -319,6 +319,7 @@ spec:
 {{- with (default .workerProfile .worker) -}}
 {{- $w := pick . "firecracker" "kernel" "helper" "home" "cpuCount" "memoryMB" "diskSizeMB" "operationTimeoutSeconds" "baseStoreDir" "memBackend" -}}
 {{- if kindIs "bool" .uffdHotset }}{{- $_ := set $w "uffdHotset" .uffdHotset -}}{{- end -}}
+{{- if gt (int .workloadPidsMax) 0 }}{{- $_ := set $w "workloadPidsMax" .workloadPidsMax -}}{{- end -}}
 {{- with $.vmmHelper }}{{- $_ := set $w "helperSocket" .socketPath -}}{{- end -}}
 {{- if .templates -}}
   {{- $_ := set $w "templates" .templates -}}

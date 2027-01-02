@@ -75,6 +75,13 @@ type RemoteBuildWireRequest struct {
 	Spec    BuildSpec `json:"spec"`
 }
 
+// MarshalJSON keeps metadata-only fields off the strict builder protocol.
+func (r RemoteBuildWireRequest) MarshalJSON() ([]byte, error) {
+	type wire RemoteBuildWireRequest
+	r.Spec.HasBuildArgs, r.Spec.HasDockerfile, r.Spec.DockerfileSHA256 = false, false, ""
+	return json.Marshal(wire(r))
+}
+
 type RemoteBuildStreamEvent struct {
 	Type     string          `json:"type"`
 	Line     string          `json:"line,omitempty"`
@@ -297,7 +304,7 @@ func (b *RemotePoolBuilder) BuildAndPublish(ctx context.Context, req BuildReques
 	spec := req.Spec
 	_, digest, pinned := strings.Cut(spec.BaseImage, "@")
 	if pinned && spec.Alias == spec.TemplateID && len(spec.TemplateID) == len("tpl-")+64 && strings.HasPrefix(spec.TemplateID, "tpl-") &&
-		spec.Preset == "" && spec.Dockerfile == "" && len(spec.BuildArgs) == 0 && !spec.WithS3FS && spec.StartCmd == "" && spec.ReadyCmd == "" {
+		spec.IsPureOCI() {
 		if profileErr != nil {
 			return BundleManifest{}, profileErr
 		}

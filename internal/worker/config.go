@@ -56,6 +56,11 @@ type Config struct {
 	HelperSocket            string           `json:"helperSocket,omitempty"`
 	Balloon                 *FCBalloonConfig `json:"balloon,omitempty"`
 	SharedFS                *sharedfs.Config `json:"sharedFS,omitempty"`
+
+	// WorkloadPidsMax limits processes and threads in a freshly initialized guest.
+	// Zero leaves the default unchanged. RAM resume, fork, and rewind inherit
+	// the captured guest cgroup limits, not the current configuration.
+	WorkloadPidsMax int `json:"workloadPidsMax,omitempty"`
 }
 
 // ConfigureMemBackend binds the operator default to this engine before startup
@@ -72,6 +77,9 @@ func (c Config) validateRuntimeConfig() error {
 	case "", "file", "uffd", "auto", "hybrid":
 	default:
 		return errors.New("worker.memBackend must be file, uffd, auto or hybrid")
+	}
+	if c.WorkloadPidsMax != 0 && (c.WorkloadPidsMax < 32 || c.WorkloadPidsMax > 1048576) {
+		return errors.New("worker.workloadPidsMax must be 0 or between 32 and 1048576")
 	}
 	return firecracker.ValidateHelperSocket(c.HelperSocket)
 }
@@ -141,6 +149,7 @@ func (c Config) Equal(other Config) bool {
 		c.OperationTimeoutSeconds == other.OperationTimeoutSeconds &&
 		c.MemBackend == other.MemBackend &&
 		c.HelperSocket == other.HelperSocket &&
+		c.WorkloadPidsMax == other.WorkloadPidsMax &&
 		(c.UFFDHotset == other.UFFDHotset || c.UFFDHotset != nil && other.UFFDHotset != nil && *c.UFFDHotset == *other.UFFDHotset) &&
 		(c.Balloon == other.Balloon || c.Balloon != nil && other.Balloon != nil && *c.Balloon == *other.Balloon) &&
 		(c.SharedFS == other.SharedFS || c.SharedFS != nil && other.SharedFS != nil &&

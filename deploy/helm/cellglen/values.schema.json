@@ -519,6 +519,7 @@
         "memBackend": { "enum": ["auto", "file", "uffd", "hybrid"] },
         "sharedMemfd": { "enum": ["", "off", "auto", "on"], "description": "Retired; the chart accepts only empty or off during upgrade." },
         "uffdHotset": { "type": ["boolean", "null"] },
+        "workloadPidsMax": { "oneOf": [{ "const": 0 }, { "type": "integer", "minimum": 32, "maximum": 1048576 }] },
         "sharedFS": { "$ref": "#/definitions/sharedFS" },
         "balloon": {
           "type": ["object", "null"], "additionalProperties": false,

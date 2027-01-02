@@ -4,6 +4,8 @@ package templatebuild
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"slices"
 	"time"
@@ -110,21 +112,44 @@ type Config struct {
 }
 
 type BuildSpec struct {
-	TemplateID    string            `json:"templateID"`
-	Alias         string            `json:"alias,omitempty"`
-	Preset        string            `json:"preset,omitempty"`
-	BaseImage     string            `json:"baseImage,omitempty"`
-	Dockerfile    string            `json:"dockerfile,omitempty"`
-	BuildArgs     map[string]string `json:"buildArgs,omitempty"`
-	CPUCount      int               `json:"cpuCount,omitempty"`
-	MemoryMB      int               `json:"memoryMB,omitempty"`
-	DiskSizeMB    int               `json:"diskSizeMB,omitempty"`
-	ShmMiB        int               `json:"shmMiB,omitempty"`
-	ChromiumFlags []string          `json:"chromiumFlags,omitempty"`
-	StartCmd      string            `json:"startCmd,omitempty"`
-	ReadyCmd      string            `json:"readyCmd,omitempty"`
-	WithS3FS      bool              `json:"withS3FS,omitempty"`
-	Tags          []string          `json:"tags,omitempty"`
+	TemplateID       string            `json:"templateID"`
+	Alias            string            `json:"alias,omitempty"`
+	Preset           string            `json:"preset,omitempty"`
+	BaseImage        string            `json:"baseImage,omitempty"`
+	Dockerfile       string            `json:"dockerfile,omitempty"`
+	BuildArgs        map[string]string `json:"buildArgs,omitempty"`
+	HasBuildArgs     bool              `json:"hasBuildArgs,omitempty"`
+	HasDockerfile    bool              `json:"hasDockerfile,omitempty"`
+	DockerfileSHA256 string            `json:"dockerfileSHA256,omitempty"`
+	CPUCount         int               `json:"cpuCount,omitempty"`
+	MemoryMB         int               `json:"memoryMB,omitempty"`
+	DiskSizeMB       int               `json:"diskSizeMB,omitempty"`
+	ShmMiB           int               `json:"shmMiB,omitempty"`
+	ChromiumFlags    []string          `json:"chromiumFlags,omitempty"`
+	StartCmd         string            `json:"startCmd,omitempty"`
+	ReadyCmd         string            `json:"readyCmd,omitempty"`
+	WithS3FS         bool              `json:"withS3FS,omitempty"`
+	Tags             []string          `json:"tags,omitempty"`
+}
+
+// IsPureOCI works on both execution inputs and metadata without recipe bodies.
+func (s BuildSpec) IsPureOCI() bool {
+	return s.BaseImage != "" && s.Preset == "" && !s.HasBuildArgs && len(s.BuildArgs) == 0 &&
+		!s.HasDockerfile && s.Dockerfile == "" && !s.WithS3FS && s.StartCmd == "" && s.ReadyCmd == ""
+}
+
+// SanitizeRecord projects execution inputs onto immutable build metadata.
+// A summary may already have shed the body; never lose evidence of either input.
+func SanitizeRecord(rec BuildRecord) BuildRecord {
+	s := &rec.Spec
+	s.HasBuildArgs = s.HasBuildArgs || len(s.BuildArgs) != 0
+	s.BuildArgs = nil
+	if s.Dockerfile != "" && s.DockerfileSHA256 == "" {
+		digest := sha256.Sum256([]byte(s.Dockerfile))
+		s.DockerfileSHA256 = hex.EncodeToString(digest[:])
+	}
+	s.HasDockerfile = s.HasDockerfile || s.DockerfileSHA256 != ""
+	return rec
 }
 
 type BuildRequest struct {

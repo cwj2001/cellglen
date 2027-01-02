@@ -330,8 +330,7 @@ func buildOptions(req BuildRequest, cfg FirecrackerBuildConfig, client *oci.Clie
 		return o, errors.New("shmMiB and chromiumFlags require the browser preset")
 	}
 	if spec.Preset == "" {
-		if client != nil && cfg.OCINative() && spec.BaseImage != "" && spec.Dockerfile == "" &&
-			len(spec.BuildArgs) == 0 && !spec.WithS3FS && spec.StartCmd == "" && spec.ReadyCmd == "" {
+		if client != nil && cfg.OCINative() && spec.IsPureOCI() {
 			o.UseOCI, o.OCIClient = true, client
 		}
 		return o, nil

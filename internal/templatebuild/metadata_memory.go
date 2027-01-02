@@ -17,6 +17,7 @@ type memoryMetadata struct {
 }
 
 func (m *memoryMetadata) ReserveTemplate(_ context.Context, rec BuildRecord) error {
+	rec = SanitizeRecord(rec)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.names[rec.Spec.TemplateID] != nil || m.names[rec.Spec.Alias] != nil {
@@ -58,7 +59,9 @@ func (m *memoryMetadata) UpdateTemplateBuild(_ context.Context, rec BuildRecord)
 	if current.UpdatedAt.After(rec.UpdatedAt) {
 		rec.UpdatedAt = current.UpdatedAt
 	}
-	*current = rec
+	// As in the SQL store, an update cannot replace the reserved recipe.
+	rec.Spec = current.Spec
+	*current = SanitizeRecord(rec)
 	return nil
 }
 
@@ -77,7 +80,9 @@ func (m *memoryMetadata) ListManagedTemplates(context.Context) ([]BuildRecord, e
 	var list []BuildRecord
 	for name, rec := range m.names {
 		if name == rec.Spec.TemplateID {
-			list = append(list, cloneRecord(*rec))
+			summary := cloneRecord(*rec)
+			summary.Spec.Dockerfile = ""
+			list = append(list, summary)
 		}
 	}
 	slices.SortFunc(list, func(a, b BuildRecord) int { return strings.Compare(a.Spec.TemplateID, b.Spec.TemplateID) })

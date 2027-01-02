@@ -53,7 +53,7 @@ func TestManagedTemplateTransactions(t *testing.T) {
 			t.Fatal(err)
 		}
 		testInterruptedTemplates(t, s, func() *Store { return open(cfg) })
-		if got, err := peer.LookupTemplate(t.Context(), "live"); err != nil || !reflect.DeepEqual(got, live) {
+		if got, err := peer.LookupTemplate(t.Context(), "live"); err != nil || !reflect.DeepEqual(got, templatebuild.SanitizeRecord(live)) {
 			t.Fatalf("another controller's restart interrupted a live build: %+v, %v", got, err)
 		}
 	})

@@ -50,7 +50,9 @@ type Config struct {
 	VsockOnly  bool   `json:"vsockOnly,omitempty"`
 	IsNotFC    bool
 	CgroupRoot string
-	Debug      bool
+	// WorkloadPidsMax is the default /init cap; zero keeps boot's automatic budget.
+	WorkloadPidsMax int
+	Debug           bool
 	// Static guests supply image defaults before the worker sends its
 	// legacy /init defaults. A nil DefaultEnvs inherits the daemon's env.
 	DefaultUser          string
@@ -150,6 +152,9 @@ func NewServer(cfg Config) *Server {
 	}
 
 	cg := newCgroupManager(cfg.CgroupRoot)
+	if cfg.ProcRoot != "" {
+		cg.kernelDir = path.Join(cfg.ProcRoot, "sys/kernel")
+	}
 
 	// Capture inherited guest image environment defaults (excluding per-user
 	// session vars that must follow the selected execution user) and enforce
@@ -582,6 +587,7 @@ type initRequest struct {
 	BrokerCA          string              `json:"brokerCA,omitempty"`
 	BrokerEnvVars     map[string]string   `json:"brokerEnvVars,omitempty"`
 	GuestNetwork      *guestNetworkConfig `json:"guestNetwork,omitempty"`
+	WorkloadPidsMax   *int                `json:"workloadPidsMax,omitempty"`
 }
 
 func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
@@ -627,6 +633,15 @@ func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	workloadPidsMax := s.cfg.WorkloadPidsMax
+	if req.WorkloadPidsMax != nil {
+		workloadPidsMax = *req.WorkloadPidsMax
+	}
+	if err := ValidateWorkloadPidsMax(workloadPidsMax); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	var brokerCAPEM []byte
 	if req.BrokerCA != "" {
 		var pemErr error
@@ -655,6 +670,13 @@ func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		writeJSONError(w, http.StatusBadRequest, "invalid entropy seed")
 		return
+	}
+	if workloadPidsMax != 0 {
+		if err := s.cgroups.applyWorkloadPIDLimit(workloadPidsMax); err != nil {
+			wipeBytes(seed)
+			writeJSONError(w, http.StatusInternalServerError, "failed applying workload PID limit")
+			return
+		}
 	}
 	if len(seed) > 0 {
 		err := s.injectEntropy(seed)
@@ -712,6 +734,9 @@ func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Envd-Storage-Bootstrap", "transaction-v1")
 	if req.GuestNetwork != nil {
 		w.Header().Set("X-Envd-Guest-Network", "applied-v1")
+	}
+	if workloadPidsMax != 0 {
+		w.Header().Set("X-Envd-Workload-Pids-Max", "applied-v1")
 	}
 	if s.tokens.IsSet() {
 		w.Header().Set("X-Envd-Init-Ready", "ready-v1")
