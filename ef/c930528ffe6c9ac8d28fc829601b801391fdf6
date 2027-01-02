@@ -1,0 +1,33 @@
+cmd/cellglen-envd/main_test.go
+  s_6ad20deaa1ba86::t_4a4b568d146983 122-145
+internal/envd/contracts_test.go
+  s_6ad20deaa1ba86::t_83522d81147959 489-656
+internal/templatebuild/provenance_test.go
+  s_45817880810013::t_ffb20e95102ab5 1-97
+internal/templatebuild/types.go
+  s_45817880810013::t_39bbaef8641ce9 7-8,115-152
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "efc930528ffe6c9ac8d28fc829601b801391fdf6",
+  "prompts": {},
+  "sessions": {
+    "s_45817880810013": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "d498f538-6375-497e-a228-410c7fe3af86",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_6ad20deaa1ba86": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2d5fd-b08b-70ca-8b7a-96843da19231",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
