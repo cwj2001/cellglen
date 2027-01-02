@@ -1,8 +1,69 @@
 # Benchmarks and capacity sizing
 
-The [v0.9.7 live KVM warm standby qualification](#v097-live-kvm) leads these results, followed by the [`v0.9.6` Wave A results](#v096-live-kvm), earlier release comparisons, and bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
+The [v0.9.8 live KVM qualification and benchmarks](#v098-live-kvm) lead these results, followed by the [v0.9.7 warm standby qualification](#v097-live-kvm), earlier release comparisons, and bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
+
+<a id="v098-live-kvm"></a>
+
+## v0.9.8 live KVM qualification and benchmark results
+
+### Two-node live KVM qualification
+
+Run `run-20270101T222132.741408627Z` tested candidate `1d023c7b` across Suites N, P, and S. The run finished `passed_with_skips` and verified `168/168` created sandboxes absent. The guest image lacked `s3fs`, so `N3-binding` and `N3-legacy` were skipped.
+
+| Suite N: Networked standby | Result |
+| --- | --- |
+| N1 Ready latency | Cold P50 `310.2 ms` vs. hardened standby P50 `148.5 ms` (`-52.1%`), P99 `163.5 ms` |
+| N2 live `PUT /network` | `71.2 ms`; policy generation `1` → `2`; `7` audit records, `0` drops, no gap |
+| N3 bursts | Burst-32: `32/32` warm. Burst-64: `32` warm and `32` cold, `0` errors |
+| N3 slot pressure | `10/10` expected standbys evicted |
+
+| Suite P: Performance | Result |
+| --- | --- |
+| P1 parallel fork | `16/16` children ready in `2.326 s` wall time; child Ready P50 `2.168 s` |
+| P2 hibernation | `20/20` turns produced merged `FCSDC1` RAM parents of `9.16–9.97 MB` (`8.73–9.51 MiB`); Wake P50 `424.7 ms`, first-to-last drift `-5.1%` |
+| P3 CPU burst | `cpu.max.burst=100000 µs`; `5/5` dirty-exec trials at `32 MiB`, P50 `80.934 ms` |
+
+| Suite S: Real memory cgroup OOM | Result |
+| --- | --- |
+| Sandbox details | `GET /v2/sandboxes/{id}` returned `200` with `state="failed"` and `errorCode="oom_killed"`; legacy `GET /sandboxes/{id}` returned `404` and `/health` returned `502` |
+| Actions | `6/6` returned `410 Gone` in `3.7–5.7 ms`: connect, pause, suspend, resume, timeout, and exec |
+| Cleanup and diagnostics | All `19/19` host custody counters were `0` before `DELETE`. Deletion returned `204` in `11.75 ms`; `/logs` retained the OOM summary |
+
+### Single-host `agent-sandbox-bench` (`asb`): v0.9.8 vs. v0.9.6
+
+These runs used candidate `19c10e55` before final review changes, not the release commit. All suites passed `validate-result --require-same-host` with zero residue. Changes below compare each profile with `v0.9.6` on the same host, except for standby, which compares with `v0.9.8` cold starts.
+
+#### Profile A: Compute-16c (16 vCPU / 31 GiB, 7/7 suites)
+
+| Workload | v0.9.8 | Change vs. v0.9.6 |
+| --- | --- | --- |
+| Cold Ready P50, bare / hardened | `125.87 ms` / `128.24 ms` | `-3.0%` / `-3.2%` |
+| Hardened First-Tool P50 | `282.13 ms` | `-8.7%` |
+| Bare burst | `30.02 ops/s`, `0/24` errors | `+16.5%` |
+| Hardened burst | `28.91 ops/s`, `0/24` errors | `+10.1%` |
+| SWE-bench Wake P50 | `172.70 ms` | `-24.8%` |
+| 50-turn Wake P50, v1 / v2 dirty | `215.89 ms` / `247.06 ms` | `-18.8%` / `-9.3%` |
+| Density | `40/40` live, VMM PSS `54.10 MiB/VM` | `-6.1%` per VM |
+| Secprobe v2 | `10/10`, including checks after restore | Unchanged |
+| Networked standby (12) | Hardened Ready P50 `119.47 ms` (`-6.8%` vs. cold); `28/68` warm claims | — |
+
+Profile A ran `rl-tree-fork-16x` under concurrent cluster load. Branch P50 was `5,395.7 ms` (v1) and `5,044.0 ms` (v2 dirty), compared with `3,913.2 ms` for v1 in isolation on the same host.
+
+#### Profile B: HighMem-32c (32 vCPU / 62 GiB, 4/4 suites)
+
+| Workload | v0.9.8 | Change vs. v0.9.6 |
+| --- | --- | --- |
+| Cold Ready P50, bare / hardened | `139.10 ms` / `140.09 ms` | `-15.7%` / `-14.1%` |
+| Hardened burst | `24.41 ops/s`, `0/24` errors | `+20.0%` |
+| 50-turn Wake P50, v1 | `228.72 ms` | `-25.6%` |
+| Wake drift, turn 1 → 50 | `216.1 ms` → `216.0 ms` (`-0.04%`) | `+32.7%` drift in `v0.9.6` |
+| 16× fork, v1 | Branch P50 `2,515.30 ms`, wall time `3.58 s` | `-21.1%` P50 |
+| Density | `100/100` live, `0` errors; VMM PSS `53.55 MiB/VM`, total control PSS `99.36 MiB` | — |
+| Networked standby (20) | Hardened Ready P50 `137.70 ms`; `39/68` warm claims | — |
+
+Both single-host profiles used a lightweight Alpine image. Standby added a loopback RPC between separate controller and node-agent processes, while cold starts ran in one embedded process. Warm claim counts cover the full lifecycle suite, including bursts, not just the serial Ready samples.
 
 <a id="v097-live-kvm"></a>
 

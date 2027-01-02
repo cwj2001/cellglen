@@ -17,6 +17,13 @@ Run CellGlen upgrades inside a stopped maintenance window — mixed-version roll
 | **Helper policy (`/etc/cellglen/vmm-helper.json`)** | Tiered live vs. drain-gated rules since `v0.7.1` | Expanding `slots`/`maxCaptureMiB`, updating `controlAddresses`/`controlCIDRs`, updating `egressAudit`, and monotonic egress ceiling widening can be applied live via `cellglen host policy-apply` without draining active sandboxes (`vmm-helper daemon` detects changes automatically or on `SIGHUP`). Narrowing ceilings or changing `uidBase`, `stateDir`, or `networkIPv6` still requires draining all sandboxes and snapshots first. |
 | **Host reboot, replacement, or resource changes** | Crash recovery across boots requires unchanged `runtimeCPU` policy and parent limits. Changing quotas or shrinking a pool requires a drained node. | Publish checkpoints and drain before planned reboots. See [cluster recovery order](backup-and-recovery.md#bring-a-multi-node-cluster-back-in-order). |
 
+### Upgrading from v0.9.7 to v0.9.8
+
+1. Upgrade `vmm-helper` and the `cellglen` node agent together. Restart `cellglen-vmm-helper.service` before enabling networked standbys in [the local `standbyPool`](../reference/configuration.md#local-warm-standby-pool). Restart the node agent to apply pool changes.
+2. Update clients to handle [retained failures](../reference/api.md#details-and-list). Native `GET /v2/sandboxes/{id}` can return `state: "failed"`; new lifecycle mutations, connect, and exec return `410 Gone` (Python SDK: `GoneError`). Inspect the exit details rather than retrying the operation. Legacy details still return `404` after abnormal runtime termination.
+3. Merged RAM parents use the existing `FCSDC1` format. No snapshot conversion is required. Keep the matching base snapshots and runtime artifacts for restores.
+4. Before rolling back to `v0.9.7`, disable the pool and drain both idle standbys and active sandboxes claimed from networked standbys. Run `cellglen upgrade preflight` against the rollback candidate and resolve any retained ownership with the current binaries.
+
 ### Upgrading from v0.9.6 to v0.9.7
 
 1. Upgrade `vmm-helper` together with the `cellglen` node agent and restart the resident helper before enabling [the standby pool](../reference/configuration.md#local-warm-standby-pool). `standbyPool` is disabled by default; a node-agent restart is required to change it.

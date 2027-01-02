@@ -8,6 +8,7 @@
 <a id="v010-current-release"></a>
 <a id="v020-next"></a>
 
+<a id="v098-current-release"></a>
 <a id="v097-current-release"></a>
 <a id="v096-current-release"></a>
 <a id="v095-current-release"></a>
@@ -21,6 +22,14 @@
 <a id="v080-current-release"></a>
 <a id="v071-current-release"></a>
 <a id="v070-current-release"></a>
+
+## v0.9.8 — Shipped (2027-01-02): Performance Hardening, Terminal Failure Visibility & Networked Warm Standby
+
+- **Performance hardening:** Merge RAM parents during hibernation, use `hybrid` UFFD for wake and fork, and parallelize VM teardown. HighMem wake latency changed by `-0.04%` over 50 turns vs. `+32.7%` in `v0.9.6`.
+- **Terminal failure visibility:** Inspect `failed` sandboxes and exit details through the native API. Clients receive `410 Gone` when an operation requires a live sandbox.
+- **Networked warm standby:** Claim paused VMs for eligible direct-peer `bare` and static `hardened` creates. Hardened standby reduced Ready P50 by `52.1%` in two-node qualification.
+
+See the [release notes](CHANGELOG.md#098---2027-01-02), [project status and limits](docs/reference/limits.md), and [live KVM results](docs/operations/benchmarks.md#v098-live-kvm).
 
 ## v0.9.7 — Shipped (2026-12-31): Paused File/Hybrid `base-vsock` Anonymous Warm Standby MVP
 
