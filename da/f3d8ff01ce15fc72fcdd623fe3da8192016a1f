@@ -1,0 +1,199 @@
+.github/workflows/regression.yml
+  s_63e5b31339a238::t_c0cfe47d7e980b 76-79,137-138
+docs/architecture/firecracker-runtime.md
+  s_63e5b31339a238::t_d65e6f96f2ed16 20
+docs/getting-started/quickstart.md
+  s_63e5b31339a238::t_53c5c49f623e6f 49,54-56,76,97,100-104,129,145,148-151,157-172
+docs/guides/application-http.md
+  s_63e5b31339a238::t_7d4bbb216d6873 5,10,33,39-40,42-44,55,60,70
+docs/guides/templates.md
+  s_63e5b31339a238::t_8805b25c6ce4e7 27
+docs/operations/security.md
+  s_63e5b31339a238::t_0952d73857dc46 22,35-37,44-45,80-81
+docs/operations/upgrades.md
+  s_63e5b31339a238::t_bba23cfdf412ef 20-25
+docs/reference/api.md
+  s_63e5b31339a238::t_fb647fa28de333 32,78-79,88,173,184,226-227,237-238,365,374-376,383-384,500-501
+docs/reference/cli.md
+  s_63e5b31339a238::t_575025564696e0 15-20,29-30,123
+docs/reference/compatibility.md
+  s_63e5b31339a238::t_523971fd725a59 63-71
+docs/reference/configuration.md
+  s_63e5b31339a238::t_a0a3729335b53b 79-80,92,110,179,323,345,555
+examples/_loopback.py
+  s_63e5b31339a238::t_33794ce6b90643 1-93
+examples/e2b-code-interpreter/README.md
+  s_63e5b31339a238::t_0ef7897fa98bef 1-17
+examples/e2b-code-interpreter/run.py
+  s_63e5b31339a238::t_14b893d5f37836 1-38
+examples/e2b-code-interpreter/test_example.py
+  s_63e5b31339a238::t_c058f201ba42ec 1-23
+examples/langgraph-sandbox-agent/README.md
+  s_63e5b31339a238::t_6794c0b2232f7a 1-17
+examples/langgraph-sandbox-agent/run.py
+  s_63e5b31339a238::t_37c8f684534dea 1-68
+examples/langgraph-sandbox-agent/test_example.py
+  s_63e5b31339a238::t_a8303580186000 1-21
+examples/requirements-linux-py312.lock
+  s_63e5b31339a238::t_71407589b40164 1-78
+examples/smolagents-code-agent/README.md
+  s_63e5b31339a238::t_abf8e794d6e3b6 1-17
+examples/smolagents-code-agent/run.py
+  s_63e5b31339a238::t_f6fc1c0c2956af 1-40
+examples/smolagents-code-agent/test_example.py
+  s_63e5b31339a238::t_f506cbb4f62a21 1-18
+internal/cli/cli.go
+  s_63e5b31339a238::t_96439b46755f62 286-291
+internal/cli/cli_audit_test.go
+  s_63e5b31339a238::t_a444547df7c182 151,210-225,230,237-247,280-292,302-304
+internal/cli/doctor_test.go
+  s_63e5b31339a238::t_f0ab4a808a8bfa 21-49
+internal/cli/help.go
+  s_63e5b31339a238::t_d715ca16ea14fb 15-16,96-97,159-160,582,1094-1097
+internal/cli/http.go
+  s_63e5b31339a238::t_9107dffd43008e 49,64-75,174-175,198
+internal/cli/init.go
+  s_63e5b31339a238::t_54eb23a7ddb22e 31,55-56,159-160,261-299,313-315,361-368,580-581,836-837,945
+internal/cli/init_test.go
+  s_63e5b31339a238::t_0878297b8ab67d 31-93
+internal/cli/lifecycle.go
+  s_63e5b31339a238::t_d33ce18adbe2dd 764
+internal/cli/onboarding.go
+  s_63e5b31339a238::t_c1cb0252b0b0a5 1-191
+internal/cli/onboarding_test.go
+  s_63e5b31339a238::t_999aee160a4e3c 1-277
+internal/cli/profile.go
+  s_63e5b31339a238::t_11c09000cee13f 10,15,18-19,86,330-354,520-527
+internal/cli/profile_test.go
+  s_63e5b31339a238::t_de89c0cf8de2e0 73-80,85-89
+internal/cli/template.go
+  s_63e5b31339a238::t_27fe50f6d4d63f 48,57-58,65,78,84-103,235-237,382,387-389,447-463,465,469,475,493,495,497,500
+internal/cli/template_test.go
+  s_63e5b31339a238::t_888a4986b1de62 18,671-718,729-731,857-871,888-889,894,910-914
+internal/cli/up.go
+  s_63e5b31339a238::t_f3f7ea4d3d8f20 22-23,31-33,41,194-197,201,223,325-326,355-358,455-457,517-568,604-609,611-613,705-712,723-732,789
+internal/cli/up_test.go
+  s_63e5b31339a238::t_d2807577a7f305 15-19,427-586
+internal/cli/ux_ergonomics_test.go
+  s_63e5b31339a238::t_c46d402bb2e0a3 75
+internal/datagateway/handler.go
+  s_63e5b31339a238::t_ffd8b0ba4febd4 55,300-302,403,421
+internal/deploymentcheck/strict_test.go
+  s_63e5b31339a238::t_256d54098b6e66 38-43
+internal/envd/broker_ca.go
+  s_63e5b31339a238::t_f63f301d180937 467-484
+internal/envd/process.go
+  s_63e5b31339a238::t_43f821e4b95872 12,448-457,459-464,471,690,746,1313-1324,1327-1329
+internal/envd/process_test.go
+  s_63e5b31339a238::t_70e6f19eea8c4e 14,635-768
+internal/envd/server.go
+  s_63e5b31339a238::t_3b2ae6b1dc2149 99-100
+internal/fctemplate/builder.go
+  s_63e5b31339a238::t_b320165d1202b2 27,76,132-137,179-182
+internal/fctemplate/builder_test.go
+  s_63e5b31339a238::t_018a38c756cafb 312-321,407-452
+internal/fctemplate/presets.go
+  s_63e5b31339a238::t_41bba4d03fdc00 7-8,11-12,51,73-104
+internal/fctemplate/recipe.go
+  s_63e5b31339a238::t_c964e767b9b25a 86-91,159-166,176
+internal/guestproxy/policy.go
+  s_63e5b31339a238::t_00a1e2036fbae6 7-8,10,22-24,28,42-55,59,70,99-105,206-208,210-211,227-228,292-293,315-317,328,337,365-374,378,380-386,389-394,412,523-525,527-529,534-541
+internal/guestproxy/tcp_tunnel.go
+  s_63e5b31339a238::t_56fef905e355ba 108-110
+internal/guestproxy/traffic_token_test.go
+  s_63e5b31339a238::t_f54dc8c1acb4d5 1-155
+internal/nodeagent/agent.go
+  s_63e5b31339a238::t_3e248ada0dce5b 996-998
+internal/nodeagent/client.go
+  s_63e5b31339a238::t_719cd83e27a400 385,399,408,410-417
+internal/nodeagent/data.go
+  s_63e5b31339a238::t_62b63d09b8a386 324,407,513,531,604
+internal/nodeagent/data_client.go
+  s_63e5b31339a238::t_9a4e3e327288d9 94-99,106-107,113
+internal/server/async.go
+  s_63e5b31339a238::t_3d9307846c46af 45
+internal/server/async_test.go
+  s_63e5b31339a238::t_d9b1aead356292 20,92-93,98-100
+internal/server/autopause_test.go
+  s_63e5b31339a238::t_8c8483f48ef85d 84-88,91
+internal/server/autopause_traffic_token_test.go
+  s_63e5b31339a238::t_cce738bce9181a 1-115
+internal/server/autopause_wake.go
+  s_63e5b31339a238::t_fb319c28626fb7 170-172,178,180
+internal/server/config.go
+  s_63e5b31339a238::t_e13009c0527971 31,67-69
+internal/server/config_fields.go
+  s_63e5b31339a238::t_c0366b861e978e 80-84,94,132-134,367-369
+internal/server/e2b_compat.go
+  s_63e5b31339a238::t_684d355628b5c9 4,19,23,39-63,793-800,802,804-806
+internal/server/execution.go
+  s_63e5b31339a238::t_a05e0b9f12a65e 304-329
+internal/server/hot_reload_server_test.go
+  s_63e5b31339a238::t_7d69ea2a35a739 57,72-74
+internal/server/live_policy.go
+  s_63e5b31339a238::t_26ecc55d0d79cf 9,226-228,230
+internal/server/secrets.go
+  s_63e5b31339a238::t_586b18d4c6ca1a 431,447-453,455-457,462
+internal/server/secrets_network_test.go
+  s_63e5b31339a238::t_523afdaed5a598 771-789
+internal/server/server.go
+  s_63e5b31339a238::t_bd74bd332d3141 136,371-372,865-871,881-882,1158
+internal/server/suspension.go
+  s_63e5b31339a238::t_ac9d463da42bf9 85
+internal/server/telemetry_config_test.go
+  s_63e5b31339a238::t_3f508f0aaa983a 48-94
+internal/server/template_aliases.go
+  s_63e5b31339a238::t_851597d606e510 1-97
+internal/server/template_aliases_test.go
+  s_63e5b31339a238::t_76d0eb840829bb 1-292
+internal/templatebuild/builder.go
+  s_63e5b31339a238::t_7921f01ca2f7e5 220,327,357,360
+internal/templatebuild/builder_test.go
+  s_63e5b31339a238::t_cfeaadf09a0f0b 293-340
+internal/templatebuild/remote.go
+  s_63e5b31339a238::t_1ee7f03c25fa84 25-26,335-337
+internal/templatebuild/remote_test.go
+  s_63e5b31339a238::t_5e1e4eca40cb7c 26,59-121
+internal/worker/application.go
+  s_63e5b31339a238::t_522dc8e0b7a74d 89-91
+internal/worker/fc_standby_linux_test.go
+  s_63e5b31339a238::t_cabc2f6c252b60 508-514,516-519
+scripts/build-release.sh
+  s_63e5b31339a238::t_921eff326bc186 157
+scripts/fc-template/Dockerfile
+  s_63e5b31339a238::t_dfa28d246680ae 110-111
+scripts/fc-template/codeinterp_server.py
+  s_63e5b31339a238::t_49246673e53ef8 1-1114
+scripts/fc-template/test_codeinterp_server.py
+  s_63e5b31339a238::t_d0b0280aa3cfbe 1-728
+scripts/install.sh
+  s_63e5b31339a238::t_12c64fe743b97c 399,409-412,472
+scripts/merge-gate.sh
+  s_63e5b31339a238::t_bc78530e8746b2 50-68
+scripts/test_packaging.py
+  s_63e5b31339a238::t_2e23a413a97527 47-48,139-141,318-334
+sdk/python/src/cellglen/models.py
+  s_63e5b31339a238::t_54c5ec895c88d9 77
+sdk/python/src/cellglen/sandbox.py
+  s_63e5b31339a238::t_127bca3e8b26ab 130,144,160-162,164-168,187-190,328-331
+sdk/python/tests/test_contract.py
+  s_63e5b31339a238::t_a6e1e12238004f 17,23-35
+sdk/python/tests/test_primitives.py
+  s_63e5b31339a238::t_3982955fc1d51b 259,273,282-283,293-294,298-299
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "daf3d8ff01ce15fc72fcdd623fe3da8192016a1f",
+  "prompts": {},
+  "sessions": {
+    "s_63e5b31339a238": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "d2ef2b56-a81f-4383-b23b-77567e28e359",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
