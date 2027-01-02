@@ -1,0 +1,34 @@
+CHANGELOG.md
+  h_ccf8ab871ccace 11-39,670-671
+ROADMAP.md
+  h_ccf8ab871ccace 11,27-34
+deploy/helm/cellglen/Chart.yaml
+  h_ccf8ab871ccace 5-6
+docs/.vitepress/version.ts
+  h_ccf8ab871ccace 1
+docs/getting-started/installation.md
+  h_ccf8ab871ccace 33,36,145
+docs/index.md
+  h_ccf8ab871ccace 4,11,13-16
+docs/operations/benchmarks.md
+  h_ccf8ab871ccace 3,7-27
+docs/operations/upgrades.md
+  h_ccf8ab871ccace 22-26
+docs/reference/limits.md
+  h_ccf8ab871ccace 7,29-31
+sdk/python/pyproject.toml
+  h_ccf8ab871ccace 7
+sdk/python/src/cellglen/__init__.py
+  h_ccf8ab871ccace 41
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "215bab3517245ca1229b31e2964d24c14113d1ef",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
