@@ -220,6 +220,9 @@ func TestManagerReadyRecordsAreDetachedAndDeletionReleasesNames(t *testing.T) {
 		called := make(chan BuildRecord, 1)
 		syncRelease := make(chan struct{})
 		cfg := lifecycleConfig(t, FakeBuilder{OnBuild: func(req BuildRequest) {
+			if req.Spec.TemplateID == "owned" && req.Spec.BuildArgs["APP"] != "original" {
+				t.Error("builder did not receive detached execution inputs")
+			}
 			req.Spec.BuildArgs["APP"] = "builder change"
 			req.Spec.Tags[0] = "builder-change"
 		}})
@@ -245,7 +248,10 @@ func TestManagerReadyRecordsAreDetachedAndDeletionReleasesNames(t *testing.T) {
 			t.Fatal(err)
 		}
 		spec.BuildArgs["APP"], spec.Tags[0] = "request change", "request-change"
-		rec.Spec.BuildArgs["APP"], rec.Spec.Tags[0] = "response change", "response-change"
+		if rec.Spec.BuildArgs != nil || !rec.Spec.HasBuildArgs {
+			t.Fatal("start response did not scrub build arguments")
+		}
+		rec.Spec.Tags[0] = "response-change"
 		synctest.Wait()
 		select {
 		case candidate := <-called:
@@ -253,10 +259,10 @@ func TestManagerReadyRecordsAreDetachedAndDeletionReleasesNames(t *testing.T) {
 			if err != nil || candidate.ManifestSHA256 != manifest.ManifestSHA256 || candidate.BundleSHA256 != manifest.BundleSHA256 {
 				t.Fatalf("hook called before bundle publication: candidate %+v, store error %v", candidate, err)
 			}
-			if candidate.Spec.BuildArgs["APP"] != "original" || !slices.Equal(candidate.Spec.Tags, []string{"original"}) {
+			if candidate.Spec.BuildArgs != nil || !candidate.Spec.HasBuildArgs || !slices.Equal(candidate.Spec.Tags, []string{"original"}) {
 				t.Fatalf("input or builder mutation escaped to the hook: %+v", candidate.Spec)
 			}
-			candidate.Spec.BuildArgs["APP"], candidate.Spec.Tags[0] = "hook change", "hook-change"
+			candidate.Spec.Tags[0] = "hook-change"
 		default:
 			t.Fatalf("sync hook was not called: %+v", lifecycleStatus(t, m, rec, 0))
 		}
@@ -285,7 +291,7 @@ func TestManagerReadyRecordsAreDetachedAndDeletionReleasesNames(t *testing.T) {
 		if err != nil || got.Status != "ready" || !slices.Equal(got.SyncedNodes, []string{"node-a"}) || got.SyncErrors["node-b"] != "offline" || got.FinishedAt.IsZero() || len(got.Logs) == 0 {
 			t.Fatalf("ready build = %+v, %v", got, err)
 		}
-		if got.Spec.BuildArgs["APP"] != "original" || !slices.Equal(got.Spec.Tags, []string{"original"}) {
+		if got.Spec.BuildArgs != nil || !got.Spec.HasBuildArgs || !slices.Equal(got.Spec.Tags, []string{"original"}) {
 			t.Fatalf("callback mutation escaped to stored spec: %+v", got.Spec)
 		}
 		got.SyncedNodes[0], got.SyncErrors["node-b"] = "caller change", "caller change"

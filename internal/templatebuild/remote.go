@@ -75,6 +75,13 @@ type RemoteBuildWireRequest struct {
 	Spec    BuildSpec `json:"spec"`
 }
 
+// MarshalJSON keeps metadata-only fields off the strict builder protocol.
+func (r RemoteBuildWireRequest) MarshalJSON() ([]byte, error) {
+	type wire RemoteBuildWireRequest
+	r.Spec.HasBuildArgs, r.Spec.HasDockerfile, r.Spec.DockerfileSHA256 = false, false, ""
+	return json.Marshal(wire(r))
+}
+
 type RemoteBuildStreamEvent struct {
 	Type     string          `json:"type"`
 	Line     string          `json:"line,omitempty"`
@@ -289,6 +296,10 @@ func (b *RemotePoolBuilder) BuilderProfile(ctx context.Context) (BuilderProfile,
 }
 
 func (b *RemotePoolBuilder) BuildAndPublish(ctx context.Context, req BuildRequest, logf func(string)) (BundleManifest, error) {
+	return b.buildAndPublish(ctx, req, newBuildArgRedactor(req.Spec.BuildArgs), logf)
+}
+
+func (b *RemotePoolBuilder) buildAndPublish(ctx context.Context, req BuildRequest, redact *buildArgRedactor, logf func(string)) (BundleManifest, error) {
 	candidates := b.probePool(ctx)
 	if err := ctx.Err(); err != nil {
 		return BundleManifest{}, err
@@ -297,7 +308,7 @@ func (b *RemotePoolBuilder) BuildAndPublish(ctx context.Context, req BuildReques
 	spec := req.Spec
 	_, digest, pinned := strings.Cut(spec.BaseImage, "@")
 	if pinned && spec.Alias == spec.TemplateID && len(spec.TemplateID) == len("tpl-")+64 && strings.HasPrefix(spec.TemplateID, "tpl-") &&
-		spec.Preset == "" && spec.Dockerfile == "" && len(spec.BuildArgs) == 0 && !spec.WithS3FS && spec.StartCmd == "" && spec.ReadyCmd == "" {
+		spec.IsPureOCI() {
 		if profileErr != nil {
 			return BundleManifest{}, profileErr
 		}
@@ -319,7 +330,7 @@ func (b *RemotePoolBuilder) BuildAndPublish(ctx context.Context, req BuildReques
 		if candidate.status.AvailableSlots == 0 {
 			break
 		}
-		manifest, retry, err := b.dispatch(ctx, candidate.endpoint, req, payload, logf)
+		manifest, retry, err := b.dispatch(ctx, candidate.endpoint, req, payload, redact, logf)
 		if !retry {
 			return manifest, err
 		}
@@ -327,7 +338,7 @@ func (b *RemotePoolBuilder) BuildAndPublish(ctx context.Context, req BuildReques
 	return BundleManifest{}, errors.New("no remote builder has an available slot")
 }
 
-func (b *RemotePoolBuilder) dispatch(ctx context.Context, endpoint string, req BuildRequest, payload []byte, logf func(string)) (BundleManifest, bool, error) {
+func (b *RemotePoolBuilder) dispatch(ctx context.Context, endpoint string, req BuildRequest, payload []byte, redact *buildArgRedactor, logf func(string)) (BundleManifest, bool, error) {
 	var connected atomic.Bool
 	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}
 	r, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodPost, endpoint+builderBuildsPath, bytes.NewReader(payload))
@@ -348,7 +359,7 @@ func (b *RemotePoolBuilder) dispatch(ctx context.Context, endpoint string, req B
 	if err != nil {
 		// A reused connection can fail after sending part or all of the POST.
 		// GotConn is the last universally safe cutoff before a write begins.
-		return BundleManifest{}, !connected.Load(), fmt.Errorf("dispatch remote builder: %w", err)
+		return BundleManifest{}, !connected.Load(), fmt.Errorf("dispatch remote builder: %w", safeRemoteBuildError(redact, err))
 	}
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusServiceUnavailable {
@@ -364,22 +375,24 @@ func (b *RemotePoolBuilder) dispatch(ctx context.Context, endpoint string, req B
 	for scan.Scan() {
 		var event RemoteBuildStreamEvent
 		if err := json.Unmarshal(scan.Bytes(), &event); err != nil {
-			return BundleManifest{}, false, fmt.Errorf("decode remote builder event: %w", err)
+			return BundleManifest{}, false, fmt.Errorf("decode remote builder event: %w", safeRemoteBuildError(redact, err))
 		}
 		switch event.Type {
 		case "log":
 			if logf != nil {
-				logf(event.Line)
+				logf(redact.replacePossiblyClipped(event.Line))
 			}
 		case "heartbeat":
 		case "error":
-			return BundleManifest{}, false, fmt.Errorf("remote builder failed (%s): %s", event.Code, event.Message)
+			// Even peers that predate producer-side redaction must not be
+			// able to echo request arguments back through the controller.
+			return BundleManifest{}, false, fmt.Errorf("remote builder failed (%s): %s", redact.replace(event.Code), redact.replacePossiblyClipped(event.Message))
 		case "result":
 			if event.Manifest == nil {
 				return BundleManifest{}, false, errors.New("remote builder result has no manifest")
 			}
 			if err := checkPublishedManifest(*event.Manifest, req.Spec.TemplateID, req.BuildID, maxBundleBytes); err != nil {
-				return BundleManifest{}, false, fmt.Errorf("invalid remote builder manifest: %w", err)
+				return BundleManifest{}, false, fmt.Errorf("invalid remote builder manifest: %w", safeRemoteBuildError(redact, err))
 			}
 			return *event.Manifest, false, nil
 		default:
@@ -387,10 +400,36 @@ func (b *RemotePoolBuilder) dispatch(ctx context.Context, endpoint string, req B
 		}
 	}
 	if err := scan.Err(); err != nil {
-		return BundleManifest{}, false, fmt.Errorf("read remote build stream: %w", err)
+		return BundleManifest{}, false, fmt.Errorf("read remote build stream: %w", safeRemoteBuildError(redact, err))
 	}
 	return BundleManifest{}, false, errors.New("remote build stream ended without a result")
 }
+
+// Protocol and transport errors can also include peer-supplied text. Do not
+// expose the original through Unwrap if it had to be scrubbed.
+func safeRemoteBuildError(redact *buildArgRedactor, err error) error {
+	if redact == nil {
+		return err
+	}
+	msg := err.Error()
+	if safe := redact.replace(msg); safe != msg {
+		for _, cause := range [...]error{context.Canceled, context.DeadlineExceeded} {
+			if errors.Is(err, cause) {
+				return remoteBuildContextError{message: safe, cause: cause}
+			}
+		}
+		return errors.New(safe)
+	}
+	return err
+}
+
+type remoteBuildContextError struct {
+	message string
+	cause   error
+}
+
+func (e remoteBuildContextError) Error() string        { return e.message }
+func (e remoteBuildContextError) Is(target error) bool { return e.cause == target }
 
 func decodeBuilderJSON(r io.Reader, maxBytes int64, v any) error {
 	bounded := &io.LimitedReader{R: r, N: maxBytes + 1}

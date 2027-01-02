@@ -123,6 +123,8 @@ func ensureLocalPolicyDirectory(dataDir string) error {
 }
 
 func migrateLocal(ctx context.Context, db *sql.DB) error {
+	ctx, cancel := WithMigrationTimeout(ctx)
+	defer cancel()
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return databaseError(err)
@@ -233,12 +235,18 @@ UPDATE schema_version SET version=4 WHERE singleton=1;`); err != nil {
 	if _, err = tx.ExecContext(ctx, managedTemplateDeletionSchema+managedOCIRefSchema); err != nil {
 		return databaseError(err)
 	}
+	if err := ensureLocalTemplateProvenance(ctx, tx); err != nil {
+		return err
+	}
+	if err := scrubManagedTemplateSpecs(ctx, tx, ""); err != nil {
+		return err
+	}
 	for _, query := range []string{
 		"SELECT " + policyNodeColumns + " FROM cluster_nodes LIMIT 0",
 		"SELECT key,value FROM cluster_policy_metadata LIMIT 0",
 		"SELECT node_id,version,pool_identity,native_home_identity,max_snapshots,http_port_policy,tiered_demotion FROM node_policy LIMIT 0",
 		"SELECT " + policyActionColumns + " FROM node_policy_actions a LIMIT 0",
-		"SELECT " + managedTemplateColumns + " FROM managed_templates LIMIT 0",
+		"SELECT " + managedTemplateFullColumns + " FROM managed_templates LIMIT 0",
 		"SELECT name,template_id FROM managed_template_names LIMIT 0",
 		"SELECT image_ref,arch,geometry_key,manifest_digest,template_id,updated_at FROM managed_oci_refs LIMIT 0",
 	} {
@@ -251,4 +259,32 @@ UPDATE schema_version SET version=4 WHERE singleton=1;`); err != nil {
 		}
 	}
 	return databaseError(tx.Commit())
+}
+
+// Additive on SQLite4. SQLite has no ALTER TABLE ADD COLUMN IF NOT EXISTS.
+func ensureLocalTemplateProvenance(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `SELECT name FROM pragma_table_info('managed_templates')`)
+	if err != nil {
+		return databaseError(err)
+	}
+	exists := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return databaseError(err)
+		}
+		exists[name] = true
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return databaseError(err)
+	}
+	for _, name := range []string{"base_image", "preset", "dockerfile", "dockerfile_sha256"} {
+		if !exists[name] {
+			if _, err := tx.ExecContext(ctx, "ALTER TABLE managed_templates ADD COLUMN "+name+" TEXT"); err != nil {
+				return databaseError(err)
+			}
+		}
+	}
+	return nil
 }

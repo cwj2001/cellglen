@@ -212,7 +212,9 @@ func TestInitializePostgresBoundsStartupQueries(t *testing.T) {
 							}
 							time.Sleep(3 * time.Second) // Recovery must use the remaining budget.
 							return &migrationTestRow{values: []driver.Value{"schema-identity"}}, nil
-						case strings.HasSuffix(query, "LIMIT 0"):
+						case strings.Contains(query, "FROM pg_catalog.pg_attribute"):
+							return &migrationTestRow{values: []driver.Value{int64(4)}}, nil
+						case strings.HasSuffix(query, "LIMIT 0"), strings.Contains(query, legacyManagedTemplateSpecs):
 							return &migrationTestRow{}, nil
 						default:
 							return nil, errors.New("unexpected query: " + query)
@@ -457,6 +459,41 @@ func TestBeginMigrationTxPostgres(t *testing.T) {
 		if err := db.QueryRowContext(ctx, readMS).Scan(&got); err != nil || got != tc.originalMS {
 			t.Fatalf("committed session lock timeout = %dms, want %dms, error %v", got, tc.originalMS, err)
 		}
+	}
+}
+
+func TestPostgresTemplateProvenanceAlterRespectsLockTimeout(t *testing.T) {
+	s, cfg := privateStore(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if _, err := s.db.ExecContext(ctx, "ALTER TABLE managed_templates DROP COLUMN base_image"); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback()
+	if _, err := holder.ExecContext(ctx, "LOCK TABLE managed_templates IN ACCESS SHARE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	pgCfg, injected, err := ReadPostgresConfigForMigration(cfg.DSNFile, PostgresTLSStrict)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pgCfg.RuntimeParams["search_path"] = `"` + cfg.Schema + `"`
+	pgCfg.RuntimeParams["lock_timeout"] = "100ms"
+	db := stdlib.OpenDB(*pgCfg)
+	defer db.Close()
+	err = migrate(ctx, db, cfg.Schema, injected)
+	if err == nil || !strings.Contains(err.Error(), "SQLSTATE 55P03") || ctx.Err() != nil {
+		t.Fatalf("schema alteration should respect lock_timeout before the caller deadline: %v", err)
+	}
+	if err := holder.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(ctx, db, cfg.Schema, injected); err != nil {
+		t.Fatalf("startup after releasing the table lock: %v", err)
 	}
 }
 

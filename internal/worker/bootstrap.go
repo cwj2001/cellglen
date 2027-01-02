@@ -222,6 +222,10 @@ func (w *Worker) initializeFreshWithOptions(ctx context.Context, i core.Instance
 	if guestNet != nil {
 		payload["guestNetwork"] = guestNet
 	}
+	pidsMax := w.config.WorkloadPidsMax
+	if pidsMax > 0 {
+		payload["workloadPidsMax"] = pidsMax
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return initFreshResult{}, errors.New("cannot encode fresh initialization")
@@ -250,6 +254,9 @@ func (w *Worker) initializeFreshWithOptions(ctx context.Context, i core.Instance
 	}
 	if i.StorageMode != "none" && !hasEnvdCapability(response.Header, "X-Envd-Storage-Bootstrap", "transaction-v1") {
 		return initFreshResult{}, errors.New("fresh runtime lacks storage transaction capability")
+	}
+	if pidsMax > 0 && !hasEnvdCapability(response.Header, "X-Envd-Workload-Pids-Max", "applied-v1") {
+		return initFreshResult{}, errors.New("fresh runtime did not acknowledge the workload PID limit")
 	}
 	return initFreshResult{
 		envdVersion:         envdVersionHeader(response.Header),

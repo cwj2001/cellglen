@@ -318,7 +318,7 @@ spec:
      A remote controller has only workerProfile, not a local execution socket. */}}
 {{- define "cellglen.worker" -}}
 {{- with (default .workerProfile .worker) -}}
-{{- $w := pick . "firecracker" "kernel" "helper" "home" "cpuCount" "memoryMB" "diskSizeMB" "operationTimeoutSeconds" "baseStoreDir" "memBackend" -}}
+{{- $w := pick . "firecracker" "kernel" "helper" "home" "cpuCount" "memoryMB" "diskSizeMB" "operationTimeoutSeconds" "baseStoreDir" "memBackend" "workloadPidsMax" -}}
 {{- if kindIs "bool" .uffdHotset }}{{- $_ := set $w "uffdHotset" .uffdHotset -}}{{- end -}}
 {{- with $.vmmHelper }}{{- $_ := set $w "helperSocket" .socketPath -}}{{- end -}}
 {{- if .templates -}}
@@ -329,6 +329,30 @@ spec:
 {{- with .balloon }}{{- $_ := set $w "balloon" . -}}{{- end -}}
 {{- if and .sharedFS .sharedFS.enabled }}{{- $_ := set $w "sharedFS" .sharedFS -}}{{- end -}}
 {{- toJson $w -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Validate the effective limit and leave the automatic budget implicit. */}}
+{{- define "cellglen.normalizeWorkloadPidsMax" -}}
+{{- if kindIs "map" .worker -}}
+  {{- $extra := dict -}}
+  {{- if kindIs "map" .extraWorker }}{{- $extra = .extraWorker -}}{{- end -}}
+  {{/* Prefer an explicit override even if its value is zero or null. */}}
+  {{- with pluck "workloadPidsMax" $extra .worker -}}
+    {{- $raw := first . -}}
+    {{- $err := printf "%s: worker.workloadPidsMax must be an integer (0 or 32..1048576)" $.role -}}
+    {{- if not (or (typeIs "json.Number" $raw) (kindIs "float64" $raw) (kindIs "int64" $raw) (kindIs "int" $raw)) -}}
+      {{- fail $err -}}
+    {{- end -}}
+    {{- $limit := float64 $raw -}}
+    {{- if eq $limit 0.0 -}}
+      {{- $_ := unset $.worker "workloadPidsMax" -}}
+    {{- else if and (ge $limit 32.0) (le $limit 1048576.0) (eq $limit (floor $limit)) -}}
+      {{- $_ := set $.worker "workloadPidsMax" (int $limit) -}}
+    {{- else -}}
+      {{- fail $err -}}
+    {{- end -}}
+  {{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -633,6 +657,7 @@ lifecycle:
 {{- else if and $out.metricsApiKeySha256 $out.metricsTokenFile -}}
   {{- fail "configure only one of controller metricsApiKeySha256 or metricsTokenFile" -}}
 {{- end -}}
+{{- include "cellglen.normalizeWorkloadPidsMax" (dict "worker" $out.worker "extraWorker" $c.extraConfig.worker "role" "controller") -}}
 {{- include "cellglen.retiredWorker" (dict "object" $out.worker "path" "controller.extraConfig.worker" "strip" true) -}}
 {{- include "cellglen.retiredTemplateBuild" (dict "object" $out.templateBuild "path" "controller.extraConfig.templateBuild" "strip" true) -}}
 {{- include "cellglen.retiredBalloonReclaim" (dict "object" $out.balloonReclaim "path" "controller.extraConfig.balloonReclaim" "strip" true) -}}
@@ -801,6 +826,7 @@ lifecycle:
 {{- if $n.dynamicRulesKey.existingSecret }}{{- $_ := set $out "dynamicRulesKeyFile" "/run/cellglen-runtime/private/rules.key" -}}{{- end -}}
 {{- include "cellglen.validatePostgresPoolKeys" (dict "name" "nodeAgent" "extraConfig" $n.extraConfig) -}}
 {{- $out = mustMergeOverwrite $out (deepCopy $n.extraConfig) -}}
+{{- include "cellglen.normalizeWorkloadPidsMax" (dict "worker" $out.worker "extraWorker" $n.extraConfig.worker "role" "nodeAgent") -}}
 {{- include "cellglen.retiredWorker" (dict "object" $out.worker "path" "nodeAgent.extraConfig.worker" "strip" true) -}}
 {{- include "cellglen.retiredBalloonReclaim" (dict "object" $out.balloonReclaim "path" "nodeAgent.extraConfig.balloonReclaim" "strip" true) -}}
 {{- with $out.nodeResources -}}

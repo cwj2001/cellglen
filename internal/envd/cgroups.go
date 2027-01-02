@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -27,6 +28,9 @@ type cgroupKind string
 const (
 	cgroupUser cgroupKind = "user"
 	cgroupPTY  cgroupKind = "pty"
+
+	minWorkloadPIDs = 32
+	maxWorkloadPIDs = 1 << 20
 )
 
 type FreezeResult struct {
@@ -45,11 +49,19 @@ type FreezeResult struct {
 	WaitMs       int64  `json:"waitMs"`
 }
 
+type workloadPIDLimit struct {
+	path, value string
+}
+
 type cgroupManager struct {
-	root       string
-	protected  atomic.Bool
-	mu         sync.Mutex // TryLock enforces 503 on concurrent freeze/unfreeze
-	frozenDirs map[string]struct{}
+	root          string
+	kernelDir     string
+	readPIDLimit  func(string) ([]byte, error)
+	writePIDLimit func(string, string) error
+	protected     atomic.Bool
+	pidRollback   [2]workloadPIDLimit // guarded by Server.initLock until restored or committed
+	mu            sync.Mutex          // TryLock enforces 503 on concurrent freeze/unfreeze
+	frozenDirs    map[string]struct{}
 }
 
 func newCgroupManager(root string) *cgroupManager {
@@ -58,8 +70,11 @@ func newCgroupManager(root string) *cgroupManager {
 		clean = filepath.Clean(root)
 	}
 	return &cgroupManager{
-		root:       clean,
-		frozenDirs: make(map[string]struct{}),
+		root:          clean,
+		kernelDir:     "/proc/sys/kernel",
+		readPIDLimit:  os.ReadFile,
+		writePIDLimit: writeWorkloadControl,
+		frozenDirs:    make(map[string]struct{}),
 	}
 }
 
@@ -93,7 +108,7 @@ func (s *Server) ConfigureWorkloadCgroupProtection() error {
 	if unix.Statfs(c.root, &fs) != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC {
 		return nil
 	}
-	if err := c.configureWorkloadLimits("/proc/sys/kernel"); err != nil {
+	if err := c.configureWorkloadLimits(c.kernelDir); err != nil {
 		return err
 	}
 	c.protected.Store(true)
@@ -122,13 +137,7 @@ func (c *cgroupManager) configureWorkloadLimits(kernelDir string) error {
 	}
 	// Kernels without CONFIG_FAIR_GROUP_SCHED can enable cpu but omit cpu.weight.
 	set := func(kind cgroupKind, file string, value int) error {
-		f, err := os.OpenFile(filepath.Join(c.root, string(kind), file), os.O_WRONLY, 0)
-		if err == nil {
-			_, err = f.WriteString(strconv.Itoa(value))
-			if closeErr := f.Close(); err == nil {
-				err = closeErr
-			}
-		}
+		err := writeWorkloadControl(filepath.Join(c.root, string(kind), file), strconv.Itoa(value))
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) ||
 			errors.Is(err, unix.EROFS) || errors.Is(err, unix.EOPNOTSUPP) {
 			return nil
@@ -146,9 +155,9 @@ func (c *cgroupManager) configureWorkloadLimits(kernelDir string) error {
 		}
 	}
 	if pids {
-		if avail := c.workloadPIDBudget(kernelDir); avail >= 32 {
-			userMax := (avail * 2) / 3
-			pidsErr = errors.Join(set(cgroupUser, "pids.max", userMax), set(cgroupPTY, "pids.max", avail-userMax))
+		if avail, _ := c.workloadPIDBudget(kernelDir, false); avail >= minWorkloadPIDs {
+			userMax, ptyMax := splitWorkloadPIDBudget(avail)
+			pidsErr = errors.Join(set(cgroupUser, "pids.max", userMax), set(cgroupPTY, "pids.max", ptyMax))
 		}
 	}
 	if cpu {
@@ -157,49 +166,209 @@ func (c *cgroupManager) configureWorkloadLimits(kernelDir string) error {
 	return errors.Join(pidsErr, cpuErr)
 }
 
-func (c *cgroupManager) workloadPIDBudget(kernelDir string) int {
+// ValidateWorkloadPidsMax accepts the automatic budget or a bounded positive cap.
+func ValidateWorkloadPidsMax(limit int) error {
+	if limit != 0 && (limit < minWorkloadPIDs || limit > maxWorkloadPIDs) {
+		return errors.New("workloadPidsMax must be 0 or between 32 and 1048576")
+	}
+	return nil
+}
+
+// applyWorkloadPIDLimit stages an explicit cap in both protected workload
+// groups. The caller must restore the old limits on failure or commit on success.
+func (c *cgroupManager) applyWorkloadPIDLimit(requested int) error {
+	if !c.protected.Load() {
+		return errors.New("workload cgroup root is not protected")
+	}
+	available, err := os.ReadFile(filepath.Join(c.root, "cgroup.controllers"))
+	if err != nil {
+		return err
+	}
+	pidsAvailable := false
+	for name := range strings.FieldsSeq(string(available)) {
+		if name == "pids" {
+			pidsAvailable = true
+			break
+		}
+	}
+	if !pidsAvailable {
+		return errors.New("workload pids controller is unavailable")
+	}
+
+	avail, err := c.workloadPIDBudget(c.kernelDir, true)
+	if err != nil {
+		return err
+	}
+	avail = min(avail, requested)
+	if avail < minWorkloadPIDs {
+		return errors.New("available workload PID budget is below 32")
+	}
+	userMax, ptyMax := splitWorkloadPIDBudget(avail)
+	limits := [...]workloadPIDLimit{
+		{filepath.Join(c.root, string(cgroupUser), "pids.max"), strconv.Itoa(userMax)},
+		{filepath.Join(c.root, string(cgroupPTY), "pids.max"), strconv.Itoa(ptyMax)},
+	}
+	var previous [len(limits)]string
+	for i, limit := range limits {
+		raw, err := c.readPIDLimit(limit.path)
+		if err != nil {
+			return err
+		}
+		previous[i] = string(bytes.TrimSpace(raw))
+		if previous[i] != "max" {
+			if _, err := parsePIDCount(previous[i]); err != nil {
+				return fmt.Errorf("%s: invalid PID limit: %w", limit.path, err)
+			}
+		}
+	}
+	for i, limit := range limits {
+		// A positive acknowledgement requires a successful write even if the
+		// automatic budget happened to match. A failed write may be partial.
+		c.pidRollback[i] = workloadPIDLimit{limit.path, previous[i]}
+		if err := c.writePIDLimit(limit.path, limit.value); err != nil {
+			return err
+		}
+	}
+	for _, limit := range limits {
+		if err := c.verifyWorkloadPIDLimit(limit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *cgroupManager) verifyWorkloadPIDLimit(limit workloadPIDLimit) error {
+	raw, err := c.readPIDLimit(limit.path)
+	if err != nil {
+		return err
+	}
+	if string(bytes.TrimSpace(raw)) != limit.value {
+		return fmt.Errorf("%s: PID limit readback mismatch", limit.path)
+	}
+	return nil
+}
+
+func (c *cgroupManager) restoreWorkloadPIDLimits() error {
+	var restoreErr error
+	for i := len(c.pidRollback) - 1; i >= 0; i-- {
+		limit := c.pidRollback[i]
+		if limit.path == "" {
+			continue
+		}
+		err := c.writePIDLimit(limit.path, limit.value)
+		if verifyErr := c.verifyWorkloadPIDLimit(limit); verifyErr != nil {
+			restoreErr = errors.Join(restoreErr, err, verifyErr)
+			continue
+		}
+		// Even on a write error, the readback may prove the original is intact.
+		c.pidRollback[i] = workloadPIDLimit{}
+	}
+	return restoreErr
+}
+
+func (c *cgroupManager) commitWorkloadPIDLimits() {
+	clear(c.pidRollback[:])
+}
+
+func writeWorkloadControl(path, value string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(value)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+func splitWorkloadPIDBudget(avail int) (user, pty int) {
+	user = (avail * 2) / 3
+	return user, avail - user
+}
+
+func parsePIDCount(value string) (int, error) {
+	n, err := strconv.ParseUint(value, 10, 31)
+	return int(n), err
+}
+
+func (c *cgroupManager) workloadPIDBudget(kernelDir string, strict bool) (int, error) {
 	// The cgroup v2 root lacks pids.current. Count only its own live tasks.
 	threads, err := os.ReadFile(filepath.Join(c.root, "cgroup.threads"))
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	rootTasks := 0
 	for line := range bytes.Lines(threads) {
-		if len(bytes.TrimSpace(line)) != 0 {
-			rootTasks++
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
 		}
+		if strict {
+			if pid, err := parsePIDCount(string(line)); err != nil || pid == 0 {
+				return 0, errors.New("invalid thread ID in cgroup.threads")
+			}
+		}
+		rootTasks++
 	}
 	if rootTasks == 0 {
-		return 0
+		return 0, errors.New("no root tasks in cgroup.threads")
 	}
 
 	sysMax := 0
-	for _, name := range []string{"threads-max", "pid_max"} {
-		raw, err := os.ReadFile(filepath.Join(kernelDir, name))
-		if err != nil {
-			continue
-		}
-		n, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-		if err != nil {
-			continue
-		}
-		if name == "pid_max" {
-			// Linux restarts allocation at RESERVED_PIDS after PID wraparound.
-			const reservedPIDs = 300
-			if n <= reservedPIDs {
-				return 0
+	for _, ceiling := range []struct {
+		file          string
+		max, reserved int
+	}{
+		{"threads-max", 0x3fffffff, 0}, // FUTEX_TID_MASK bounds the number of threads.
+		{"pid_max", 1 << 22, 300},      // PID_MAX_LIMIT; wraparound starts at RESERVED_PIDS.
+	} {
+		path := filepath.Join(kernelDir, ceiling.file)
+		raw, err := os.ReadFile(path)
+		var n int
+		if err == nil {
+			value := string(bytes.TrimSpace(raw))
+			if strict {
+				n, err = parsePIDCount(value)
+			} else {
+				n, err = strconv.Atoi(value)
 			}
-			n -= reservedPIDs
 		}
+		if err != nil {
+			if strict {
+				return 0, fmt.Errorf("read %s: %w", path, err)
+			}
+			continue
+		}
+		if (ceiling.reserved > 0 && n <= ceiling.reserved) || (strict && (n <= 0 || n > ceiling.max)) {
+			return 0, fmt.Errorf("%s: invalid PID ceiling", path)
+		}
+		n -= ceiling.reserved
 		if n > 0 && (sysMax == 0 || n < sysMax) {
 			sysMax = n
 		}
 	}
-	if sysMax == 0 {
+	if strict {
+		// The parent of the workload groups only has pids.max when it's
+		// itself subject to the controller (not at the cgroup v2 root).
+		path := filepath.Join(c.root, "pids.max")
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			if value := string(bytes.TrimSpace(raw)); value != "max" {
+				n, err := parsePIDCount(value)
+				if err != nil {
+					return 0, fmt.Errorf("%s: invalid PID ceiling: %w", path, err)
+				}
+				sysMax = min(sysMax, n)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return 0, err
+		}
+	} else if sysMax == 0 {
 		sysMax = 4096
 	}
 	reserve := min(256, max(64, sysMax/4))
-	return sysMax - reserve - rootTasks
+	return sysMax - reserve - rootTasks, nil
 }
 
 // Only unprotected hosts may start without atomic CLONE_INTO_CGROUP placement.

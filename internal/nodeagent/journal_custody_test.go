@@ -178,6 +178,34 @@ func TestJournalDayTwoHostPortsStayPinned(t *testing.T) {
 	lookupCreateResult(t, h.agent, q, true, "accepted", "ready")
 }
 
+func TestJournalWorkloadPidsMaxCustody(t *testing.T) {
+	c := Config{StateDir: filepath.Join(t.TempDir(), "journal"), Worker: worker.Config{WorkloadPidsMax: 32}}
+	j, err := openJournal(c, "pool")
+	mustOK(t, err)
+	inc := j.incarnation
+	var compatibleWire string
+	mustOK(t, j.db.QueryRow("SELECT config FROM identity WHERE id=1").Scan(&compatibleWire))
+	if strings.Contains(compatibleWire, `"workloadPidsMax"`) {
+		t.Error("the journal emitted a field unknown to the v0.9.8 strict custody decoder")
+	}
+
+	// Even a declaration containing the tuning field cannot pin the limit.
+	_, err = j.db.Exec(`UPDATE identity SET config=json_set(config,'$.Worker.workloadPidsMax',32) WHERE id=1`)
+	mustOK(t, err)
+	mustOK(t, j.close())
+	for _, limit := range []int{64, 0} {
+		c.Worker.WorkloadPidsMax = limit
+		j, err := openJournal(c, "pool")
+		mustOK(t, err)
+		var wire string
+		mustOK(t, j.db.QueryRow("SELECT config FROM identity WHERE id=1").Scan(&wire))
+		if j.incarnation != inc || wire != compatibleWire {
+			t.Errorf("changing workloadPidsMax to %d changed ownership or downgrade-compatible custody", limit)
+		}
+		mustOK(t, j.close())
+	}
+}
+
 func TestJournalImmutableProfileAndLegacyConfig(t *testing.T) {
 	c := Config{StateDir: filepath.Join(t.TempDir(), "journal"), ID: "node", ClusterID: "cluster", TemplateID: "base", ControllerIdentity: "ctrl", PortMin: 2000, PortMax: 2001,
 		Worker: worker.Config{Home: "/home/node", Kernel: "/kernel", Firecracker: "/fc", Helper: "/helper", BaseStoreDir: "/base", TemplateDir: "/tpl", CPUCount: 1, MemoryMB: 256, DiskSizeMB: 128, OperationTimeoutSeconds: 5}}

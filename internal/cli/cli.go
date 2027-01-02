@@ -311,7 +311,7 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 		return runCluster(ctx, a[1:], mode, out, diag)
 	}
 	if a[0] == "template" {
-		if len(a) >= 2 && (a[1] == "build" || a[1] == "delete" || a[1] == "pull") {
+		if len(a) >= 2 && (a[1] == "build" || a[1] == "delete" || a[1] == "pull" || a[1] == "inspect") {
 			if a[1] == "build" && !templateBuildIsRemote(a[2:]) {
 				return runTemplateBuild(ctx, a[2:], mode, out, diag)
 			}
@@ -319,10 +319,14 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 			if a[1] == "delete" {
 				return runTemplateDelete(ctx, a[2:], getProfile, mode, out, diag)
 			}
-			if a[1] == "pull" {
+			switch a[1] {
+			case "pull":
 				return runTemplatePull(ctx, a[2:], getProfile, mode, out, diag)
+			case "inspect":
+				return runTemplateInspect(ctx, a[2:], getProfile, mode, out, diag)
+			default:
+				return runRemoteTemplateBuild(ctx, a[2:], getProfile, mode, out, diag)
 			}
-			return runRemoteTemplateBuild(ctx, a[2:], getProfile, mode, out, diag)
 		}
 		if len(a) >= 2 && a[1] == "list" {
 			if len(a) != 2 {

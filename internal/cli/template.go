@@ -23,6 +23,7 @@ Manage and inspect Firecracker templates.
 
 Subcommands:
   template list
+  template inspect ID [--show-dockerfile]
   template pull IMAGE [--as NAME] [--vcpus N] [--memory N] [--disk-size-mib N] [--no-wait]
   template build --out ABS_DIR [OPTIONS]
   template build --remote [--id ID] [--preset NAME | --image IMAGE] [OPTIONS]

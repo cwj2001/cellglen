@@ -464,6 +464,9 @@ func TestOnlineTemplateStalledMetadataAllowsStaticRequests(t *testing.T) {
 	f.app.templateMetadata = stalledTemplateReader{}
 	f.public.Timeout = time.Second
 	f.request(f.public, "GET", "/v2/templates", "", nil, 200)
+	if got := f.request(f.public, "GET", "/v3/templates/base", "", nil, 200); got["managed"] != false || got["readyNodes"] != float64(1) {
+		t.Fatalf("missing static detail during metadata outage: %v", got)
+	}
 	f.request(f.public, "POST", "/v2/sandboxes", `{"templateID":"base"}`, nil, 201)
 }
 
@@ -689,6 +692,8 @@ func TestOnlineTemplateMetadataUnavailableFailsClosed(t *testing.T) {
 		replica.request(replica.public, "GET", "/v1/templates", "", nil, 200)
 		requireOnlyStaticTemplate(t, replica)
 		replica.request(replica.public, "GET", "/templates/aliases/base", "", nil, 200)
+		replica.request(replica.public, "GET", "/v3/templates/base", "", nil, 200)
+		replica.request(replica.public, "GET", "/v3/templates/runtime", "", nil, 503)
 		replica.request(replica.public, "POST", "/sandboxes", `{"templateID":"base"}`, nil, 201)
 		for _, name := range []string{"runtime", "py"} {
 			replica.request(replica.public, "POST", "/sandboxes", `{"templateID":"`+name+`"}`, nil, 503)

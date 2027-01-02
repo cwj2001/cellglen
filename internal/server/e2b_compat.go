@@ -690,7 +690,7 @@ func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
 		if entry.degradedOnly && !v3 {
 			continue
 		}
-		buildID := entry.ManifestSHA256
+		buildID := entry.staticBuildID()
 		names := aliases[entry.TemplateID]
 		if len(names) == 0 {
 			names = []string{entry.TemplateID}
@@ -698,14 +698,11 @@ func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
 			sort.Strings(names)
 		}
 		created, updated := now, now
-		var tags []string
-		if build, ok := builds[entry.TemplateID]; ok && build.ManifestSHA256 == entry.ManifestSHA256 {
+		build := builds[entry.TemplateID]
+		managed := entry.matchesBuild(build)
+		if managed {
 			buildID = build.BuildID
 			created, updated = build.CreatedAt, build.UpdatedAt
-			tags = build.Spec.Tags
-		}
-		if buildID == "" {
-			buildID = entry.TemplateID
 		}
 		row := map[string]any{
 			"templateID":    entry.TemplateID,
@@ -726,8 +723,14 @@ func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
 			"buildStatus":   "uploaded",
 			"envdVersion":   "0.10.0+cellglen.native1",
 		}
-		if v3 && len(tags) > 0 {
-			row["tags"] = tags
+		if v3 {
+			row["managed"] = managed
+			if managed {
+				addTemplateSummary(row, build.Spec)
+				if len(build.Spec.Tags) > 0 {
+					row["tags"] = build.Spec.Tags
+				}
+			}
 		}
 		if v3 && entry.LoadError != "" {
 			row["loadError"] = entry.LoadError

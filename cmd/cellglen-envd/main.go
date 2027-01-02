@@ -25,13 +25,14 @@ import (
 var version = envd.DefaultVersion
 
 type cliOptions struct {
-	port        int
-	vsockPort   uint
-	vsockOnly   bool
-	isNotFC     bool
-	cgroupRoot  string
-	showVersion bool
-	debug       bool
+	port            int
+	vsockPort       uint
+	vsockOnly       bool
+	isNotFC         bool
+	cgroupRoot      string
+	workloadPidsMax int
+	showVersion     bool
+	debug           bool
 }
 
 func parseArgs(args []string) (cliOptions, error) {
@@ -50,6 +51,7 @@ func parseArgs(args []string) (cliOptions, error) {
 	fs.BoolVar(&opts.vsockOnly, "vsock-only", false, "Listen only on AF_VSOCK, without TCP")
 	fs.BoolVar(&opts.isNotFC, "isnotfc", false, "Run in standalone/native mode without cloud MMDS")
 	fs.StringVar(&opts.cgroupRoot, "cgroup-root", "/sys/fs/cgroup", "Cgroup v2 mount root")
+	fs.IntVar(&opts.workloadPidsMax, "workload-pids-max", 0, "Cap guest workload PIDs (0 uses the automatic budget)")
 	fs.BoolVar(&opts.showVersion, "version", false, "Print version and exit")
 	fs.BoolVar(&opts.debug, "debug", false, "Enable debug logging")
 	if err := fs.Parse(args); err != nil {
@@ -63,6 +65,9 @@ func parseArgs(args []string) (cliOptions, error) {
 	}
 	if opts.vsockOnly && opts.vsockPort == 0 {
 		return opts, errors.New("-vsock-only requires -vsock-port")
+	}
+	if err := envd.ValidateWorkloadPidsMax(opts.workloadPidsMax); err != nil {
+		return opts, fmt.Errorf("-workload-pids-max: %w", err)
 	}
 	return opts, nil
 }
@@ -86,6 +91,7 @@ func run(ctx context.Context, argv []string, stdout, stderr io.Writer) error {
 		VsockOnly:       opts.vsockOnly,
 		IsNotFC:         opts.isNotFC,
 		CgroupRoot:      opts.cgroupRoot,
+		WorkloadPidsMax: opts.workloadPidsMax,
 		Debug:           opts.debug,
 		NetworkIPRunner: guestinit.RunGuestIP,
 	}

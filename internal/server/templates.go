@@ -7,6 +7,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 )
 
 type templateCatalogEntry struct {
@@ -19,8 +20,17 @@ type templateCatalogEntry struct {
 	ReadyNodes       int    `json:"readyNodes"`
 	LoadError        string `json:"loadError,omitempty"`
 	UnavailableNodes int    `json:"unavailableNodes,omitempty"`
+	BaseImage        string `json:"baseImage,omitempty"`
+	Preset           string `json:"preset,omitempty"`
+	HasDockerfile    bool   `json:"hasDockerfile"`
+	DockerfileSHA256 string `json:"dockerfileSHA256,omitempty"`
+	HasBuildArgs     bool   `json:"hasBuildArgs"`
 	managed          bool
 	degradedOnly     bool
+}
+
+func (e templateCatalogEntry) matchesBuild(rec *templatebuild.BuildRecord) bool {
+	return rec != nil && rec.Spec.TemplateID == e.TemplateID && rec.ManifestSHA256 != "" && rec.ManifestSHA256 == e.ManifestSHA256
 }
 
 type templateCatalogResponse struct {
@@ -126,10 +136,19 @@ func (s *sandboxGateway) templates(w http.ResponseWriter, r *http.Request) {
 		reject(w, 400, "template catalog takes no query parameters")
 		return
 	}
-	catalog, _, err := s.visibleTemplates(r.Context(), false)
+	catalog, builds, err := s.visibleTemplates(r.Context(), false)
 	if err != nil && len(catalog.Templates) == 0 {
 		templateBuildError(w, err)
 		return
+	}
+	for i := range catalog.Templates {
+		entry := &catalog.Templates[i]
+		if rec := builds[entry.TemplateID]; entry.matchesBuild(rec) {
+			spec := rec.Spec
+			entry.BaseImage, entry.Preset = spec.BaseImage, spec.Preset
+			entry.HasDockerfile, entry.DockerfileSHA256 = spec.HasDockerfile, spec.DockerfileSHA256
+			entry.HasBuildArgs = spec.HasBuildArgs
+		}
 	}
 	writeJSON(w, http.StatusOK, catalog)
 }

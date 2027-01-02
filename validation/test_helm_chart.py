@@ -292,6 +292,80 @@ class HelmChartValidationTests(HelmChartTestCase):
                 with self.assertRaises(jsonschema.ValidationError):
                     validator.validate(candidate)
 
+    def test_workload_pids_max_schema(self) -> None:
+        validator = jsonschema.Draft7Validator(self.values_schema)
+        paths = (
+            ("nodeAgent", "worker"),
+            ("nodeAgent", "extraConfig", "worker"),
+            ("controller", "workerProfile"),
+            ("controller", "extraConfig", "worker"),
+        )
+
+        def values(path: tuple[str, ...], limit: object) -> dict:
+            override = {"workloadPidsMax": limit}
+            for key in reversed(path):
+                override = {key: override}
+            return deep_merge(self.default_values, override)
+
+        for path in paths:
+            for limit in (0, 32, 1048576):
+                with self.subTest(path=path, limit=limit):
+                    validator.validate(values(path, limit))
+            for limit in (-1, *range(1, 32), 1048577, 32.5, "32", "invalid", False, None):
+                with self.subTest(path=path, limit=limit):
+                    with self.assertRaises(jsonschema.ValidationError) as err:
+                        validator.validate(values(path, limit))
+                    self.assertEqual(tuple(err.exception.absolute_path), (*path, "workloadPidsMax"))
+
+    def _workload_pids_max_topologies(self) -> tuple[tuple[str, str, str, dict], ...]:
+        local = {"controller": {"postgres": {"enabled": False}, "nodes": [], "replicas": 1},
+                 "nodeAgent": {"enabled": False}}
+        return (
+            ("nodeAgent", "nodeAgent", "worker", {}),
+            ("controller", "controller", "workerProfile", {}),
+            ("controller", "nodeAgent", "worker", local),
+        )
+
+    def test_workload_pids_max_render(self) -> None:
+        key = "workloadPidsMax"
+        for role, base_role, base_worker, topology in self._workload_pids_max_topologies():
+            suffix, config = (("-controller-config", "controller.json") if role == "controller"
+                              else ("-node-agent-config", "node.json"))
+            for base, extra, expected in ((0, None, 0), (32, None, 32), (1048576, 0, 0), (0, 1048576, 1048576)):
+                with self.subTest(role=role, base_role=base_role, base=base, extra=extra):
+                    values = deep_merge(topology, {base_role: {base_worker: {key: base}}})
+                    if extra is not None:
+                        values.setdefault(role, {})["extraConfig"] = {"worker": {key: extra}}
+                    worker = self.extract_configmap_json(self.render_chart(values), suffix, config)["worker"]
+                    if expected == 0:
+                        self.assertNotIn(key, worker)
+                    else:
+                        self.assertIs(type(worker[key]), int)
+                        self.assertEqual(worker[key], expected)
+
+    def test_workload_pids_max_template_rejects_invalid_effective_limits(self) -> None:
+        key = "workloadPidsMax"
+        # Bypass JSON Schema so failures must come from the template, even on older Helm 3.
+        with tempfile.TemporaryDirectory(prefix="cellglen-helm-pids-") as d:
+            chart = Path(d) / "cellglen"
+            shutil.copytree(CHART_DIR, chart, ignore=shutil.ignore_patterns("tests", "values.schema.json"))
+            for role, base_role, base_worker, topology in self._workload_pids_max_topologies():
+                message = f"{role}: worker.{key} must be an integer (0 or 32..1048576)"
+                direct = deep_merge(topology, {base_role: {base_worker: {key: 1}}})
+                with self.subTest(role=role, base_role=base_role, source="base"):
+                    proc = self.helm_template(direct, chart_dir=chart)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(message, proc.stderr)
+
+                base = deep_merge(topology, {base_role: {base_worker: {key: 32}}})
+                for limit in (-1, 1, 31, 1048577, 32.5, "32", "invalid", False, None):
+                    with self.subTest(role=role, base_role=base_role, extra=limit):
+                        extra = {"worker": {key: limit}}
+                        values = deep_merge(base, {role: {"extraConfig": extra}})
+                        proc = self.helm_template(values, chart_dir=chart)
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertIn(message, proc.stderr)
+
     def test_standby_pool_schema(self) -> None:
         validator = jsonschema.Draft7Validator(self.values_schema)
         managed = "tpl-" + "a" * 64
@@ -463,6 +537,7 @@ class HelmChartValidationTests(HelmChartTestCase):
         self.assertEqual(na_env["CELLGLEN_VMM_HELPER_SOCKET"], "/run/cellglen/vmm-helper.sock")
         self.assertEqual(node["worker"]["helperSocket"], na_env["CELLGLEN_VMM_HELPER_SOCKET"])
         self.assertNotIn("uffdHotset", node["worker"])
+        self.assertNotIn("workloadPidsMax", node["worker"])
         self.assertNotIn("CELLGLEN_VMM_HELPER_NFT_BACKEND", na_env)
         self.assertNotIn("CELLGLEN_FC_MEM_BACKEND", na_env)
         vols = {v["name"]: v for v in na_pod["volumes"]}
