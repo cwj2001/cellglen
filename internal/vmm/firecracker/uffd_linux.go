@@ -602,8 +602,9 @@ type uffdCounters struct {
 type UFFDOptions struct {
 	// KeepPollerWarm reuses an idle shard's descriptors while another
 	// opted-in handler is registered. The last one closes all idle shards.
-	KeepPollerWarm  bool
-	PrefillMaxBytes int64 // Zero disables; negative selects UFFDDefaultPrefillMaxBytes.
+	KeepPollerWarm   bool
+	PrefillMaxBytes  int64 // Zero disables; negative selects UFFDDefaultPrefillMaxBytes.
+	DefaultCopyBytes int   // Backing-specific COPY window; does not limit ZEROPAGE.
 }
 
 type UFFDHandler struct {
@@ -828,6 +829,7 @@ type uffdPoller struct {
 	remoteQueue        []*uffdSession
 	completed          map[*uffdSession]error
 	prefilling         map[*uffdSession]struct{} // poller only
+	sealPending        bool                      // protected by mu; consumed on eventfd wake
 }
 
 func uffdActivePollerShards() int {
@@ -985,6 +987,9 @@ func StartUFFDHandler(sockPath string, backing UFFDBacking, options UFFDOptions,
 	}
 	h := &UFFDHandler{path: sockPath, prefetch: uffdDefaultPrefetch, timeout: 15 * time.Second, ops: linuxUFFDOps{},
 		ready: make(chan struct{}), done: make(chan struct{}), pidFD: -1}
+	if options.DefaultCopyBytes > 0 {
+		h.prefetch = min(max(os.Getpagesize(), options.DefaultCopyBytes), uffdMaxZeroBatch)
+	}
 	for _, opt := range opts {
 		opt(h)
 	}
@@ -1302,7 +1307,18 @@ func (p *uffdPoller) run() {
 					p.retries[l] = struct{}{}
 					delete(p.completed, l)
 				}
+				seal := p.sealPending
+				p.sealPending = false
 				p.mu.Unlock()
+				// Cancellation is control work, not speculation. Drain all
+				// sealed sessions even during retries or node-wide demand.
+				if seal {
+					for l := range p.prefilling {
+						if l.prefill.sealed.Load() {
+							l.stopPrefill()
+						}
+					}
+				}
 				continue
 			}
 			p.mu.Lock()

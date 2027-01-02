@@ -110,6 +110,68 @@ func TestUFFDReadyPrefillHandoff(t *testing.T) {
 	}
 }
 
+func TestUFFDPrefillLaterPageExists(t *testing.T) {
+	page := int64(os.Getpagesize())
+	for _, confirmed := range []int64{0, 1} {
+		// The last page already exists. A multi-page EEXIST cannot tell
+		// us that the first page after the confirmed prefix is present.
+		p := &uffdPoller{prefilling: make(map[*uffdSession]struct{})}
+		regions, err := uffdRegions([]UFFDMemoryMapping{{BaseHostVirtAddr: uffdTestAddr, Size: uint64(4 * page)}}, 4*page)
+		uffdMust(t, err)
+		ops := &uffdRecorder{checkedFD: true, results: []uffdResult{{confirmed * page, unix.EEXIST}}}
+		h := &UFFDHandler{poller: p, regions: regions, ops: ops, prefetch: int(page)}
+		b := &HotSetUFFDBacking{SparseFileUFFDBacking: uffdOpen(t, uffdFile(t, 4, map[int]byte{0: 1, 1: 2, 2: 3, 3: 4})), Hot: new(TemplateHotSet)}
+		defer b.Close()
+		l := &uffdSession{UFFDHandler: h, backing: b, options: UFFDOptions{PrefillMaxBytes: -1}}
+		slab := l.buffer(4 * page)
+		for i := range slab {
+			slab[i] = 0x57
+		}
+		b.Hot.PublishProfile(map[uint64][]byte{0: slab}, slab, []UFFDHotSpan{{Length: 4 * page}})
+		l.startPrefill()
+		_, err = l.prefillTurn()
+		uffdMust(t, err)
+		if regions[0].loaded[0] != (1<<confirmed)-1 || h.Stats().PrefillPages != uint64(confirmed) || len(ops.calls) != 1 {
+			t.Fatalf("invented progress after %d pages: bitmap=%b stats=%+v", confirmed, regions[0].loaded[0], h.Stats())
+		}
+		// Demand for the missing page must still COPY, not WAKE.
+		addr := uffdTestAddr + uint64(confirmed*page)
+		uffdMust(t, l.fault(addr, false))
+		if len(ops.calls) != 2 || ops.calls[1].kind != "copy" || ops.calls[1].addr != addr || ops.calls[1].length != uint64(page) {
+			t.Fatal("demand skipped a missing page after speculative conflict")
+		}
+	}
+}
+
+func TestUFFDSealPrefillDuringSiblingRetry(t *testing.T) {
+	page := uint64(os.Getpagesize())
+	mem := uffdFile(t, 1, nil)
+	ops := &uffdRetryOps{started: make(chan struct{})}
+	busy := uffdStartTest(t, filepath.Join(t.TempDir(), "busy.sock"), uffdOpen(t, mem), withUFFDOps(ops))
+	peer := uffdAttach(t, busy, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: page})
+	defer unix.Close(peer)
+	uffdSendEvents(t, peer, uffdFault(0))
+	uffdWait(t, ops.started)
+
+	uffdNextID.Add(uint64(len(uffdPollerPool) - 1))
+	b := &uffdReadyTestBacking{UFFDBacking: uffdOpen(t, mem), queue: make(chan *UFFDReadyChunk), cancelled: make(chan struct{})}
+	h, err := StartUFFDHandler(filepath.Join(t.TempDir(), "sealed.sock"), b, UFFDOptions{PrefillMaxBytes: -1})
+	uffdMust(t, err)
+	defer h.Close()
+	if h.poller != busy.poller {
+		t.Fatal("different shards")
+	}
+	sibling := uffdAttach(t, h, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: page})
+	defer unix.Close(sibling)
+	AcquireUFFDDemand()
+	defer ReleaseUFFDDemand()
+	h.SealPrefill()
+	uffdWait(t, b.cancelled)
+	if h.Stats().PrefillIoctls != 0 || busy.Stats().ZeroIoctls == 0 {
+		t.Fatal("seal depended on speculative service")
+	}
+}
+
 func TestUFFDHotProfileOverflowKeepsReactiveReads(t *testing.T) {
 	const page = 4096
 	slab := bytes.Repeat([]byte{0x51}, UFFDHotChunkSize)

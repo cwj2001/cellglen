@@ -301,6 +301,9 @@ func (b *fcChunkPager) readAt(dst []byte, offset int64, inline bool) (ok bool, e
 	if offset < 0 || int64(len(dst)) > b.Size()-offset {
 		return true, io.ErrUnexpectedEOF
 	}
+	if inline && len(dst) > 4*fcDiffChunkSize {
+		return false, nil // leave huge-page scratch and assembly to a worker
+	}
 	start := b.beginDemand()
 	defer b.endDemand()
 	if !inline {
@@ -401,6 +404,15 @@ func (b *fcChunkPager) readChunk(ref fcChunkRef, dst []byte, off int64, inline, 
 	if e.kind == fcChunkKindRaw {
 		if inline {
 			return false, nil
+		}
+		if prefetch {
+			// The ready slot is private until publication. The index
+			// requires compLen == rawLen for raw entries.
+			if _, err := layer.file.ReadAt(dst, e.fileOffset); err != nil {
+				return true, err
+			}
+			b.stats.compressedBytes.Add(uint64(e.compLen))
+			return true, e.verifyCRC(dst)
 		}
 		buf, err := b.loadChunk(layer.file, e)
 		if err != nil {
@@ -769,8 +781,8 @@ func (base *fcVerifiedBase) pinMemAt(cache *fcTemplateHotCache, now time.Time) (
 	return b, nil
 }
 
-// Keep the writer pinned while comparing identities so a replacement
-// cannot inherit the verified digest. Only the read-only fd escapes.
+// Keep the writer pinned until the read-only pager descriptor is proven
+// to refer to the same clone. Permissions are not a digest witness.
 func fcCloneParent(ctx context.Context, base *fcVerifiedBase, src *fcImage, out *os.File, p fcHibernationPayload) (*os.File, error) {
 	if err := checkpointstore.CloneFileCoW(ctx, src.File, out, p.CompressedBytes); err != nil {
 		return nil, err
@@ -791,7 +803,6 @@ func fcCloneParent(ctx context.Context, base *fcVerifiedBase, src *fcImage, out 
 	if !ok || !valid || stamp != original || stamp.mode&0777 != 0400 || stamp.size != p.CompressedBytes {
 		return nil, errors.Join(errors.New("Firecracker parent changed during pin"), parent.Close())
 	}
-	fcSealedCaptureCache.store(stamp, false, p.CompressedSHA256)
 	if p.CompressedBytes <= 256<<20 {
 		_ = unix.Fadvise(int(parent.Fd()), 0, 0, unix.FADV_WILLNEED)
 	}
@@ -1186,13 +1197,11 @@ func (f *Firecracker) listenUFFD(nativeID, resourceSID string, backing firecrack
 	}
 	path := filepath.Join(dir, firecracker.UFFDSocketName)
 	options.KeepPollerWarm = true
-	opts := m.uffdOpts
 	switch backing.(type) {
 	case *ChunkIndexedUFFDBacking, *LayeredChunkUFFDBacking:
-		// Explicit operator options run last.
-		opts = append([]firecracker.UFFDOption{firecracker.WithUFFDPrefetchBytes(256 << 10)}, opts...)
+		options.DefaultCopyBytes = 4 * fcDiffChunkSize
 	}
-	h, err := firecracker.StartUFFDHandler(path, backing, options, opts...)
+	h, err := firecracker.StartUFFDHandler(path, backing, options, m.uffdOpts...)
 	if err != nil {
 		return nil, "", err
 	}

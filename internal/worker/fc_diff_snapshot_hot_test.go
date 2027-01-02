@@ -256,7 +256,6 @@ func TestFCIndexedParentIntegrityBeforeCache(t *testing.T) {
 			case "CRC32C mismatch":
 				bad := bytes.Clone(wire)
 				bad[fcChunkHeaderSize] ^= 1
-				fcMust(t, os.Chmod(path, 0600))
 				fcMust(t, os.WriteFile(path, bad, 0600))
 				meta.CompressedSHA256 = digestBytes(bad)
 			}

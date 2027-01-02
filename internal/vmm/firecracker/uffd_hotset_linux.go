@@ -272,6 +272,7 @@ func (h *UFFDHandler) SealPrefill() {
 	p.mu.Lock()
 	if l := p.sessions[h.id]; l != nil && l.options.PrefillMaxBytes != 0 {
 		if !l.prefill.sealed.Swap(true) {
+			p.sealPending = true
 			p.signal()
 		}
 	}
@@ -441,7 +442,13 @@ func (l *uffdSession) prefillTurn() (yield bool, err error) {
 	switch err {
 	case unix.EEXIST:
 		l.stats.eexistCount.Add(1)
-		if count < int64(len(data)) {
+		if int64(len(data)) > page {
+			// Any later page could have caused the conflict. Keep only
+			// confirmed progress and let demand resolve the suffix.
+			s.spanDone = span.Length
+			return true, nil
+		}
+		if count < page {
 			r.loaded[idx/64] |= 1 << (idx % 64)
 			s.spanDone += page
 			return true, l.wake(addr, r.pageSize)

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -63,7 +64,7 @@ func TestFCChunkEntropyProbe(t *testing.T) {
 	}
 }
 
-func TestFCSealedCaptureAndParent(t *testing.T) {
+func TestFCCaptureAndParentDigestSettlement(t *testing.T) {
 	f, d, i := fcCycleFixture(t)
 	f.SharedChunkCache = NewSharedChunkCache(1 << 20)
 	d.setPage(2, 0x47)
@@ -75,18 +76,31 @@ func TestFCSealedCaptureAndParent(t *testing.T) {
 		t.Helper()
 		stamp, err := templateFileStamp(path)
 		fcMust(t, err)
-		if got, ok := fcSealedCaptureCache.load(stamp, false); !ok || got != p.CompressedSHA256 || stamp.mode&0777 != 0400 {
-			t.Fatalf("no sealed witness for %s", p.File)
-		}
 		fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
 		fcMust(t, err)
 		defer unix.Close(fd)
 		_, err = unix.InotifyAddWatch(fd, path, unix.IN_ACCESS)
 		fcMust(t, err)
-		fcMust(t, fcVerifyFileSHA256(t.Context(), path, p.CompressedBytes, p.CompressedSHA256))
 		var events [4096]byte
+		// The virtual clock predates these real files. Even a read-only
+		// parent or a previously remembered digest must be read again.
+		synctest.Test(t, func(t *testing.T) {
+			if fcStampSettled(stamp, time.Now()) {
+				t.Fatal("expected an unsettled file")
+			}
+			fcMust(t, fcVerifyFileSHA256(t.Context(), path, p.CompressedBytes, p.CompressedSHA256))
+			if n, err := unix.Read(fd, events[:]); err != nil || n == 0 {
+				t.Fatalf("unsettled digest bypassed verification for %s: %v", path, err)
+			}
+		})
+		fcMust(t, settleTemplateStamps(t.Context(), fcTemplateArtifactStamps{stamp}))
+		fcMust(t, fcVerifyFileSHA256(t.Context(), path, p.CompressedBytes, p.CompressedSHA256))
+		if _, err := unix.Read(fd, events[:]); err != nil && !errors.Is(err, unix.EAGAIN) {
+			t.Fatal(err)
+		}
+		fcMust(t, fcVerifyFileSHA256(t.Context(), path, p.CompressedBytes, p.CompressedSHA256))
 		if _, err := unix.Read(fd, events[:]); !errors.Is(err, unix.EAGAIN) {
-			t.Fatalf("verified capture reread %s: %v", p.File, err)
+			t.Fatalf("settled digest not reused for %s: %v", path, err)
 		}
 	}
 	for _, p := range []fcHibernationPayload{m.MemPayload, m.RootfsPayload, m.StatePayload} {
@@ -131,7 +145,7 @@ func TestFCSealedCaptureAndParent(t *testing.T) {
 	}
 }
 
-func TestFCSealedCaptureRejectsMutation(t *testing.T) {
+func TestFCCaptureRejectsMutation(t *testing.T) {
 	_, path, p, _ := fcTestChunkWire(t)
 	in, err := openFCImage(path, os.O_RDONLY, p.CompressedBytes)
 	fcMust(t, err)
@@ -140,7 +154,6 @@ func TestFCSealedCaptureRejectsMutation(t *testing.T) {
 	if in.verifyCachedSHA256(t.Context(), p.CompressedBytes, p.CompressedSHA256) == nil {
 		t.Fatal("accepted changed link count on pinned inode")
 	}
-	fcMust(t, os.Chmod(path, 0600))
 	fcPut(t, path, fcChunkHeaderSize, []byte{fcBytes(t, path)[fcChunkHeaderSize] ^ 1})
 	verify := func() error { return fcVerifyFileSHA256(t.Context(), path, p.CompressedBytes, p.CompressedSHA256) }
 	if verify() == nil {
@@ -155,6 +168,39 @@ func TestFCSealedCaptureRejectsMutation(t *testing.T) {
 	fcMust(t, os.Chtimes(path, changed, changed))
 	if verify() == nil {
 		t.Fatal("re-sealing changed bytes bypassed verification")
+	}
+}
+
+func TestFCCarryRejectsCorruptFrameOnDecodedHit(t *testing.T) {
+	base, path, p, want := fcTestChunkWire(t)
+	cache := NewSharedChunkCache(fcChunkTestSize)
+	b := fcOpenTestChunks(t, base, path, p, fcChunkTestSize, withSharedChunkCache(cache), withChunkPrefetchBudget(0))
+	layer := &b.layers[0]
+	e := layer.entries[1]
+	buf := make([]byte, e.rawLen)
+	fcMust(t, b.ReadAt(buf, e.guestOffset))
+	if e.kind != fcChunkKindZstd || !bytes.Equal(buf, want[e.guestOffset:e.end()]) {
+		t.Fatal("expected a valid decoded zstd chunk")
+	}
+	// Simulate damage after parent admission but before the packed read.
+	fcPut(t, path, e.fileOffset, []byte{0})
+	warm := fcChunkWarmup{cache: cache, remaining: fcChunkTestSize}
+	produce := func(submit fcSubmitChunk) error {
+		return warm.carry(layer, 1, true, func(job fcChunkJob) error {
+			if !bytes.Equal(job.cached, buf) {
+				t.Error("carry did not hit the decoded cache")
+			}
+			return submit(job)
+		})
+	}
+	written := false
+	err := fcProcessChunks(t.Context(), produce, fcCompressChunk, func(job *fcChunkJob) error {
+		written = true
+		warm.retain(job)
+		return nil
+	})
+	if err == nil || written || len(warm.chunks) != 0 {
+		t.Fatalf("corrupt frame reached successor: err=%v written=%t warmed=%d", err, written, len(warm.chunks))
 	}
 }
 

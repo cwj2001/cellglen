@@ -324,21 +324,18 @@ func (in *fcImage) verifyCachedSHA256(ctx context.Context, expectedSize int64, e
 		return err
 	}
 	stamp, cacheable := fcStampFromStat(&in.before)
-	if cacheable && stamp.size == expectedSize {
-		digest, ok := fcVerifiedDigestCache.load(stamp, false)
-		if !ok && stamp.mode&0777 == 0400 {
-			// fcStampFromStat also requires exactly one link. Only exclusive
-			// capture writers can seed this cache, never a verifier.
-			digest, ok = fcSealedCaptureCache.load(stamp, false)
-		}
-		if ok && digest == expectedSHA256 {
+	// Even a read-only inode can be changed by its owner. Require the
+	// stamp to have settled before verification, not during a long hash.
+	settled := cacheable && stamp.size == expectedSize && fcStampSettled(stamp, time.Now())
+	if settled {
+		if digest, ok := fcVerifiedDigestCache.load(stamp, false); ok && digest == expectedSHA256 {
 			return errors.Join(ctx.Err(), in.unchanged())
 		}
 	}
 	if err := in.verifySHA256(ctx, expectedSize, expectedSHA256); err != nil {
 		return err
 	}
-	if cacheable && fcStampSettled(stamp, time.Now()) {
+	if settled {
 		fcVerifiedDigestCache.store(stamp, false, expectedSHA256)
 	}
 	return nil
@@ -599,7 +596,6 @@ func (c *fcDigestCache) store(stamp fcFileStamp, chunked bool, digest string) {
 }
 
 var fcVerifiedDigestCache fcDigestCache
-var fcSealedCaptureCache fcDigestCache
 var fcBaseHashCalls atomic.Int64
 
 // Pin verified inodes across admission and clone. In particular, never reopen a
@@ -1389,11 +1385,13 @@ func fcIncompressible(enc *zstd.Encoder, raw []byte) bool {
 
 func fcCompressChunk(job *fcChunkJob) error {
 	if job.entry.compLen != 0 {
-		if job.cached != nil {
-			return nil
-		}
+		// The cache authenticates a previous decode, not the bytes we
+		// just read and will write into the successor.
 		if err := job.decode(true); err != nil {
 			return fmt.Errorf("Firecracker parent chunk at %d: %w", job.entry.guestOffset, err)
+		}
+		if job.cached != nil && !bytes.Equal(*job.raw, job.cached) {
+			return fmt.Errorf("Firecracker parent chunk at %d differs from cached data", job.entry.guestOffset)
 		}
 		return nil
 	}
@@ -1459,7 +1457,11 @@ func (job *fcChunkJob) decode(carry bool) error {
 			return errors.New("Firecracker chunk decoded length mismatch")
 		}
 	}
-	if crc32.Checksum(*data, fcChunkCRC) != e.checksum {
+	return e.verifyCRC(*data)
+}
+
+func (e fcChunkEntry) verifyCRC(data []byte) error {
+	if crc32.Checksum(data, fcChunkCRC) != e.checksum {
 		return errors.New("Firecracker chunk CRC32C mismatch")
 	}
 	return nil
@@ -2191,15 +2193,7 @@ type fcMaterialization struct {
 	skipMem           bool
 }
 
-// Only for exclusive staging outputs. Sync the permission change with the
-// contents, then witness the final inode, not a fresh lookup by name.
 func finishFCPayload(out *os.File, p *fcHibernationPayload) error {
-	seal := p.File == "mem.diff.zst" || p.File == "rootfs.diff.zst" || p.File == "snapshot.state.zst"
-	if seal {
-		if err := out.Chmod(0400); err != nil {
-			return err
-		}
-	}
 	if err := out.Sync(); err != nil {
 		return err
 	}
@@ -2207,16 +2201,10 @@ func finishFCPayload(out *os.File, p *fcHibernationPayload) error {
 	if err := unix.Fstat(int(out.Fd()), &st); err != nil {
 		return err
 	}
-	if !seal {
-		p.CompressedBytes = st.Size
-		return nil
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 || st.Size <= 0 || p.CompressedBytes != 0 && st.Size != p.CompressedBytes {
+		return errors.New("invalid Firecracker capture output")
 	}
-	stamp, ok := fcStampFromStat(&st)
-	if !ok || stamp.mode&0777 != 0400 || p.CompressedBytes != 0 && stamp.size != p.CompressedBytes {
-		return errors.New("invalid Firecracker sealed capture")
-	}
-	p.CompressedBytes = stamp.size
-	fcSealedCaptureCache.store(stamp, false, p.CompressedSHA256)
+	p.CompressedBytes = st.Size
 	return nil
 }
 

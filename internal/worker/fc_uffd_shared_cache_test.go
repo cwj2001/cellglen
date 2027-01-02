@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sync"
@@ -152,8 +151,8 @@ func TestFCSharedChunkCacheSeparatesIdenticalIndexes(t *testing.T) {
 	fcSparseDisk(t, base, size)
 	cache := NewSharedChunkCache(2 * size)
 	want, got := make([]byte, size), make([]byte, size)
-	rand.NewChaCha8([32]byte{31}).Read(want) // Keep both chunks raw.
 	var first fcHibernationPayload
+	var pagers [2]*ChunkIndexedUFFDBacking
 	for _, tag := range []byte{1, 2} {
 		// Appending the little-endian CRC32C leaves the same residue for either tag.
 		want[0] = tag
@@ -168,9 +167,21 @@ func TestFCSharedChunkCacheSeparatesIdenticalIndexes(t *testing.T) {
 			t.Fatal("expected distinct streams with identical chunk indexes")
 		}
 		b := fcOpenTestChunks(t, base, filepath.Join(dir, p.File), p, size, withSharedChunkCache(cache), withChunkPrefetchBudget(0))
+		pagers[tag-1] = b
+		if b.layers[0].entries[0].kind != fcChunkKindZstd {
+			t.Fatal("fixture is not cache eligible")
+		}
 		fcMust(t, b.ReadAt(got, 0))
-		if !bytes.Equal(got, want) {
-			t.Fatalf("stream %d received another stream's chunk", tag)
+		if !bytes.Equal(got, want) || cache.Misses() != uint64(tag) || cache.Entries() != int(tag) {
+			t.Fatalf("stream %d did not get its own cache admission", tag)
+		}
+	}
+	for _, tag := range []byte{1, 2} {
+		want[0] = tag
+		binary.LittleEndian.PutUint32(want[1:], crc32.Checksum(want[:1], fcChunkCRC))
+		clear(got)
+		if ok, err := pagers[tag-1].TryReadAt(got, 0); err != nil || !ok || !bytes.Equal(got, want) || cache.Hits() != uint64(tag) {
+			t.Fatalf("stream %d cache hit: ok=%t err=%v hits=%d", tag, ok, err, cache.Hits())
 		}
 	}
 }

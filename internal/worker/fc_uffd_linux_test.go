@@ -304,7 +304,6 @@ func TestFCUFFDChunkAdmissionCannotFallBackToDecodedOverlay(t *testing.T) {
 
 	// Change the magic to a zstd frame after admission without changing size.
 	// A fresh format probe would create an uncharged overlay before failing.
-	fcMust(t, os.Chmod(path, 0600))
 	fcPut(t, path, 0, []byte{0x28, 0xb5, 0x2f, 0xfd})
 	vmDir := t.TempDir()
 	created := fcWatchCreations(t, vmDir)
@@ -1001,7 +1000,6 @@ func TestFCUFFDChunkCacheAndPrefetch256M(t *testing.T) {
 		t.Fatal("cached a chunk larger than the cap")
 	}
 	// A cached spatial neighbor must still work without any file reads.
-	fcMust(t, os.Chmod(path, 0600))
 	fcMust(t, os.Truncate(path, 32))
 	fcMust(t, read(small, buf, page))
 	fcMust(t, read(small, buf, 2*chunk+page))
@@ -1038,7 +1036,6 @@ func fcSealTestChunks(wire []byte, indexOff int, p *fcHibernationPayload) {
 func TestFCChunkMalformedIndexBothReaders(t *testing.T) {
 	const chunk, page = 64 << 10, fcSparsePageSize
 	base, path, good, _ := fcTestChunkWire(t)
-	fcMust(t, os.Chmod(path, 0600))
 	original := fcBytes(t, path)
 	le := binary.LittleEndian
 	footer := len(original) - 88
@@ -1145,7 +1142,6 @@ func TestFCChunkMalformedIndexBothReaders(t *testing.T) {
 func TestFCChunkCorruptDataBothReaders(t *testing.T) {
 	const chunk = 64 << 10
 	base, path, good, _ := fcTestChunkWire(t)
-	fcMust(t, os.Chmod(path, 0600))
 	original := fcBytes(t, path)
 	index := int(binary.LittleEndian.Uint64(original[len(original)-88:]))
 	for _, tc := range []struct {
@@ -1199,7 +1195,6 @@ func TestFCChunkAdjacentZeroRuns(t *testing.T) {
 	wire = append(wire[:zero+32:zero+32], append(second, wire[zero+32:]...)...)
 	le.PutUint64(wire[len(wire)-80:], 5)
 	fcSealTestChunks(wire, index, &p)
-	fcMust(t, os.Chmod(path, 0600))
 	fcMust(t, os.WriteFile(path, wire, 0600))
 	b := fcOpenTestChunks(t, base, path, p, fcChunkTestSize, withChunkPrefetchBudget(0))
 	fcMust(t, os.Truncate(path, 0))

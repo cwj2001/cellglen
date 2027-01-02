@@ -1159,8 +1159,6 @@ func TestFCPayloadCancellationStopsAfterFirstChunk(t *testing.T) {
 
 func TestFCHibernationRejectsMalformedStreamsAndCleansOutputs(t *testing.T) {
 	dir, good := fcSmallFull(t)
-	// Allow the malformed state fixtures to replace the sealed stream.
-	fcMust(t, os.Chmod(filepath.Join(dir, good.StatePayload.File), 0600))
 	const page = fcSparsePageSize
 	size := uint64(good.MemLogicalBytes)
 	one := fcTestExtent{0, page, bytes.Repeat([]byte{0x9a}, page)}
@@ -1596,7 +1594,6 @@ func TestFCCompactRestoreRejectsTamperingBeforeNativeStart(t *testing.T) {
 			}
 			if tc.name == "payload length" {
 				path = filepath.Join(dir, meta.MemPayload.File)
-				fcMust(t, os.Chmod(path, 0600))
 			}
 			original := fcBytes(t, path)
 			defer func() {
@@ -1825,9 +1822,6 @@ func TestFCProveSnapshotRejectsSameLengthCorruption(t *testing.T) {
 	ctx := t.Context()
 	fcMust(t, f.ProveSnapshot(ctx, s))
 	snapDir := filepath.Join(f.Config().Home, "snapshots", s.ID)
-	for _, name := range []string{"mem.diff.zst", "rootfs.diff.zst", "snapshot.state.zst"} {
-		fcMust(t, os.Chmod(filepath.Join(snapDir, name), 0600))
-	}
 	flipByte := func(t *testing.T, path string) func() {
 		t.Helper()
 		raw, err := os.ReadFile(path)

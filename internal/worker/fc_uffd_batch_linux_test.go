@@ -86,7 +86,6 @@ func TestFCChunkBatchVisibilityAndIntegrity(t *testing.T) {
 	fcMust(t, stack.Close())
 
 	// Corrupt only the fourth frame, after the first three decode successfully.
-	fcMust(t, os.Chmod(path, 0600))
 	fcPut(t, path, b.layers[0].entries[3].fileOffset, []byte{0})
 	sentinel := bytes.Repeat([]byte{0xaa}, len(buf))
 	copy(buf, sentinel)
@@ -95,17 +94,41 @@ func TestFCChunkBatchVisibilityAndIntegrity(t *testing.T) {
 	}
 }
 
-func TestFCChunkHandlerDemandWindow(t *testing.T) {
+func TestFCChunkOversizedInlineMiss(t *testing.T) {
 	const size = 1 << 20
 	mem, dirty := fcDenseDirtyMemory(t, size, false)
+	p := fcTestEncodeChunks(t, mem, dirty, size)
+	path := filepath.Join(filepath.Dir(dirty), p.File)
+	b := fcOpenTestChunks(t, mem, path, p, size, withChunkPrefetchBudget(0))
+	want := fcBytes(t, dirty)
+	buf := make([]byte, size)
+	fcMust(t, b.ReadAt(buf, 0)) // make every chunk resident
+	clear(buf)
+	before := b.Stats()
+	if ok, err := b.TryReadAt(buf, 0); ok || err != nil || b.Stats() != before || !bytes.Equal(buf, make([]byte, size)) {
+		t.Fatalf("oversized request ran inline: ok=%t err=%v", ok, err)
+	}
+	fcMust(t, b.ReadAt(buf, 0))
+	if !bytes.Equal(buf, want) {
+		t.Fatal("worker failed to assemble the huge page")
+	}
+}
+
+func TestFCChunkHandlerDemandWindow(t *testing.T) {
+	const dataSize, size = 1 << 20, 3 << 20
+	mem, dirty := fcDenseDirtyMemory(t, dataSize, false)
+	fcMust(t, os.Truncate(mem, size))
+	fcMust(t, os.Truncate(dirty, size))
 	p := fcTestEncodeChunks(t, mem, dirty, size)
 	path := filepath.Join(filepath.Dir(dirty), p.File)
 	for _, tc := range []struct {
 		name           string
 		layered        bool
 		override, want int
+		zero           bool
 	}{
-		{"indexed", false, 0, 256 << 10}, {"layered", true, 0, 256 << 10}, {"operator", true, 8192, 8192},
+		{"indexed", false, 0, 256 << 10, false}, {"layered", true, 0, 256 << 10, false}, {"operator", true, 8192, 8192, false},
+		{"indexed-zero", false, 0, 2 << 20, true}, {"layered-zero", true, 0, 2 << 20, true}, {"operator-zero", true, 8192, 8192, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &Firecracker{w: &Worker{config: Config{Home: t.TempDir()}}}
@@ -131,7 +154,11 @@ func TestFCChunkHandlerDemandWindow(t *testing.T) {
 			defer unix.Close(peer)
 			var event [32]byte
 			event[0] = firecracker.UFFD_EVENT_PAGEFAULT
-			binary.NativeEndian.PutUint64(event[16:], fcUFFDAddr)
+			addr := fcUFFDAddr
+			if tc.zero {
+				addr += dataSize
+			}
+			binary.NativeEndian.PutUint64(event[16:], addr)
 			_, err = unix.Write(peer, event[:])
 			fcMust(t, err)
 			select {
@@ -139,7 +166,11 @@ func TestFCChunkHandlerDemandWindow(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("dispatch stalled")
 			}
-			if !errors.Is(h.Err(), unix.ENOTTY) || b.Stats().PagesServed != uint64(tc.want/fcSparsePageSize) {
+			pages := b.Stats().PagesServed
+			if tc.zero {
+				pages = b.Stats().PagesZeroed
+			}
+			if !errors.Is(h.Err(), unix.ENOTTY) || pages != uint64(tc.want/fcSparsePageSize) {
 				t.Fatalf("unexpected demand: %+v %v", b.Stats(), h.Err())
 			}
 		})
