@@ -1,0 +1,51 @@
+README.md
+  s_7327e041682dbd::t_a7c6e9dc3476a4 9-10,25-26,31-37,41,47,49,51-54,60,62,64-70,73,76,78,80,82-85,98-101,106,109,114-115,117
+README.zh-CN.md
+  s_a1924cbb11c5ee::t_b7b93657f1f50c 1-20
+docs/.vitepress/theme/Home.vue
+  s_1a311e35582ae7::t_9fc90c6514b753 35-93
+docs/.vitepress/theme/style.css
+  s_7327e041682dbd::t_e34087f7783802 20-27,96-103,119,126
+docs/concepts/comparisons.md
+  s_a1924cbb11c5ee::t_da2e9fada6e3fb 1-53
+docs/index.md
+  s_a1924cbb11c5ee::t_8a0adcf6aaa316 13,23
+docs/public/readme/performance-dark.svg
+  s_a1924cbb11c5ee::t_bb7de9bdfb27eb 1-12,14-16,18-22,24-27,29-35
+docs/public/readme/performance-light.svg
+  s_a1924cbb11c5ee::t_a14c0dc93e778f 1-12,14-16,18-22,24-27,29-35
+docs/scripts/generate-llms.mjs
+  s_a1924cbb11c5ee::t_eb74b16acf2ebd 1-66
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "64e16b3b1334f47128fff47b665fc1f49b1da75f",
+  "prompts": {},
+  "sessions": {
+    "s_1a311e35582ae7": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7484c192-5f94-47a2-a0cf-922e6bde93ad",
+        "model": "gemini-4-carbon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_7327e041682dbd": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "31490a07-4804-4184-bcdc-4fed27b66d1d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a1924cbb11c5ee": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "983f0fbf-abf6-416d-b929-00182c431949",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
