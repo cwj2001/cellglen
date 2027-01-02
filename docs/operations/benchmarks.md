@@ -1,8 +1,29 @@
 # Benchmarks and capacity sizing
 
-The [v0.9.8 live KVM qualification and benchmarks](#v098-live-kvm) lead these results, followed by the [v0.9.7 warm standby qualification](#v097-live-kvm), earlier release comparisons, and bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
+Start with the [v0.9.9 solo benchmarks](#v099-live-kvm), [v0.9.8 live KVM qualification and benchmarks](#v098-live-kvm) or [v0.9.7 warm standby qualification](#v097-live-kvm). Earlier release comparisons and bare-metal, HA, and soak baselines follow. MiB totals and per-VM means are independently rounded. Benchmark on your own hardware to size production workloads.
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
+
+<a id="v099-live-kvm"></a>
+
+## v0.9.9 Profile A: solo ASB v2 benchmarks
+
+Candidate `daf3d8ff` ran alone on nested KVM (16 vCPUs, 31 GiB). Each guest had 1 vCPU, 512 MiB RAM and a 1,024 MiB disk. The benchmark used `hybrid` memory with UFFD hot sets enabled and standby disabled. The Alpine 3.25.0 pair used the **same root disk**. Its v0.9.8 baseline is a solo run, not the concurrent-load fork run below. The Debian pair compares `python:3.12-slim` (glibc) with a historical v0.9.6 image, not an identical disk.
+
+| Metric | Alpine v0.9.8 | Alpine v0.9.9 | Debian v0.9.6 | Debian v0.9.9 |
+| --- | ---: | ---: | ---: | ---: |
+| 16-way dirty fork branch P50 (ms) | 7,495.9 | 3,384.5 | 3,161.0 | 3,907.6 |
+| 50 dirty turns, wall time (s) | 186.45 | 170.50 | 167.58 | 164.20 |
+| Wake + Tool P50 (ms) | 1,766.4 | 1,505.6 | 1,558.1 | 1,427.9 |
+| Wake alone P50 (ms) | 251.0 | 259.4 | 272.5 | 255.0 |
+| Post-wake tool P50 (ms) | 1,502.7 | 1,243.6 | 1,284.3 | 1,169.6 |
+| Cold Ready P50, bare / hardened (ms) | 122.3 / 125.0 | 126.9 / 122.3 | 126.1 / 128.8 | 114.4 / 113.1 |
+| Warm Exec P50 (ms) | 29.70 | 29.50 | 22.81 | 24.56 |
+| Tool-verified burst, bare / hardened (ops/s) | 12.10 / 12.73 | 12.72 / 13.21 | 12.21 / 12.44 | 9.49 / 11.43 |
+
+- **Same-disk gains:** Alpine dirty fork branch P50 fell by `4.11 s` (about `55%`). Wake + Tool P50 fell `260.8 ms` (`14.8%`), largely in tool execution. Total time for 50 turns fell `8.6%`. Treat the small shifts in Alpine Ready, Warm Exec and wake alone as noise-band parity.
+- **Historical comparison:** Debian Wake + Tool P50 was `8.4%` lower, but fork P50 was `746.6 ms` higher and missed the `3.5 s` target. Burst throughput was lower in both modes. Image differences prevent attributing these changes solely to the runtime.
+- **Harness caveat:** Stock `agent-sandbox-bench` sent both token headers to `envd` and received `401`. The measured run patched the client to send only `X-Access-Token` when available on `49983`. Four suites per image produced eight results; all `52/52` results in the comparison cohort passed `validate-result --require-same-host`. Both images completed all 16 branches and 50 turns without errors and passed `10/10` security probes including restore checks.
 
 <a id="v098-live-kvm"></a>
 

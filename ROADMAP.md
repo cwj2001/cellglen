@@ -8,6 +8,7 @@
 <a id="v010-current-release"></a>
 <a id="v020-next"></a>
 
+<a id="v099-current-release"></a>
 <a id="v098-current-release"></a>
 <a id="v097-current-release"></a>
 <a id="v096-current-release"></a>
@@ -22,6 +23,14 @@
 <a id="v080-current-release"></a>
 <a id="v071-current-release"></a>
 <a id="v070-current-release"></a>
+
+## v0.9.9 — Shipped (2027-01-02): Dirty Fork Recovery, E2B Clients and Guest Limits
+
+- **Stateful workloads:** Restored file-backed local raw forks and reduced time to finish the first tool after wake in the [50-turn Alpine benchmark](docs/operations/benchmarks.md#v099-live-kvm).
+- **E2B and templates:** Added application-only tokens, single-hop aliases, an optional Code Interpreter, template inspection, build argument redaction and verified guest PID limits.
+- **Deployment and SDK:** Brought standby and memory controls to single-host deployments, added Python spawn clients and automated container, Helm and gated PyPI releases.
+
+See the [release notes](CHANGELOG.md#v099---2027-01-02) and [upgrade guide](docs/operations/upgrades.md#upgrading-from-v098-to-v099).
 
 ## v0.9.8 — Shipped (2027-01-02): Performance Hardening, Terminal Failure Visibility & Networked Warm Standby
 

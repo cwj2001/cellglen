@@ -1,18 +1,19 @@
 ---
 layout: home
 title: CellGlen documentation
-description: Deploy, operate, and integrate CellGlen v0.9.8 Firecracker sandboxes on Linux.
+description: Deploy, operate, and integrate CellGlen v0.9.9 Firecracker sandboxes on Linux.
 ---
 
 <CellGlenHome />
 
 <div class="cg-directory">
 
-## New in v0.9.8
+## New in v0.9.9
 
-- [Networked warm standby](reference/configuration.md#local-warm-standby-pool) now supports eligible direct-peer `bare` and static `hardened` creates. The pool remains opt-in.
-- [Sandbox details and lists](reference/api.md#details-and-list) expose retained `failed` records and exit details. Operations that require a live sandbox return `410 Gone`.
-- [Live KVM results](operations/benchmarks.md#v098-live-kvm): hardened standby cut two-node Ready P50 by `52.1%`. On a single 32-vCPU host, 50-turn Wake P50 fell `25.6%` vs. `v0.9.6`.
+- [Same-disk Alpine benchmarks](operations/benchmarks.md#v099-live-kvm): 16-way dirty fork P50 fell from `7,496 ms` to `3,385 ms`. Across 50 dirty hibernation turns, Wake + Tool P50 fell `14.8%`.
+- [E2B clients](reference/compatibility.md#optional-e2b-code-interpreter) can use application-only tokens, template aliases and an optional Python and Bash interpreter.
+- Inspect [template provenance](guides/templates.md) without exposing build arguments, and set [guest PID limits](reference/limits.md#current-limits) for new workloads.
+- [Single-host deployments](getting-started/installation.md) gain standby and memory controls. The Python SDK adds spawn clients, and release jobs package the runtime image and Helm chart.
 
 ## Documentation directory
 
