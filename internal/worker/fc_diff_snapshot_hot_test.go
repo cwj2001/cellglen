@@ -147,6 +147,12 @@ func TestFCIndexedParentMergeWindows(t *testing.T) {
 		}
 		buf := make([]byte, e.rawLen)
 		ok, err := pager.TryReadAt(buf, e.guestOffset)
+		if e.kind == fcChunkKindRaw {
+			if ok || err != nil || cache.s3.Has(SharedChunkKey{pager.layers[0].digest, uint32(i)}) {
+				t.Fatalf("raw entry retained at %d", e.guestOffset)
+			}
+			continue
+		}
 		if !ok || err != nil || !bytes.Equal(buf, want[e.guestOffset:e.end()]) {
 			t.Fatalf("wrong or missing final-index cache entry at %d: %v", e.guestOffset, err)
 		}
@@ -250,6 +256,7 @@ func TestFCIndexedParentIntegrityBeforeCache(t *testing.T) {
 			case "CRC32C mismatch":
 				bad := bytes.Clone(wire)
 				bad[fcChunkHeaderSize] ^= 1
+				fcMust(t, os.Chmod(path, 0600))
 				fcMust(t, os.WriteFile(path, bad, 0600))
 				meta.CompressedSHA256 = digestBytes(bad)
 			}
@@ -565,11 +572,14 @@ func TestFCChunkHotFrontAndRestore(t *testing.T) {
 	fcAssertImage(t, filepath.Join(out, "snapshot.mem"), want, firecracker.RestoreInputMode)
 	fcAssertImage(t, filepath.Join(out, fcParentMemName), wire, 0600)
 
-	b := fcOpenTestChunks(t, mem, path, p, size, withChunkPrefetchBudget(chunk))
+	b := fcOpenTestChunks(t, mem, path, p, size, withReadyPrefill, withChunkPrefetchBudget(chunk))
 	b.wg.Wait()
-	buf := make([]byte, page)
-	fcMust(t, b.ReadAt(buf, 6*chunk))
-	if s := b.Stats(); s.PrefetchedChunks != 1 || s.PrefetchHits != 1 || s.CompressedBytesRead != chunk || !bytes.Equal(buf, want[6*chunk:6*chunk+page]) {
+	c, done := b.TryPopReady()
+	if done || c == nil {
+		t.Fatal("physical-front raw chunk was not handed off")
+	}
+	defer b.ReleaseReady(c)
+	if s := b.Stats(); s.PrefetchedChunks != 1 || s.PrefetchHits != 0 || s.CompressedBytesRead != chunk || c.Offset != 6*chunk || !bytes.Equal(c.Data, want[6*chunk:7*chunk]) {
 		t.Fatalf("physical-front prefetch: %+v", s)
 	}
 	fcCheckChunkBatches(t, b, want)

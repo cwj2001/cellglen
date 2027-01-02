@@ -382,10 +382,6 @@ func (b *SparseFileUFFDBacking) ReadAt(dst []byte, off int64) error {
 	return err
 }
 
-func (b *SparseFileUFFDBacking) TryReadAt(dst []byte, off int64) (bool, error) {
-	return true, b.ReadAt(dst, off)
-}
-
 func isAllZero(buf []byte) bool {
 	for len(buf) >= 8 {
 		if binary.NativeEndian.Uint64(buf) != 0 {
@@ -1132,7 +1128,13 @@ func (p *uffdPoller) finish(l *uffdSession, err error) bool {
 		uffdWarmMu.Unlock()
 	}
 	if !running {
-		l.complete()
+		if _, async := l.backing.(UFFDReadySource); async {
+			// Joining an in-flight prefetch can wait on disk. Done still
+			// closes only after the backing and its producer have exited.
+			go l.complete()
+		} else {
+			l.complete()
+		}
 	}
 	return last
 }
@@ -1603,7 +1605,7 @@ func (l *uffdSession) invalidate(msg uffdMsg) {
 	start, end := msg.removeRange()
 	// UNMAP cancels faults; REMOVE keeps the mapping but discards its data.
 	unmap := msg.event == UFFD_EVENT_UNMAP
-	if unmap && l.prefill.profile != nil {
+	if unmap && (l.prefill.profile != nil || l.prefill.source != nil) {
 		// UNMAP invalidates the mapping itself. Only a subsequent demand
 		// fault can vouch for the new mapping, not the old startup plan.
 		l.stopPrefill()
@@ -1705,6 +1707,11 @@ func (l *uffdSession) buffer(n int64) []byte {
 }
 
 func (l *uffdSession) inlineRead(off, n int64) ([]byte, error) {
+	// Hydrated range data can still require a local disk read. Let the
+	// worker lane decide whether this request also needs the network.
+	if _, ranged := l.backing.(UFFDRemoteBacking); ranged {
+		return nil, nil
+	}
 	if hot, ok := l.backing.(interface{ hotChunks() uffdHotChunks }); ok {
 		chunks := hot.hotChunks()
 		view, ok := chunks.window(off, n)

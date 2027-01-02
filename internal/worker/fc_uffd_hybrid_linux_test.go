@@ -103,11 +103,11 @@ func TestFCHybridRestoreRouting(t *testing.T) {
 
 	i.ID, i.AccessToken = "hybrid-fork", strings.Repeat("b", 64)
 	_, err = f.Restore(ctx, i, core.Storage{}, raw)
-	if !errors.Is(err, d.failure) || d.input.Mem != filepath.Join(f.w.config.Home, "snapshots", raw.ID, "snapshot.mem") || d.calls != 1 {
-		t.Fatalf("ordinary snapshot did not serve its RAM file through UFFD: %+v, %v", d.input, err)
+	if !errors.Is(err, d.fileErr) || d.fileInput.Mem != filepath.Join(f.w.config.Home, "snapshots", raw.ID, "snapshot.mem") || d.calls != 0 {
+		t.Fatalf("local fork did not share the raw RAM file: %+v, %v", d.fileInput, err)
 	}
 	_, err = f.Restore(ctx, i, core.Storage{}, diff)
-	if !errors.Is(err, d.failure) || d.calls != 2 || d.input.Mem != "" || d.input.State != filepath.Join(f.materializedSnapshotDir(i.ID), "snapshot.state") {
+	if !errors.Is(err, d.failure) || d.calls != 1 || d.input.Mem != "" || d.input.State != filepath.Join(f.materializedSnapshotDir(i.ID), "snapshot.state") {
 		t.Fatalf("local overlay did not restore via UFFD without a private RAM file: %+v, %v", d.input, err)
 	}
 
@@ -123,7 +123,7 @@ func TestFCHybridRestoreRouting(t *testing.T) {
 	reader := fcRangeReader(t, wire)
 	remoteCtx, holder := BindRemoteRangeReader(ctx, reader)
 	_, err = f.Restore(remoteCtx, i, core.Storage{}, raw)
-	if !errors.Is(err, d.failure) || d.calls != 3 || d.input.Mem != "" || holder.Take() != nil {
+	if !errors.Is(err, d.failure) || d.calls != 2 || d.input.Mem != "" || holder.Take() != nil {
 		t.Fatalf("remote Range RAM did not take the UFFD restore path: %+v, %v", d.input, err)
 	}
 	if _, err = reader.ReadChunk(ctx, 0); !errors.Is(err, os.ErrClosed) {
@@ -134,11 +134,11 @@ func TestFCHybridRestoreRouting(t *testing.T) {
 	reader = fcRangeReader(t, wire)
 	remoteCtx, holder = BindRemoteRangeReader(ctx, reader)
 	_, err = f.Restore(remoteCtx, i, core.Storage{}, raw)
-	if !errors.Is(err, d.fileErr) || d.calls != 3 || holder.Take() != reader {
+	if !errors.Is(err, d.fileErr) || d.calls != 2 || holder.Take() != reader {
 		t.Fatalf("denied host did not retain the file backend and caller's reader: %+v, %v", d.fileInput, err)
 	}
 	_, err = f.Restore(ctx, i, core.Storage{}, diff)
-	if !errors.Is(err, d.fileErr) || d.calls != 3 || d.fileInput.Mem != filepath.Join(f.materializedSnapshotDir(i.ID), "snapshot.mem") {
+	if !errors.Is(err, d.fileErr) || d.calls != 2 || d.fileInput.Mem != filepath.Join(f.materializedSnapshotDir(i.ID), "snapshot.mem") {
 		t.Fatalf("denied host did not materialize local overlay RAM: %+v, %v", d.fileInput, err)
 	}
 }
@@ -256,7 +256,7 @@ func TestFCHybridAliasedStepRewind(t *testing.T) {
 				t.Fatal("pager did not attempt a guarded kill")
 			}
 			fcMust(t, f.waitUFFDFence(ctx, nativeID))
-			if !errors.Is(d.h.Err(), unix.ENOTTY) || d.h.Stats().CopyIoctls != 1 {
+			if stats := d.h.Stats(); !errors.Is(d.h.Err(), unix.ENOTTY) || stats.CopyIoctls-stats.PrefillIoctls != 1 {
 				t.Fatalf("pager did not reach the overlay page copy: %v %+v", d.h.Err(), d.h.Stats())
 			}
 			n := f.w.resources

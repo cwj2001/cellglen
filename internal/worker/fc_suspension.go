@@ -419,7 +419,7 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 	}
 	source := fcHibernationSource{
 		rootfs: filepath.Join(vm, "rootfs.ext4"), templateID: i.TemplateID, inodes: uint32(geom.InodesCount),
-		cache: f.sharedChunkCache(),
+		cache: f.sharedChunkCache(), resources: f.w.resources,
 	}
 	// Missing origins (old workers), evicted templates and mismatches require
 	// a self-contained Full. Only known balloon discards turn dirty holes into zeroes.

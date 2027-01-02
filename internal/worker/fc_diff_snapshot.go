@@ -31,27 +31,28 @@ import (
 )
 
 const (
-	fcHibernationMetaName = "hibernation.json"
-	fcHibernationSchema   = "firecracker.hibernation/1"
-	fcHibernationModeDiff = "diff"
-	fcHibernationModeFull = "full"
-	fcDiffStreamMagic     = "FCSDF1\n\x00"
-	fcDiffStreamEnd       = uint64(0x31444e4546444346)
-	fcChunkStreamMagic    = "FCSDC1\n\x00"
-	fcChunkFooterMagic    = "1CDCSFCF"
-	fcChunkHeaderSize     = 32
-	fcChunkEntrySize      = 32
-	fcChunkFooterSize     = 88
-	fcDiffChunkSize       = firecracker.UFFDHotChunkSize
-	fcMaxChunkSize        = 256 << 10
-	fcMaxZeroRun          = 1 << 30
-	fcDiffMaxStateBytes   = 64 << 20
-	fcDiffMaxLogicalBytes = 1 << 40
-	fcDiffMaxMetaBytes    = 64 << 10
-	fcDiffIOBufferSize    = 256 << 10
-	fcDiffMinDropBytes    = 32 << 20
-	fcParentMemName       = "parent-mem.diff.zst"
-	fcMaxUFFDDiffLayers   = 4
+	fcHibernationMetaName      = "hibernation.json"
+	fcHibernationSchema        = "firecracker.hibernation/1"
+	fcHibernationModeDiff      = "diff"
+	fcHibernationModeFull      = "full"
+	fcDiffStreamMagic          = "FCSDF1\n\x00"
+	fcDiffStreamEnd            = uint64(0x31444e4546444346)
+	fcChunkStreamMagic         = "FCSDC1\n\x00"
+	fcChunkFooterMagic         = "1CDCSFCF"
+	fcChunkHeaderSize          = 32
+	fcChunkEntrySize           = 32
+	fcChunkFooterSize          = 88
+	fcDiffChunkSize            = firecracker.UFFDHotChunkSize
+	fcMaxChunkSize             = 256 << 10
+	fcMaxZeroRun               = 1 << 30
+	fcDiffMaxStateBytes        = 64 << 20
+	fcDiffMaxLogicalBytes      = 1 << 40
+	fcDiffMaxMetaBytes         = 64 << 10
+	fcDiffIOBufferSize         = 256 << 10
+	fcDiffMinDropBytes         = 32 << 20
+	fcDiffLocalMemMinDropBytes = 256 << 20
+	fcParentMemName            = "parent-mem.diff.zst"
+	fcMaxUFFDDiffLayers        = 4
 )
 
 const (
@@ -315,10 +316,23 @@ func fcVerifyFileSHA256(ctx context.Context, path string, expectedSize int64, ex
 		return err
 	}
 	defer in.Close()
+	return in.verifyCachedSHA256(ctx, expectedSize, expectedSHA256)
+}
+
+func (in *fcImage) verifyCachedSHA256(ctx context.Context, expectedSize int64, expectedSHA256 string) error {
+	if err := in.unchanged(); err != nil {
+		return err
+	}
 	stamp, cacheable := fcStampFromStat(&in.before)
 	if cacheable && stamp.size == expectedSize {
-		if digest, ok := fcVerifiedDigestCache.load(stamp, false); ok && digest == expectedSHA256 {
-			return ctx.Err()
+		digest, ok := fcVerifiedDigestCache.load(stamp, false)
+		if !ok && stamp.mode&0777 == 0400 {
+			// fcStampFromStat also requires exactly one link. Only exclusive
+			// capture writers can seed this cache, never a verifier.
+			digest, ok = fcSealedCaptureCache.load(stamp, false)
+		}
+		if ok && digest == expectedSHA256 {
+			return errors.Join(ctx.Err(), in.unchanged())
 		}
 	}
 	if err := in.verifySHA256(ctx, expectedSize, expectedSHA256); err != nil {
@@ -585,6 +599,7 @@ func (c *fcDigestCache) store(stamp fcFileStamp, chunked bool, digest string) {
 }
 
 var fcVerifiedDigestCache fcDigestCache
+var fcSealedCaptureCache fcDigestCache
 var fcBaseHashCalls atomic.Int64
 
 // Pin verified inodes across admission and clone. In particular, never reopen a
@@ -789,17 +804,10 @@ func encodeFCPayload(dir, name string, encode func(io.Writer, *fcHibernationPayl
 	if err = errors.Join(err, closeErr, fcFlushDiffWriter(bw), drop.Finish()); err != nil {
 		return p, err
 	}
-	if err = out.Sync(); err != nil {
-		return p, err
-	}
-	stat, err := out.Stat()
-	if err != nil {
-		return p, err
-	}
-	p.CompressedBytes = stat.Size()
 	p.CompressedSHA256 = compressed.SumHex()
 	p.PayloadSHA256 = plain.SumHex()
-	return p, nil
+	err = finishFCPayload(out, &p)
+	return p, err
 }
 
 // Except for balloon discards, dirty RAM holes mean unchanged. For complete
@@ -1287,12 +1295,14 @@ type fcChunkJob struct {
 	entry fcChunkEntry
 	data  *[]byte // nil for zero runs
 	done  chan error
-	// For direct carry, decode this borrowed frame into data without
-	// consuming the packed bytes the writer still needs.
-	borrowedFrame *[]byte
+	// The ordered writer owns the packed data plus at most one decoded
+	// buffer. A cache hit borrows immutable bytes instead.
+	raw    *[]byte
+	cached []byte
+	hot    bool
 }
 
-type fcSubmitChunk func(fcChunkEntry, *[]byte) error
+type fcSubmitChunk func(fcChunkJob) error
 
 // submit transfers the buffer even on error. Only the producer/consumer
 // touches the stream. A fixed ring bounds both work in flight and results
@@ -1329,17 +1339,21 @@ func fcProcessChunks(ctx context.Context, produce func(fcSubmitChunk) error, wor
 		}
 		if job.data != nil {
 			fcReleaseChunk(job.data)
-			job.data = nil
 		}
+		if job.raw != nil {
+			fcReleaseChunk(job.raw)
+		}
+		*job = fcChunkJob{done: job.done}
 		head = (head + 1) % len(slots)
 		pending--
 	}
-	err = produce(func(e fcChunkEntry, data *[]byte) error {
+	err = produce(func(next fcChunkJob) error {
 		job := &slots[(head+pending)%len(slots)]
-		if job.done == nil {
-			job.done = make(chan error, 1)
+		next.done = job.done
+		if next.done == nil {
+			next.done = make(chan error, 1)
 		}
-		job.entry, job.data = e, data
+		*job = next
 		queue <- job
 		pending++
 		if pending == len(slots) {
@@ -1358,9 +1372,30 @@ func fcProcessChunks(ctx context.Context, produce func(fcSubmitChunk) error, wor
 	return ctx.Err()
 }
 
+func fcIncompressible(enc *zstd.Encoder, raw []byte) bool {
+	const slice = 1 << 10
+	if len(raw) < 16<<10 {
+		return false
+	}
+	buf := fcBorrowChunk(3*slice + enc.MaxEncodedSize(3*slice))
+	sample := (*buf)[:3*slice]
+	copy(sample, raw[:slice])
+	copy(sample[slice:], raw[(len(raw)-slice)/2:][:slice])
+	copy(sample[2*slice:], raw[len(raw)-slice:])
+	n := len(enc.EncodeAll(sample, (*buf)[len(sample):len(sample)]))
+	fcReleaseChunk(buf)
+	return n >= 2950
+}
+
 func fcCompressChunk(job *fcChunkJob) error {
 	if job.entry.compLen != 0 {
-		return nil // An intact, output-aligned parent chunk is already packed.
+		if job.cached != nil {
+			return nil
+		}
+		if err := job.decode(true); err != nil {
+			return fmt.Errorf("Firecracker parent chunk at %d: %w", job.entry.guestOffset, err)
+		}
+		return nil
 	}
 	enc, _ := fcChunkEncoderPool.Get().(*zstd.Encoder)
 	if enc == nil {
@@ -1372,24 +1407,31 @@ func fcCompressChunk(job *fcChunkJob) error {
 	}
 	raw := *job.data
 	job.entry.checksum = crc32.Checksum(raw, fcChunkCRC)
-	dst := fcBorrowChunk(enc.MaxEncodedSize(len(raw)))
-	*dst = enc.EncodeAll(raw, (*dst)[:0])
-	fcChunkEncoderPool.Put(enc)
-	if len(*dst) < len(raw) {
-		job.data, dst = dst, job.data
-		job.entry.kind = fcChunkKindZstd
-	} else {
-		job.entry.kind = fcChunkKindRaw
+	job.entry.kind = fcChunkKindRaw
+	if !fcIncompressible(enc, raw) {
+		dst := fcBorrowChunk(enc.MaxEncodedSize(len(raw)))
+		*dst = enc.EncodeAll(raw, (*dst)[:0])
+		if len(*dst) < len(raw) {
+			job.raw, job.data = job.data, dst
+			job.entry.kind = fcChunkKindZstd
+		} else {
+			fcReleaseChunk(dst)
+		}
 	}
-	fcReleaseChunk(dst)
+	fcChunkEncoderPool.Put(enc)
 	job.entry.compLen = uint32(len(*job.data))
 	return nil
 }
 
 // unpack is shared by streaming restore and individual faults. The job
 // always owns exactly one buffer on return, including on decode failure.
-func (job *fcChunkJob) unpack() error {
+func (job *fcChunkJob) unpack() error { return job.decode(false) }
+
+// Carry verifies the same bytes as restore, but still needs the original
+// packed frame for output. The slot drains both buffers even on error.
+func (job *fcChunkJob) decode(carry bool) error {
 	e := job.entry
+	data := job.data
 	if e.kind == fcChunkKindZstd {
 		dec, _ := fcChunkDecoderPool.Get().(*zstd.Decoder)
 		if dec == nil {
@@ -1400,13 +1442,15 @@ func (job *fcChunkJob) unpack() error {
 				return err
 			}
 		}
-		frame := job.borrowedFrame
-		if frame == nil {
-			frame = job.data
+		frame := job.data
+		data = fcBorrowChunk(int(e.rawLen))
+		if carry {
+			job.raw = data
+		} else {
 			defer fcReleaseChunk(frame)
-			job.data = fcBorrowChunk(int(e.rawLen))
+			job.data = data
 		}
-		raw, err := dec.DecodeAll(*frame, (*job.data)[:0:e.rawLen])
+		raw, err := dec.DecodeAll(*frame, (*data)[:0:e.rawLen])
 		fcChunkDecoderPool.Put(dec)
 		if err != nil {
 			return err
@@ -1415,7 +1459,7 @@ func (job *fcChunkJob) unpack() error {
 			return errors.New("Firecracker chunk decoded length mismatch")
 		}
 	}
-	if crc32.Checksum(*job.data, fcChunkCRC) != e.checksum {
+	if crc32.Checksum(*data, fcChunkCRC) != e.checksum {
 		return errors.New("Firecracker chunk CRC32C mismatch")
 	}
 	return nil
@@ -1435,15 +1479,17 @@ type fcWarmChunk struct {
 	raw []byte
 }
 
-func (w *fcChunkWarmup) keep(off int64, raw []byte) {
-	w.chunks = append(w.chunks, fcWarmChunk{off, raw})
-	w.remaining -= int64(len(raw))
-}
-
-func (w *fcChunkWarmup) retain(off int64, raw []byte) {
-	if int64(len(raw)) <= w.remaining {
-		w.keep(off, bytes.Clone(raw))
+func (w *fcChunkWarmup) retain(job *fcChunkJob) {
+	e := job.entry
+	if e.kind != fcChunkKindZstd || !job.hot || int64(e.rawLen) > w.remaining {
+		return
 	}
+	raw := job.cached
+	if raw == nil {
+		raw, job.raw = *job.raw, nil // transfer ownership out of the ring
+	}
+	w.chunks = append(w.chunks, fcWarmChunk{e.guestOffset, raw})
+	w.remaining -= int64(len(raw))
 }
 
 func (w *fcChunkWarmup) publish(sum string) error {
@@ -1465,40 +1511,18 @@ func (w *fcChunkWarmup) publish(sum string) error {
 // Verify each carried entry even when no warmup budget remains.
 func (w *fcChunkWarmup) carry(parent *fcChunkLayer, index int, hot bool, submit fcSubmitChunk) error {
 	e := parent.entries[index]
+	job := fcChunkJob{entry: e, hot: hot}
+	if e.kind == fcChunkKindZstd && w.cache != nil && int64(e.rawLen) <= w.cache.maxBytes {
+		key := SharedChunkKey{CompressedSHA256: parent.digest, ChunkIdx: uint32(index)}
+		job.cached, _ = w.cache.s3.Get(key)
+	}
+	// Even on a decoded hit, preserve the exact parent frame on the wire.
 	packed, err := e.readPacked(parent.file)
 	if err != nil {
 		return err
 	}
-	keep := (hot || e.kind == fcChunkKindRaw) && int64(e.rawLen) <= w.remaining
-	if w.cache != nil && int64(e.rawLen) <= w.cache.maxBytes {
-		key := SharedChunkKey{CompressedSHA256: parent.digest, ChunkIdx: uint32(index)}
-		if raw, ok := w.cache.s3.Get(key); ok {
-			if keep {
-				w.keep(e.guestOffset, raw)
-			}
-			return submit(e, packed)
-		}
-	}
-	job := fcChunkJob{entry: e, data: packed}
-	if e.kind == fcChunkKindZstd {
-		job.borrowedFrame = packed
-		job.data = fcBorrowChunk(int(e.rawLen))
-	}
-	if err := job.unpack(); err != nil {
-		if job.data != packed {
-			fcReleaseChunk(job.data)
-		}
-		fcReleaseChunk(packed)
-		return fmt.Errorf("Firecracker parent chunk at %d: %w", e.guestOffset, err)
-	}
-	if e.kind == fcChunkKindRaw {
-		w.retain(e.guestOffset, *packed)
-	} else if keep {
-		w.keep(e.guestOffset, *job.data)
-	} else {
-		fcReleaseChunk(job.data)
-	}
-	return submit(e, packed)
+	job.data = packed
+	return submit(job)
 }
 
 func encodeChunkedDiffPayload(ctx context.Context, dir string, current, base *fcImage, dirtyRAM bool) (fcHibernationPayload, error) {
@@ -1509,7 +1533,7 @@ func fcEncodeMemChunked(ctx context.Context, dir string, current, base *fcImage,
 	p := fcHibernationPayload{File: "mem.diff.zst"}
 	scan := fcDiffScan{dirtyRAM: s.dirtyRAM, allowFiemap: true, splitBlocks: true, hotChunks: s.hotChunks, removed: s.removed}
 	if parentImg != nil {
-		if err := parentImg.verifySHA256(ctx, s.parent.CompressedBytes, s.parent.CompressedSHA256); err != nil {
+		if err := parentImg.verifyCachedSHA256(ctx, s.parent.CompressedBytes, s.parent.CompressedSHA256); err != nil {
 			return p, err
 		}
 		scan.parent = &fcChunkLayer{file: parentImg.File}
@@ -1522,7 +1546,7 @@ func fcEncodeMemChunked(ctx context.Context, dir string, current, base *fcImage,
 		return p, err
 	}
 	defer out.Close()
-	drop, err := NewPageCacheDropWriter(out, PageCacheIsolatorOptions{MinDropBytes: fcDiffMinDropBytes})
+	drop, err := NewPageCacheDropWriter(out, fcLocalMemDropOptions(s.resources.ObservePhysicalMemory(ctx)))
 	if err != nil {
 		return p, err
 	}
@@ -1542,11 +1566,18 @@ func fcEncodeMemChunked(ctx context.Context, dir string, current, base *fcImage,
 			return p, err
 		}
 	}
-	if err = out.Sync(); err != nil {
+	p.CompressedSHA256 = compressed.SumHex()
+	if err = finishFCPayload(out, &p); err != nil {
 		return p, err
 	}
-	p.CompressedSHA256 = compressed.SumHex()
 	return p, warm.publish(p.CompressedSHA256)
+}
+
+func fcLocalMemDropOptions(mem PhysicalMemoryObservation, ok bool) PageCacheIsolatorOptions {
+	if ok && mem.AvailableBytes >= 2<<30 {
+		return PageCacheIsolatorOptions{MinDropBytes: fcDiffLocalMemMinDropBytes, ChunkBytes: 16 << 20}
+	}
+	return PageCacheIsolatorOptions{MinDropBytes: fcDiffMinDropBytes}
 }
 
 func writeFCChunkStream(ctx context.Context, w io.Writer, p *fcHibernationPayload, current, base *fcImage, scan fcDiffScan, warm *fcChunkWarmup) error {
@@ -1576,11 +1607,11 @@ func writeFCChunkStream(ctx context.Context, w io.Writer, p *fcHibernationPayloa
 				}
 				var buf *[]byte
 				if !zero {
-					warm.retain(off, data[:n])
 					buf = fcBorrowChunk(n)
 					copy(*buf, data[:n])
 				}
-				if err := submit(fcChunkEntry{guestOffset: off, rawLen: uint32(n)}, buf); err != nil {
+				e := fcChunkEntry{guestOffset: off, rawLen: uint32(n)}
+				if err := submit(fcChunkJob{entry: e, data: buf, hot: true}); err != nil {
 					return err
 				}
 				off, data = off+int64(n), data[n:]
@@ -1592,6 +1623,7 @@ func writeFCChunkStream(ctx context.Context, w io.Writer, p *fcHibernationPayloa
 	packed := int64(fcChunkHeaderSize)
 	consume := func(job *fcChunkJob) error {
 		e := job.entry
+		warm.retain(job)
 		p.DataBytes += int64(e.rawLen)
 		if e.kind == fcChunkKindZero && len(entries) > 0 {
 			prev := &entries[len(entries)-1]
@@ -1685,7 +1717,7 @@ func decodeChunkedFCPayload(ctx context.Context, in *fcImage, p fcHibernationPay
 					return err
 				}
 			}
-			if err := submit(e, buf); err != nil {
+			if err := submit(fcChunkJob{entry: e, data: buf}); err != nil {
 				return err
 			}
 		}
@@ -1836,6 +1868,7 @@ type fcHibernationSource struct {
 	removed            []firecracker.OverlayRange
 	hotChunks          []uint64 // sealed wake order for physical layout and cache admission
 	cache              *SharedChunkCache
+	resources          *NodeResources
 	parentMemDiffPath  string
 	parent             *fcHibernationPayload
 }
@@ -2156,6 +2189,35 @@ type fcMaterialization struct {
 	memDir, rootfsDir string
 	keepParent        bool
 	skipMem           bool
+}
+
+// Only for exclusive staging outputs. Sync the permission change with the
+// contents, then witness the final inode, not a fresh lookup by name.
+func finishFCPayload(out *os.File, p *fcHibernationPayload) error {
+	seal := p.File == "mem.diff.zst" || p.File == "rootfs.diff.zst" || p.File == "snapshot.state.zst"
+	if seal {
+		if err := out.Chmod(0400); err != nil {
+			return err
+		}
+	}
+	if err := out.Sync(); err != nil {
+		return err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(int(out.Fd()), &st); err != nil {
+		return err
+	}
+	if !seal {
+		p.CompressedBytes = st.Size
+		return nil
+	}
+	stamp, ok := fcStampFromStat(&st)
+	if !ok || stamp.mode&0777 != 0400 || p.CompressedBytes != 0 && stamp.size != p.CompressedBytes {
+		return errors.New("invalid Firecracker sealed capture")
+	}
+	p.CompressedBytes = stamp.size
+	fcSealedCaptureCache.store(stamp, false, p.CompressedSHA256)
+	return nil
 }
 
 func finishFCOutput(out *os.File, mode os.FileMode, size int64) error {

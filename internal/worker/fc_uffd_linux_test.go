@@ -304,6 +304,7 @@ func TestFCUFFDChunkAdmissionCannotFallBackToDecodedOverlay(t *testing.T) {
 
 	// Change the magic to a zstd frame after admission without changing size.
 	// A fresh format probe would create an uncharged overlay before failing.
+	fcMust(t, os.Chmod(path, 0600))
 	fcPut(t, path, 0, []byte{0x28, 0xb5, 0x2f, 0xfd})
 	vmDir := t.TempDir()
 	created := fcWatchCreations(t, vmDir)
@@ -409,8 +410,8 @@ func TestFCUFFDLayeredOverlayRestore(t *testing.T) {
 		fcMust(t, err)
 		t.Cleanup(func() { fcMust(t, b.Close()) })
 		if id == "child" {
-			fcAssertImage(t, filepath.Join(vm, fcParentMemName), fcBytes(t, diffs[0].Path), 0600)
-			fcAssertImage(t, filepath.Join(vm, "parent-mem-1.diff.zst"), fcBytes(t, diffs[1].Path), 0600)
+			fcAssertImage(t, filepath.Join(vm, fcParentMemName), fcBytes(t, diffs[0].Path), 0400)
+			fcAssertImage(t, filepath.Join(vm, "parent-mem-1.diff.zst"), fcBytes(t, diffs[1].Path), 0400)
 		}
 		return b
 	}
@@ -681,7 +682,7 @@ func TestFCUFFDChunkParityAndRebase(t *testing.T) {
 				t.Fatalf("expected just the base and parent descriptors: %d -> %d", before, got)
 			}
 			parent := filepath.Join(vmDir, fcParentMemName)
-			fcAssertImage(t, parent, fcBytes(t, diff), 0600)
+			fcAssertImage(t, parent, fcBytes(t, diff), 0400)
 			fcMust(t, os.RemoveAll(dir))
 			fcCheckChunkBatches(t, pinned, want)
 			fcMust(t, pinned.Close())
@@ -775,12 +776,18 @@ func TestFCUFFDChunkTryReadAt(t *testing.T) {
 			t.Fatalf("cold read not deferred: ok=%t err=%v stats=%+v", ok, err, b.Stats())
 		}
 		const off = 2 * fcDiffChunkSize
-		if ok, err := b.TryReadAt(buf[off:3*fcDiffChunkSize], off); !ok || err != nil || !bytes.Equal(buf[off:3*fcDiffChunkSize], want[off:3*fcDiffChunkSize]) {
-			t.Fatalf("zero/base spans: ok=%t err=%v", ok, err)
+		if ok, err := b.TryReadAt(buf[off:3*fcDiffChunkSize], off); ok || err != nil {
+			t.Fatalf("disk extent served inline: ok=%t err=%v", ok, err)
 		}
 		fcMust(t, b.ReadAt(buf, 0))
+		if !bytes.Equal(buf, want) {
+			t.Fatal("worker read did not compose the full window")
+		}
 		clear(buf)
-		if ok, err := b.TryReadAt(buf, 0); !ok || err != nil || !bytes.Equal(buf, want) || b.Stats().FaultCount != 3 {
+		if ok, err := b.TryReadAt(buf, 0); ok || err != nil {
+			t.Fatalf("raw chunk served inline: ok=%t err=%v", ok, err)
+		}
+		if ok, err := b.TryReadAt(buf[fcDiffChunkSize:off], fcDiffChunkSize); !ok || err != nil || !bytes.Equal(buf[fcDiffChunkSize:off], want[fcDiffChunkSize:off]) || b.Stats().FaultCount != 2 {
 			t.Fatalf("resident read: ok=%t err=%v stats=%+v", ok, err, b.Stats())
 		}
 	}
@@ -868,7 +875,7 @@ func TestFCUFFDChunkWindows(t *testing.T) {
 		off, window, page, n int64
 		zero                 bool
 	}{
-		{page, 2 * chunk, page, chunk - page, false},
+		{page, 2 * chunk, page, 2*chunk - page, false},
 		{chunk, 2 * chunk, page, chunk, false},
 		{2 * chunk, chunk, page, 2 * page, true},
 		{2 * chunk, chunk, 4 * page, 4 * page, false},
@@ -994,6 +1001,7 @@ func TestFCUFFDChunkCacheAndPrefetch256M(t *testing.T) {
 		t.Fatal("cached a chunk larger than the cap")
 	}
 	// A cached spatial neighbor must still work without any file reads.
+	fcMust(t, os.Chmod(path, 0600))
 	fcMust(t, os.Truncate(path, 32))
 	fcMust(t, read(small, buf, page))
 	fcMust(t, read(small, buf, 2*chunk+page))
@@ -1030,6 +1038,7 @@ func fcSealTestChunks(wire []byte, indexOff int, p *fcHibernationPayload) {
 func TestFCChunkMalformedIndexBothReaders(t *testing.T) {
 	const chunk, page = 64 << 10, fcSparsePageSize
 	base, path, good, _ := fcTestChunkWire(t)
+	fcMust(t, os.Chmod(path, 0600))
 	original := fcBytes(t, path)
 	le := binary.LittleEndian
 	footer := len(original) - 88
@@ -1136,6 +1145,7 @@ func TestFCChunkMalformedIndexBothReaders(t *testing.T) {
 func TestFCChunkCorruptDataBothReaders(t *testing.T) {
 	const chunk = 64 << 10
 	base, path, good, _ := fcTestChunkWire(t)
+	fcMust(t, os.Chmod(path, 0600))
 	original := fcBytes(t, path)
 	index := int(binary.LittleEndian.Uint64(original[len(original)-88:]))
 	for _, tc := range []struct {
@@ -1151,9 +1161,9 @@ func TestFCChunkCorruptDataBothReaders(t *testing.T) {
 			wire[tc.at] ^= 0xff
 			fcSealTestChunks(wire, index, &p)
 			fcMust(t, os.WriteFile(path, wire, 0600))
-			b := fcOpenTestChunks(t, base, path, p, fcChunkTestSize)
+			b := fcOpenTestChunks(t, base, path, p, fcChunkTestSize, withReadyPrefill)
 			b.wg.Wait()
-			if len(b.cache) != tc.faulty {
+			if len(b.cache) != 0 || len(b.ready) != tc.faulty {
 				t.Fatalf("prefetch cached corrupt bytes or read past corruption: %d entries", len(b.cache))
 			}
 			off := int64(tc.faulty * chunk)
@@ -1189,6 +1199,7 @@ func TestFCChunkAdjacentZeroRuns(t *testing.T) {
 	wire = append(wire[:zero+32:zero+32], append(second, wire[zero+32:]...)...)
 	le.PutUint64(wire[len(wire)-80:], 5)
 	fcSealTestChunks(wire, index, &p)
+	fcMust(t, os.Chmod(path, 0600))
 	fcMust(t, os.WriteFile(path, wire, 0600))
 	b := fcOpenTestChunks(t, base, path, p, fcChunkTestSize, withChunkPrefetchBudget(0))
 	fcMust(t, os.Truncate(path, 0))
@@ -1902,7 +1913,7 @@ func TestFCUFFDCompactRestoreDoesNotMaterializeRAM(t *testing.T) {
 	}
 	fcAssertImage(t, d.input.State, []byte("captured state"), firecracker.RestoreInputMode)
 	fcAssertImage(t, disk, wantDisk, 0600)
-	fcAssertImage(t, filepath.Join(f.vmDir(i.ID), fcParentMemName), wire, 0600)
+	fcAssertImage(t, filepath.Join(f.vmDir(i.ID), fcParentMemName), wire, 0400)
 	origin, err := f.readVMOrigin(i.ID)
 	fcMust(t, err)
 	if !origin.DetachedBacking || origin.ParentMemPayload == nil || *origin.ParentMemPayload != m.MemPayload || origin.BaseSnapshotID != m.BaseSnapshotID {

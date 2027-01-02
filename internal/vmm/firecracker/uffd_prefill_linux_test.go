@@ -15,6 +15,101 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+type uffdReadyTestBacking struct {
+	UFFDBacking
+	queue     chan *UFFDReadyChunk
+	released  chan *UFFDReadyChunk
+	cancelled chan struct{}
+}
+
+func (b *uffdReadyTestBacking) TryPopReady() (*UFFDReadyChunk, bool) {
+	select {
+	case c, ok := <-b.queue:
+		return c, !ok
+	default:
+		return nil, false
+	}
+}
+
+func (b *uffdReadyTestBacking) ReleaseReady(c *UFFDReadyChunk) { b.released <- c }
+func (b *uffdReadyTestBacking) CancelPrefill()                 { close(b.cancelled) }
+
+func TestUFFDReadyPrefillHandoff(t *testing.T) {
+	page := int64(os.Getpagesize())
+	slab := (&uffdSession{UFFDHandler: new(UFFDHandler)}).buffer(6 * page)
+	for i := range slab {
+		slab[i] = byte(int64(i)/page + 1)
+	}
+	clear(slab[page : 2*page])
+	for _, stop := range []string{"seal", "unmap", "shutdown", "drained"} {
+		t.Run(stop, func(t *testing.T) {
+			b := &uffdReadyTestBacking{
+				UFFDBacking: uffdOpen(t, uffdFile(t, 6, map[int]byte{5: 6})),
+				queue:       make(chan *UFFDReadyChunk, 1), released: make(chan *UFFDReadyChunk, 2), cancelled: make(chan struct{}),
+			}
+			probe := &uffdPrefillProbe{entered: make(chan uffdCall), result: make(chan uffdResult), stop: make(chan struct{})}
+			h, err := StartUFFDHandler(filepath.Join(t.TempDir(), "ready.sock"), b, UFFDOptions{PrefillMaxBytes: -1}, withUFFDOps(probe))
+			uffdMust(t, err)
+			defer h.Close()
+			defer close(probe.stop)
+			peer := uffdAttach(t, h, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: uint64(len(slab))})
+			defer unix.Close(peer)
+			expect := func(first, count int64) {
+				t.Helper()
+				select {
+				case c := <-probe.entered:
+					if c.addr != uffdTestAddr+uint64(first*page) || !bytes.Equal(c.data, slab[first*page:(first+count)*page]) {
+						t.Fatalf("unexpected COPY %#x+%d, want %d+%d pages", c.addr, c.length, first, count)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("poller stalled")
+				}
+			}
+			// An empty, open ring must not delay demand. A removed page and
+			// this resident page also split the subsequent speculative run.
+			uffdSendEvents(t, peer, uffdMsg{event: UFFD_EVENT_REMOVE, arg: [3]uint64{uffdTestAddr + uint64(3*page), uffdTestAddr + uint64(4*page)}}, uffdFault(5))
+			expect(5, 1)
+			chunk := &UFFDReadyChunk{Data: slab}
+			b.queue <- chunk
+			close(b.queue)
+			probe.result <- uffdResult{count: page}
+			expect(0, 1) // second page is all zero
+			probe.result <- uffdResult{count: page}
+			expect(2, 1)
+			select {
+			case <-b.released:
+				t.Fatal("released source during COPY")
+			default:
+			}
+			switch stop {
+			case "seal":
+				h.SealPrefill()
+			case "unmap":
+				uffdSendEvents(t, peer, uffdMsg{event: UFFD_EVENT_UNMAP, arg: [3]uint64{uffdTestAddr + uint64(4*page), uffdTestAddr + uint64(5*page)}})
+			case "shutdown":
+				uffdMust(t, unix.Shutdown(peer, unix.SHUT_WR))
+			}
+			probe.result <- uffdResult{count: page}
+			if stop == "drained" {
+				expect(4, 1)
+				probe.result <- uffdResult{count: page}
+			}
+			uffdWait(t, b.cancelled)
+			uffdMust(t, h.Close())
+			if len(b.released) != 1 || <-b.released != chunk {
+				t.Fatal("lost or double-released ready buffer")
+			}
+			want := uint64(2)
+			if stop == "drained" {
+				want++
+			}
+			if stats := h.Stats(); stats.PrefillPages != want || stats.PrefillIoctls != want || stats.Faults != 1 || stats.Errors != 0 {
+				t.Fatalf("wrong demand/prefill accounting: %+v", stats)
+			}
+		})
+	}
+}
+
 func TestUFFDHotProfileOverflowKeepsReactiveReads(t *testing.T) {
 	const page = 4096
 	slab := bytes.Repeat([]byte{0x51}, UFFDHotChunkSize)
