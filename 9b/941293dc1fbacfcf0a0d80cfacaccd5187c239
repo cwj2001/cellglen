@@ -1,0 +1,19 @@
+internal/vmm/firecracker/uffd_linux.go
+  s_4800bb55c772be::t_38af5ec35b6c07 605-607,832,990-992,1310-1311,1313-1321
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9b941293dc1fbacfcf0a0d80cfacaccd5187c239",
+  "prompts": {},
+  "sessions": {
+    "s_4800bb55c772be": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "c48b977b-a9e4-48a3-8066-c4ba620c9cfb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
