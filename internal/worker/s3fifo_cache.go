@@ -108,6 +108,23 @@ func (c *S3FIFOCache[K]) Remove(key K) {
 	}
 }
 
+// RemoveFunc retires matching residents and their admission history.
+// match runs under the cache lock and must not acquire a shard lock.
+func (c *S3FIFOCache[K]) RemoveFunc(match func(K) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key := range c.ghosts {
+		if match(key) {
+			c.forget(key)
+		}
+	}
+	for key, el := range c.items {
+		if match(key) {
+			c.drop(el)
+		}
+	}
+}
+
 // Len returns the number of resident entries.
 func (c *S3FIFOCache[K]) Len() int {
 	c.mu.Lock()

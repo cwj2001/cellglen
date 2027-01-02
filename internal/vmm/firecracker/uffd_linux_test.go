@@ -697,8 +697,8 @@ func TestUFFDOverlayPageIn(t *testing.T) {
 		t.Fatal("cross-extent read lost overlay bytes")
 	}
 	clear(buf)
-	if ok, err := b.TryReadAt(buf, 17); !ok || err != nil || !bytes.Equal(buf, want[17:]) {
-		t.Fatalf("inline overlay read: ok=%t err=%v", ok, err)
+	if ok, err := b.TryReadAt(buf, 17); ok || err != nil || !isAllZero(buf) {
+		t.Fatalf("inline overlay reached a disk extent: ok=%t err=%v", ok, err)
 	}
 	slow, err := NewOverlayUFFDBacking(struct{ UFFDBacking }{base}, extents, false)
 	uffdMust(t, err)
@@ -777,9 +777,18 @@ func TestUFFDPrefetchAndInvalidation(t *testing.T) {
 func TestUFFDRemovedPages(t *testing.T) {
 	p := uint64(os.Getpagesize())
 	mem := uffdFile(t, 3, map[int]byte{0: 1, 1: 2, 2: 3})
+	// These sequences require the first COPY to finish before REMOVE.
+	// Cold file reads instead exercise TestUFFDAsyncInvalidationAndHUP.
+	data, err := os.ReadFile(mem)
+	uffdMust(t, err)
+	resident := func() UFFDBacking {
+		b := &HotSetUFFDBacking{SparseFileUFFDBacking: uffdOpen(t, mem), Hot: new(TemplateHotSet)}
+		b.Hot.Publish(map[uint64][]byte{0: data})
+		return b
+	}
 	remove := uffdMsg{event: UFFD_EVENT_REMOVE, arg: [3]uint64{uffdTestAddr + p, uffdTestAddr + 3*p}}
 	unmap := uffdMsg{event: UFFD_EVENT_UNMAP, arg: [3]uint64{uffdTestAddr + 2*p, uffdTestAddr + 3*p}}
-	calls, _, err := uffdRun(t, uffdOpen(t, mem), nil, []uffdMsg{
+	calls, _, err := uffdRun(t, resident(), nil, []uffdMsg{
 		uffdFault(1), remove, uffdFault(0), uffdFault(1), unmap, uffdFault(2),
 	}, nil)
 	uffdMust(t, err)
@@ -789,13 +798,13 @@ func TestUFFDRemovedPages(t *testing.T) {
 	}
 
 	// A previously resident page disappeared while WAKE was stalled.
-	calls, _, err = uffdRun(t, uffdOpen(t, mem), nil, []uffdMsg{uffdFault(2), uffdFault(2), remove},
+	calls, _, err = uffdRun(t, resident(), nil, []uffdMsg{uffdFault(2), uffdFault(2), remove},
 		[]uffdResult{{int64(p), nil}, {0, unix.EAGAIN}})
 	uffdMust(t, err)
 	uffdExpectCalls(t, calls, "copy:2+1", "wake:2+1", "zero:2+1")
 
 	for _, errno := range []error{unix.EINVAL, unix.ENOTSUP} {
-		calls, _, err = uffdRun(t, uffdOpen(t, mem), nil, []uffdMsg{uffdFault(2), remove, uffdFault(2)},
+		calls, _, err = uffdRun(t, resident(), nil, []uffdMsg{uffdFault(2), remove, uffdFault(2)},
 			[]uffdResult{{int64(p), nil}, {0, errno}})
 		uffdMust(t, err)
 		uffdExpectCalls(t, calls, "copy:2+1", "zero:2+1", "copy:2+1")

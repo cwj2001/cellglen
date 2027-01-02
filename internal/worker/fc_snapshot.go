@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -287,6 +288,13 @@ func (f *Firecracker) removeSnapshotDir(id string) error {
 		}
 		if err := f.unpinSnapshotBase(d.BaseImageSHA256, id); err != nil {
 			return err
+		}
+	}
+	// Missing or incomplete captures must still be removable.
+	if m, err := readFCHibernation(dir); err == nil && m != nil && m.Mode == fcHibernationModeDiff {
+		var digest [32]byte
+		if n, err := hex.Decode(digest[:], []byte(m.MemPayload.CompressedSHA256)); err == nil && n == len(digest) {
+			f.sharedChunkCache().EvictStream(digest)
 		}
 	}
 	return os.RemoveAll(dir)

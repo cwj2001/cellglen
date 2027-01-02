@@ -94,18 +94,6 @@ func fcBuildSparseMemBacking(memPath string) (firecracker.UFFDBacking, error) {
 	return b, nil
 }
 
-// Hide TryReadAt on cold files so their reads run on a worker, not the poller.
-// Wrap the base rather than the chunk pager, whose resident chunks can serve inline.
-type fcAsyncMemBacking struct{ firecracker.UFFDBacking }
-
-func fcOpenAsyncMemBacking(path string) (firecracker.UFFDBacking, error) {
-	b, err := fcBuildSparseMemBacking(path)
-	if err != nil {
-		return nil, err
-	}
-	return fcAsyncMemBacking{b}, nil
-}
-
 const (
 	fcUFFDChunkCacheMaxBytes = 4 << 20
 	fcUFFDChunkPrefetchBytes = 2 << 20
@@ -239,6 +227,21 @@ func (b *fcChunkPager) resolve(off, limit int64) (fcChunkRef, int64) {
 	return fcChunkRef{layer: -1}, limit
 }
 
+// Resolve every boundary anew: even a contiguous lower run may be split
+// by an upper layer starting partway through its next chunk.
+func (b *fcChunkPager) planChunkBatch(ref fcChunkRef, off, n, limit int64) int64 {
+	limit = min(limit, 4*fcDiffChunkSize)
+	for count := 1; count < 4 && n < limit; count++ {
+		next, span := b.resolve(off+n, limit-n)
+		if next.layer != ref.layer || next.index != ref.index+count ||
+			b.layers[next.layer].entries[next.index].kind == fcChunkKindZero {
+			break
+		}
+		n += span
+	}
+	return min(n, limit)
+}
+
 func (b *fcChunkPager) PlanBatch(off, maxLen, page int64) (n int64, zero bool, err error) {
 	b.life.RLock()
 	defer b.life.RUnlock()
@@ -252,6 +255,9 @@ func (b *fcChunkPager) PlanBatch(off, maxLen, page int64) (n int64, zero bool, e
 	defer b.endDemand()
 	b.recordDemand(off)
 	ref, n := b.resolve(off, maxLen)
+	if ref.layer >= 0 && b.layers[ref.layer].entries[ref.index].kind != fcChunkKindZero {
+		n = b.planChunkBatch(ref, off, n, maxLen)
+	}
 	if n < page {
 		return page, false, nil // ReadAt composes a huge page across sources.
 	}
@@ -276,8 +282,8 @@ func (b *fcChunkPager) ReadAt(dst []byte, off int64) error {
 	return err
 }
 
-// On an inline miss the worker overwrites the whole buffer and accounts for
-// the fault, even if the poller already copied earlier spans.
+// A multi-source read commits only after the last span verifies. Inline
+// misses leave the destination untouched for the read worker.
 func (b *fcChunkPager) readAt(dst []byte, offset int64, inline bool) (ok bool, err error) {
 	if b.trace != nil {
 		span := b.trace.Start(phasetrace.CategoryUFFD, "chunk_read")
@@ -295,6 +301,9 @@ func (b *fcChunkPager) readAt(dst []byte, offset int64, inline bool) (ok bool, e
 	if offset < 0 || int64(len(dst)) > b.Size()-offset {
 		return true, io.ErrUnexpectedEOF
 	}
+	if inline && len(dst) > 4*fcDiffChunkSize {
+		return false, nil // leave huge-page scratch and assembly to a worker
+	}
 	start := b.beginDemand()
 	defer b.endDemand()
 	if !inline {
@@ -311,6 +320,22 @@ func (b *fcChunkPager) readAt(dst []byte, offset int64, inline bool) (ok bool, e
 	}()
 	for off := offset; len(dst) > 0; {
 		ref, n := b.resolve(off, int64(len(dst)))
+		if off == offset && n < int64(len(dst)) {
+			out := dst
+			if len(dst) <= fcMaxChunkSize {
+				buf := fcBorrowChunk(len(dst))
+				defer fcReleaseChunk(buf)
+				dst = *buf
+			} else {
+				dst = make([]byte, len(dst)) // huge guest page
+			}
+			scratch := dst
+			defer func() {
+				if ok && err == nil {
+					copy(out, scratch)
+				}
+			}()
+		}
 		pages := uint64(fcMaxExtents(n))
 		switch {
 		case ref.layer < 0:
@@ -339,7 +364,7 @@ func (b *fcChunkPager) readAt(dst []byte, offset int64, inline bool) (ok bool, e
 			clear(dst[:n])
 			zeroed += pages
 		default:
-			if ok, err := b.readChunk(ref, dst[:n], off, inline); !ok || err != nil {
+			if ok, err := b.readChunk(ref, dst[:n], off, inline, false); !ok || err != nil {
 				return ok, err
 			}
 			served += pages
@@ -370,12 +395,33 @@ func (b *fcChunkPager) loadChunk(file *os.File, e fcChunkEntry) (*[]byte, error)
 	return job.data, nil
 }
 
-// A nil destination is speculative. Inline reads only use resident chunks:
-// private hits copy under the lock, shared hits borrow immutable storage.
-func (b *fcChunkPager) readChunk(ref fcChunkRef, dst []byte, off int64, inline bool) (bool, error) {
+// Inline reads only use resident chunks. Raw data lives in the kernel
+// page cache, never in a private LRU or the shared decoded cache.
+func (b *fcChunkPager) readChunk(ref fcChunkRef, dst []byte, off int64, inline, prefetch bool) (bool, error) {
 	layer := &b.layers[ref.layer]
 	e := layer.entries[ref.index]
 	start := off - e.guestOffset
+	if e.kind == fcChunkKindRaw {
+		if inline {
+			return false, nil
+		}
+		if prefetch {
+			// The ready slot is private until publication. The index
+			// requires compLen == rawLen for raw entries.
+			if _, err := layer.file.ReadAt(dst, e.fileOffset); err != nil {
+				return true, err
+			}
+			b.stats.compressedBytes.Add(uint64(e.compLen))
+			return true, e.verifyCRC(dst)
+		}
+		buf, err := b.loadChunk(layer.file, e)
+		if err != nil {
+			return true, err
+		}
+		copy(dst, (*buf)[start:])
+		fcReleaseChunk(buf)
+		return true, nil
+	}
 	if b.shared != nil {
 		key := SharedChunkKey{CompressedSHA256: layer.digest, ChunkIdx: uint32(ref.index)}
 		if inline {
@@ -386,7 +432,7 @@ func (b *fcChunkPager) readChunk(ref fcChunkRef, dst []byte, off int64, inline b
 			copy(dst, data[start:])
 			return true, nil
 		}
-		data, err := b.shared.load(key, b, dst == nil, func() ([]byte, error) {
+		data, err := b.shared.load(key, b, prefetch, func() ([]byte, error) {
 			buf, err := b.loadChunk(layer.file, e)
 			if err != nil {
 				return nil, err
@@ -402,7 +448,7 @@ func (b *fcChunkPager) readChunk(ref fcChunkRef, dst []byte, off int64, inline b
 	b.mu.Lock()
 	if hit := b.cache[ref]; hit != nil {
 		v := hit.Value.(*fcCachedChunk)
-		if dst != nil && v.prefetched {
+		if !prefetch && v.prefetched {
 			v.prefetched = false
 			b.stats.prefetchHits.Add(1)
 		}
@@ -416,7 +462,7 @@ func (b *fcChunkPager) readChunk(ref fcChunkRef, dst []byte, off int64, inline b
 		return false, nil
 	}
 
-	if dst == nil && !b.waitIdle() {
+	if prefetch && !b.waitIdle() {
 		return true, os.ErrClosed
 	}
 	data, err := b.loadChunk(layer.file, e)
@@ -435,9 +481,9 @@ func (b *fcChunkPager) readChunk(ref fcChunkRef, dst []byte, off int64, inline b
 	for b.cachedBytes+n > b.maxCacheBytes {
 		b.evictOldest()
 	}
-	b.cache[ref] = b.lru.PushFront(&fcCachedChunk{ref, data, dst == nil})
+	b.cache[ref] = b.lru.PushFront(&fcCachedChunk{ref, data, prefetch})
 	b.cachedBytes += n
-	if dst == nil {
+	if prefetch {
 		b.stats.prefetched.Add(1)
 	}
 	return true, nil
@@ -447,7 +493,7 @@ func (b *fcChunkPager) Close() error {
 	b.closeOnce.Do(func() {
 		// Stop speculative work even if a foreground reader still owns life.
 		if b.stop != nil {
-			close(b.stop)
+			b.CancelPrefill()
 			b.wg.Wait()
 		}
 		b.life.Lock()
@@ -492,7 +538,7 @@ func fcOpenChunkDiff(ctx context.Context, path string, p fcHibernationPayload, s
 }
 
 func fcBuildOverlayMemBacking(ctx context.Context, baseMemPath, diffMemPath string, payload fcHibernationPayload, logicalSize int64) (firecracker.UFFDBacking, error) {
-	base, err := fcOpenAsyncMemBacking(baseMemPath)
+	base, err := fcBuildSparseMemBacking(baseMemPath)
 	if err != nil {
 		return nil, err
 	}
@@ -521,7 +567,7 @@ func (src LayeredDiffSource) open(ctx context.Context, size int64) (*fcImage, er
 	if in == nil {
 		return nil, errors.New("layered Firecracker memory requires FCSDC1 diffs")
 	}
-	if err := in.verifySHA256(ctx, src.Payload.CompressedBytes, src.Payload.CompressedSHA256); err != nil {
+	if err := in.verifyCachedSHA256(ctx, src.Payload.CompressedBytes, src.Payload.CompressedSHA256); err != nil {
 		return nil, errors.Join(err, in.Close())
 	}
 	return in, nil
@@ -535,7 +581,7 @@ func fcBuildLayeredOverlayMemBacking(ctx context.Context, baseMemPath string, di
 	if len(diffs) < 2 || len(diffs) > fcMaxUFFDDiffLayers {
 		return nil, fmt.Errorf("invalid Firecracker memory diff layer count %d", len(diffs))
 	}
-	base, err := fcOpenAsyncMemBacking(baseMemPath)
+	base, err := fcBuildSparseMemBacking(baseMemPath)
 	if err != nil {
 		return nil, err
 	}
@@ -562,7 +608,7 @@ func fcLayeredMemBacking(ctx context.Context, base firecracker.UFFDBacking, size
 		}
 		layers[i] = layer
 	}
-	b, err := NewLayeredChunkUFFDBacking(base, layers, size, withSharedChunkCache(cache), withHotChunkRecorder(hint))
+	b, err := NewLayeredChunkUFFDBacking(base, layers, size, withSharedChunkCache(cache), withHotChunkRecorder(hint), withReadyPrefill)
 	if err != nil {
 		return nil, err
 	}
@@ -665,6 +711,11 @@ func fcOpenUFFDOverlay(ctx context.Context, source string, m *fcHibernationMetad
 		if err != nil {
 			return nil, err
 		}
+		if chunks != nil {
+			if err := chunks.verifyCachedSHA256(ctx, m.MemPayload.CompressedBytes, m.MemPayload.CompressedSHA256); err != nil {
+				return nil, errors.Join(err, chunks.Close())
+			}
+		}
 		return &fcUFFDOverlay{meta: m, base: base, path: path, chunks: chunks}, nil
 	}
 	ancestors, err := m.memoryAncestors(ctx, source)
@@ -727,7 +778,35 @@ func (base *fcVerifiedBase) pinMemAt(cache *fcTemplateHotCache, now time.Time) (
 	if err != nil {
 		return nil, errors.Join(err, file.Close())
 	}
-	return fcAsyncMemBacking{b}, nil
+	return b, nil
+}
+
+// Keep the writer pinned until the read-only pager descriptor is proven
+// to refer to the same clone. Permissions are not a digest witness.
+func fcCloneParent(ctx context.Context, base *fcVerifiedBase, src *fcImage, out *os.File, p fcHibernationPayload) (*os.File, error) {
+	if err := checkpointstore.CloneFileCoW(ctx, src.File, out, p.CompressedBytes); err != nil {
+		return nil, err
+	}
+	if err := errors.Join(finishFCOutput(out, 0400, p.CompressedBytes), src.unchanged(), base.unchanged(), ctx.Err()); err != nil {
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(int(out.Fd()), &st); err != nil {
+		return nil, err
+	}
+	parent, err := openFCImage(out.Name(), os.O_RDONLY, p.CompressedBytes)
+	if err != nil {
+		return nil, err
+	}
+	stamp, ok := fcStampFromStat(&parent.before)
+	original, valid := fcStampFromStat(&st)
+	if !ok || !valid || stamp != original || stamp.mode&0777 != 0400 || stamp.size != p.CompressedBytes {
+		return nil, errors.Join(errors.New("Firecracker parent changed during pin"), parent.Close())
+	}
+	if p.CompressedBytes <= 256<<20 {
+		_ = unix.Fadvise(int(parent.Fd()), 0, 0, unix.FADV_WILLNEED)
+	}
+	return parent.File, nil
 }
 
 func (o *fcUFFDOverlay) pinLayers(ctx context.Context, vmDir string, cache *SharedChunkCache, hotset bool) (_ firecracker.UFFDBacking, err error) {
@@ -750,18 +829,19 @@ func (o *fcUFFDOverlay) pinLayers(ctx context.Context, vmDir string, cache *Shar
 			ancestor := o.ancestors[i-1]
 			name, src, p = fmt.Sprintf("parent-mem-%d.diff.zst", i), ancestor.chunks, ancestor.payload
 		}
-		file, err := os.OpenFile(filepath.Join(vmDir, name), os.O_RDWR|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+		file, err := os.OpenFile(filepath.Join(vmDir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 		if err != nil {
 			return LayeredDiffLayer{}, err
 		}
 		created = append(created, file.Name())
-		if err = checkpointstore.CloneFileCoW(ctx, src.File, file, p.CompressedBytes); err == nil {
-			err = errors.Join(finishFCOutput(file, 0600, p.CompressedBytes), src.unchanged(), o.base.unchanged(), ctx.Err())
+		parent, err := fcCloneParent(ctx, o.base, src, file, p)
+		if err = errors.Join(err, file.Close()); err != nil {
+			if parent != nil {
+				err = errors.Join(err, parent.Close())
+			}
+			return LayeredDiffLayer{}, err
 		}
-		if err != nil {
-			return LayeredDiffLayer{}, errors.Join(err, file.Close())
-		}
-		return LayeredDiffLayer{File: file, Payload: p}, nil
+		return LayeredDiffLayer{File: parent, Payload: p}, nil
 	})
 }
 
@@ -774,7 +854,6 @@ func (f *Firecracker) pinMemOverlay(ctx context.Context, vmDir string, overlay *
 	p, size := overlay.meta.MemPayload, overlay.meta.MemLogicalBytes
 	base, src := overlay.base, overlay.chunks
 	var layer fcChunkLayer
-	access := os.O_WRONLY
 	if src != nil {
 		if base.mem.before.Size != size {
 			return nil, errors.New("Firecracker UFFD base size mismatch")
@@ -784,18 +863,14 @@ func (f *Firecracker) pinMemOverlay(ctx context.Context, vmDir string, overlay *
 		if err != nil {
 			return nil, err
 		}
-		access = os.O_RDWR
 	}
 	// Keep the original compressed stream for the next hibernation even
 	// if the source bundle is retired while this VM is still running.
-	parent, err := os.OpenFile(filepath.Join(vmDir, fcParentMemName), access|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+	parent, err := os.OpenFile(filepath.Join(vmDir, fcParentMemName), os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
-		if src != nil && err == nil {
-			return // The indexed pager owns parent.
-		}
 		err = errors.Join(err, parent.Close())
 		if err != nil {
 			if backing != nil {
@@ -810,17 +885,14 @@ func (f *Firecracker) pinMemOverlay(ctx context.Context, vmDir string, overlay *
 		return nil, err
 	}
 	if src != nil {
-		if err = checkpointstore.CloneFileCoW(ctx, src.File, parent, p.CompressedBytes); err == nil {
-			err = errors.Join(finishFCOutput(parent, 0600, p.CompressedBytes), src.unchanged(), base.unchanged(), ctx.Err())
-		}
+		layer.file, err = fcCloneParent(ctx, base, src, parent, p)
 		if err != nil {
 			return nil, errors.Join(err, pinned.Close())
 		}
-		layer.file = parent
 		b := new(ChunkIndexedUFFDBacking)
 		// All VMs in this worker can share decompressed bytes from the
 		// verified fork point, even though each owns a different clone.
-		b.configure(pinned, []fcChunkOption{withSharedChunkCache(cache), withHotChunkRecorder(new(HotChunkHint))})
+		b.configure(pinned, []fcChunkOption{withSharedChunkCache(cache), withHotChunkRecorder(new(HotChunkHint)), withReadyPrefill})
 		b.trace = phasetrace.FromContext(ctx)
 		b.layers = []fcChunkLayer{layer}
 		b.start()
@@ -848,7 +920,7 @@ func (f *Firecracker) openUFFDRestoreMem(path string, templateSource bool) (fire
 	if templateSource {
 		return fcNodeTemplateHotSets.open(path, f.w.config.uffdHotsetEnabled())
 	}
-	return fcOpenAsyncMemBacking(path)
+	return fcBuildSparseMemBacking(path)
 }
 
 // The second result is true only when guarded kill proved the returned run dead.
@@ -1125,6 +1197,10 @@ func (f *Firecracker) listenUFFD(nativeID, resourceSID string, backing firecrack
 	}
 	path := filepath.Join(dir, firecracker.UFFDSocketName)
 	options.KeepPollerWarm = true
+	switch backing.(type) {
+	case *ChunkIndexedUFFDBacking, *LayeredChunkUFFDBacking:
+		options.DefaultCopyBytes = 4 * fcDiffChunkSize
+	}
 	h, err := firecracker.StartUFFDHandler(path, backing, options, m.uffdOpts...)
 	if err != nil {
 		return nil, "", err
