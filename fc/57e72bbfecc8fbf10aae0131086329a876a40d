@@ -1,0 +1,21 @@
+internal/cli/doctor_test.go
+  s_4c4f501febf796::t_aa1e2f7431c1d3 4-5,7,11-12,55-152
+internal/deploymentcheck/strict_test.go
+  s_4c4f501febf796::t_3c43a66bde2105 11,44-46,94-132
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "fc57e72bbfecc8fbf10aae0131086329a876a40d",
+  "prompts": {},
+  "sessions": {
+    "s_4c4f501febf796": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "6cf1ed25-d43b-4100-8cd9-f6cc82d30c5d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
