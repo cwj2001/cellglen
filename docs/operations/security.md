@@ -28,6 +28,7 @@ CellGlen isolates workloads in Firecracker microVMs, enforces a node-level egres
 | Credential / Identity | Permits | Must NOT be used for |
 | --- | --- | --- |
 | **Management API key (`X-API-KEY`)** | Public management routes (create, list, connect, suspend/resume, snapshots/checkpoints, audit, diagnostics, delete) | Internal node policy (`/internal/*`), per-tenant IAM, or host privileges |
+| **`SpawnCapability` token** | Scoped controller operations on the running parent's direct children (create, list, read, delete, timeout), bounded by template, network, depth, count and lifetime | Unrelated sandboxes, cluster management, or guest data-plane access |
 | **Controller-role mTLS cert** | Node RPCs, `node list/policy/drain/ready/action`, cluster administration | Data gateways or SDK clients |
 | **Node-role mTLS cert** | Authenticated heartbeats and node peer identity | Controller admin routes or impersonating another node |
 | **Gateway data-role mTLS cert** | Relaying authorized data traffic to explicitly pinned nodes | Management routes, PostgreSQL, or controller admin |
@@ -42,15 +43,19 @@ CellGlen isolates workloads in Firecracker microVMs, enforces a node-level egres
 
 ### Guest execution & host privilege separation
 
-- **Per-sandbox jail**: PID, mount, and network namespaces under dedicated UID `uidBase + slot` (no supplementary groups, `no-new-privileges`, `RLIMIT_NOFILE=256`, core dumps disabled).
-- **Files API vs. command UID**: `envd`'s Files API is root-capable even when commands default to UID `1000` — never share one sandbox token across untrusted users.
+- **Per-sandbox jail**: Private PID and mount namespaces under dedicated UID `uidBase + slot` (no supplementary groups, `no_new_privs`, `RLIMIT_NOFILE=256`, core dumps disabled). Networked VMs have a private network namespace. Air-gapped VMs have no guest NIC; a shared empty network namespace is only used with per-jail Landlock scoping of abstract Unix sockets. See [Firecracker runtime internals](../architecture/firecracker-runtime.md#host-jail-and-first-execution).
+- **Guest PID 1 and workload identity**: OCI-built templates run the native `cellglen-envd` as guest root PID 1 for boot setup and child reaping. The image's user, environment and working directory are workload defaults, not settings for the privileged agent. The Files API is root-capable regardless of the command UID — never share one sandbox token across untrusted users.
 - **Command timeouts**: `Start` RPC execution deadline terminates the guest process; `Connect` deadlines or client disconnects only stop waiting (sandbox lease is separate).
 - **Host helper jail & resident daemon**: `vmm-helper` enforces root-owned `0711` `stateDir` on a `nosuid,noexec` mount (behind root-only `0700` parent) plus `fs.protected_hardlinks=1`, owns initial Firecracker boot under policy locks, and hands `api.sock` to the unprivileged node only after verifying policy and nftables state. `cellglen-vmm-helper.service` runs as root (refusing invocation via `sudo`), authenticates peers via mutual `SO_PEERCRED`, live-reloads `/etc/cellglen/vmm-helper.json` and Firecracker/kernel artifact pins (and on `SIGHUP`), and maintains a fresh, never-reused warm blank `netns` pool (`CELLGLEN_VMM_HELPER_WARM_POOL`) drained on policy reload and shutdown.
-- **Physical quotas**: `nodeResources.disk` (`--enable-disk-quota`) enforces ext4 byte, inode, and cache budgets alongside CPU/RAM and delegated cgroup v2 `runtimeCPU` (controller write limits and disk I/O bandwidth caps are outside v0.3.0).
+### Host resource isolation and QoS
+
+- **Physical quotas**: `nodeResources.disk` (`--enable-disk-quota`) enforces ext4 byte, inode and cache budgets. Separately, `nodeResources.diskIO` requires delegated cgroup v2 `runtimeCPU` enrollment and an enforceable backing block device. The node sets and verifies per-sandbox `io.max` read/write byte-rate and IOPS ceilings on that device; this is not a filesystem space quota or a throttle for controller writes.
+- **Device QoS**: Since v0.9.1, the root helper can cap Firecracker `virtio-blk` per drive and `virtio-net` separately for ingress and egress. The `networkConnLimit` ceiling is enforced in the namespace firewall, not by the virtio device. From v0.9.2, template policy and sandbox create requests can tighten these ceilings, not widen them. These virtual-device limits complement, but do not replace, host `io.max`. See [workload QoS](../reference/configuration.md#workload-qos).
+- **OOM victim preference**: Since v0.9.1, the shipped core service units set `OOMScoreAdjust=-900`. The jailer explicitly sets the VMM's `oom_score_adj` before dropping privileges (default `+500`, configurable for new VMMs via `vmmOOMScoreAdj`) so a VM does not inherit the service's protection. The dedicated workload cgroup's memory limit contains workload memory pressure; OOM scores change victim preference, not memory limits or guarantees.
 
 ### Kernel egress enforcement, DNS proxy, and NFLOG audit
 
-- **Ceiling & DNS proxy**: root-owned `/etc/cellglen/vmm-helper.json` sets the node ceiling (`deny`/`allow`/`allowlist`; `controlAddresses` always blocked). Domain allowlists force guest DNS through `172.30.0.1:53`, rejecting protected IPs (anti-DNS-rebinding) and installing netlink-verified timed nftables sets.
+- **Ceiling & DNS proxy**: root-owned `/etc/cellglen/vmm-helper.json` sets the node ceiling (`deny`/`allow`/`allowlist`; `controlAddresses` always blocked). Domain allowlists force guest DNS through the slot's DNS proxy, reject unauthorized protected addresses and bound DNS answers by the timed nftables grants verified through Netlink read-back.
 - **Audit & updates**: `vmm-helper daemon` opens each slot's NFLOG netlink socket inside the sandbox namespace and passes the FD over `SCM_RIGHTS` to unprivileged `cellglen` for in-process netpoller multiplexing (legacy `vmm-helper net-audit` fallback drops to node UID/GID with zero capabilities); audit stores metadata only (no payloads/secrets). [Check whether a drain is required](upgrades.md#updating-etc-cellglen-vmm-helper-json-safely) before updating `/etc/cellglen/vmm-helper.json` via `sudo cellglen host policy-apply --file <FILE>` (never edit in place); `vmm-helper daemon` detects the updated policy automatically or on `SIGHUP`.
 - **Integrity & IPv6**: unverified egress enforcement records a persistent restriction blocking data access — delete the sandbox via the API to clear the restriction. IPv4 enforcement/brokering/audit are KVM-verified; routed IPv6 is opt-in and requires separate operator verification.
 
@@ -59,6 +64,10 @@ CellGlen isolates workloads in Firecracker microVMs, enforces a node-level egres
 - Static routes read caller-owned, single-link `0600` `secretFile` files (up to 16 KiB); dynamic rules resolve encrypted vault values into worker memory. The broker checks route + TLS SNI before injection and returns upstream `3xx` responses without following redirects. Audit retention is bounded and failures can leave gaps ([credential brokering](../guides/credentials.md)).
 - **Physical limit**: host injection keeps raw secrets out of guest configs and snapshot metadata, but an upstream API can still echo injected values in HTTP responses (captured in RAM/files/snapshots). Treat all captures as sensitive material.
 - **Session loss**: resolved dynamic credentials live in worker memory only; after restart or hibernation loss, matching routes fail closed until the complete network policy is reapplied.
+
+### Scoped sandbox orchestration
+
+Give a sandbox orchestrator a controller-issued `SpawnCapability`, not the deployment-wide management key. The token is authenticated by the controller and usable only while its parent is running and unexpired. Children receive no capability by default. Explicit subdelegation must narrow depth and cannot expand count, template, network or lifetime bounds. Deleting a child does not refund quota. Use the child's own sandbox token for guest access. See [scoped orchestrators](../reference/api.md#scoped-orchestrators) for the management API and [controller configuration](../reference/configuration.md#controller-server-config) for signing-key custody and rotation.
 
 <a id="declared-application-http-authority"></a>
 

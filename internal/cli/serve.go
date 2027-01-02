@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"reflect"
 	"syscall"
 	"time"
 
@@ -35,18 +34,24 @@ func watchCredentials(ctx context.Context, log *slog.Logger, watch func(context.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		watch(ctx, time.Minute, hup, func(err error) {
-			if errors.Is(err, errNodeStandbyPoolRestart) {
-				log.Warn("local credential or configuration reload failed", "reason", errNodeStandbyPoolRestart.Error())
-			} else {
-				log.Warn("local credential or configuration reload failed")
-			}
-		})
+		watch(ctx, time.Minute, hup, func(err error) { logHostConfigReloadError(log, err) })
 	}()
 	return func() {
 		signal.Stop(hup)
 		cancel()
 		<-done
+	}
+}
+
+func logHostConfigReloadError(log *slog.Logger, err error) {
+	const message = "local credential or configuration reload failed"
+	switch {
+	case errors.Is(err, errNodeStandbyPoolRestart):
+		log.Warn(message, "reason", errNodeStandbyPoolRestart.Error())
+	case errors.Is(err, server.ErrStandbyPoolRestart):
+		log.Warn(message, "reason", server.ErrStandbyPoolRestart.Error())
+	default:
+		log.Warn(message)
 	}
 }
 
@@ -159,7 +164,7 @@ func controllerHTTPServer(app http.Handler, tlsConfig *tls.Config) *http.Server 
 	}
 }
 
-func serveController(ctx context.Context, args []string, out io.Writer, logger *slog.Logger) error {
+func serveController(ctx context.Context, args []string, out io.Writer, logger *slog.Logger) (resultErr error) {
 	fs := flag.NewFlagSet("serve controller", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	configPath := fs.String("config", "", "private operator configuration JSON")
@@ -239,7 +244,7 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 	if err != nil {
 		return err
 	}
-	defer app.Close()
+	defer closeController(app, &resultErr)
 	defer watchHostConfig(lifetime, logger, app.ReloadCredentials, app.ReloadLocalConfig)()
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
@@ -261,6 +266,15 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 	}()
 	logger.Info("platform listening", "address", listener.Addr().String())
 	return waitForController(ctx, httpServer, done, app.FatalErr(), app.BeginShutdown, *drainDelay)
+}
+
+var errControllerShutdown = errors.New("controller shutdown did not complete cleanly")
+
+func closeController(app io.Closer, result *error) {
+	if err := app.Close(); err != nil {
+		// The node can return native or storage details that must not be logged.
+		*result = errors.Join(*result, errControllerShutdown)
+	}
 }
 
 func waitForController(ctx context.Context, httpServer *http.Server, done, fatal <-chan error, beginShutdown func(), drainDelay time.Duration) error {
@@ -375,11 +389,8 @@ func loadNodeReloadConfig(path string, startup nodeagent.Config, reloadHostPolic
 		cfg.ControllerIdentity != startup.ControllerIdentity && !controlstreams.AllowsName(startup.ControllerIdentities, cfg.ControllerIdentity) {
 		return nodeagent.Config{}, errors.New("invalid node reload configuration")
 	}
-	if reloadHostPolicy {
-		current, next := startup.StandbyPool, cfg.StandbyPool
-		if (current != nil && current.Enabled || next != nil && next.Enabled) && !reflect.DeepEqual(current, next) {
-			return nodeagent.Config{}, errNodeStandbyPoolRestart
-		}
+	if reloadHostPolicy && startup.StandbyPool.RequiresRestart(cfg.StandbyPool) {
+		return nodeagent.Config{}, errNodeStandbyPoolRestart
 	}
 	return cfg, nil
 }

@@ -558,7 +558,7 @@ Subcommands:
   template pull IMAGE [--as NAME] [--vcpus N] [--memory N] [--disk-size-mib N] [--no-wait]
   template delete ID
   template build --remote [--id ID] [--preset NAME | --image IMAGE] [--vcpus N] [--memory N] [--disk-size-mib N] [--with-s3fs] [--shm-mib N] [--chromium-flag FLAG]
-  template build --out ABS_DIR [--manifest-version 2|3] [--preset NAME | --image IMAGE] [--id ID] [--with-s3fs] [--vcpus N] [--memory N] [--disk-size-mib N] [--volume-slots N] [--balloon] [--dry-run]
+  template build --out ABS_DIR [--manifest-version 2|3] [--preset NAME | --image IMAGE] [--id ID] [--with-s3fs] [--vcpus N] [--memory N] [--disk-size-mib N] [--volume-slots N] [--vsock] [--balloon] [--dry-run]
 
 Options (build):
   --out ABS_DIR        New template output directory (required for local builds)
@@ -572,6 +572,7 @@ Options (build):
   --memory N           Template memory MiB 128..1048576 (default: 512; code-interpreter: 1024)
   --disk-size-mib N    Raw rootfs size MiB (default: 1024; code-interpreter: 2048)
   --volume-slots N     Local volume slots (default: 4 for built-in presets, 0 otherwise; max: 8)
+  --vsock              Capture without a guest NIC; envd uses virtio-vsock (local only)
   --balloon            Capture a balloon device with OOM deflation and statistics enabled
   --dry-run            Validate inputs and print build plan without executing
 

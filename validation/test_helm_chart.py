@@ -658,6 +658,32 @@ class HelmChartValidationTests(HelmChartTestCase):
         self.assertNotEqual(mismatch.returncode, 0)
         self.assertIn("nodeAgent.service.port", mismatch.stderr)
 
+    def test_execution_policies_follow_the_execution_role(self) -> None:
+        pool = {"enabled": True, "maxTotalStandbys": 1, "maxMemoryBytes": 1 << 30,
+                "idleTTLSeconds": 30, "templates": [{"templateId": "base", "targetCount": 1}]}
+        policies = {"standbyPool": pool, "enableRangeUffdRestore": True,
+                    "tieredDemotion": {"maxConcurrentDemotions": 3},
+                    "balloonReclaim": {"maxReclaimRatio": 0.4, "enableFreePageReporting": False}}
+        local = {"controller": {"postgres": {"enabled": False}, "replicas": 1, "nodes": []},
+                 "nodeAgent": {"enabled": False}}
+        override = {"nodeAgent": {"config": policies}}
+        remote = self.render_chart(override)
+        controller = self.extract_configmap_json(remote, "-controller-config", "controller.json")
+        node = self.extract_configmap_json(remote, "-node-agent-config", "node.json")
+        embedded = self.extract_configmap_json(self.render_chart(deep_merge(local, override)),
+                                               "-controller-config", "controller.json")
+        defaults = self.extract_configmap_json(self.render_chart(local), "-controller-config", "controller.json")
+        for key, value in policies.items():
+            self.assertNotIn(key, controller)
+            self.assertNotIn(key, defaults)
+            self.assertEqual(embedded[key], node[key])
+            self.assertEqual(embedded[key], {"maxReclaimRatio": 0.4} if key == "balloonReclaim" else value)
+
+        pool["templates"][0]["targetCount"] = 2
+        rejected = self.helm_template(deep_merge(local, override))
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("total targetCount exceeds maxTotalStandbys", rejected.stderr)
+
     def test_controller_host_namespaces_only_for_kvm(self) -> None:
         local = {"controller": {"postgres": {"enabled": False}, "replicas": 1, "nodes": []},
                  "nodeAgent": {"enabled": False, "worker": {"uffdHotset": False}}}

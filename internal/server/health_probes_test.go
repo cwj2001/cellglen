@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,8 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 func TestHealthProbePostgresAndStaticStability(t *testing.T) {
@@ -84,6 +87,68 @@ func TestShutdownWithdrawsOnlyReadiness(t *testing.T) {
 	check(probes, "/readyz?verbose&exclude=pg", 503)
 	check(probes, "/healthz", 204)
 	check(probes, "/livez", 200)
+}
+
+type shutdownTestService struct {
+	nodeagent.Service
+	close func() error
+}
+
+func (s shutdownTestService) Close() error { return s.close() }
+
+type shutdownTestResources func() error
+
+func (f shutdownTestResources) Close() error { return f() }
+
+func TestControllerShutdownSurfacesEmbeddedStandbyDrainError(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	policy, err := openClusterPolicy(ctx, Config{DataDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := newExecutionRouter(time.Minute)
+	routeCtx, revokeRoute := context.WithCancel(t.Context())
+	defer revokeRoute()
+	var drains, releases int
+	router.byID["local"] = &executionNode{
+		config:      core.NodeConfig{ID: "local"},
+		revokeRoute: revokeRoute,
+		service: shutdownTestService{close: func() error {
+			drains++
+			if routeCtx.Err() == nil {
+				t.Error("execution route remained live during the drain")
+			}
+			return worker.ErrStandbyRetirementRetry
+		}},
+	}
+	done := make(chan struct{})
+	close(done)
+	app := &Server{
+		sandboxGateway: &sandboxGateway{router: router},
+		policy:         policy,
+		cancel:         cancel,
+		observeDone:    done,
+		localResources: shutdownTestResources(func() error {
+			releases++
+			if drains != 1 {
+				t.Error("physical resource authority closed before the node drain")
+			}
+			return nil
+		}),
+	}
+	for range 2 {
+		if err := app.Close(); !errors.Is(err, worker.ErrStandbyRetirementRetry) {
+			t.Fatalf("controller lost the node's standby drain failure: %v", err)
+		}
+	}
+	if drains != 1 || releases != 1 {
+		t.Fatalf("shutdown ran more than once: drains=%d releases=%d", drains, releases)
+	}
 }
 
 func TestHealthProbeRechecksReadinessAfterPing(t *testing.T) {

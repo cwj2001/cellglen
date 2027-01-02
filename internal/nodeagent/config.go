@@ -263,7 +263,7 @@ func decodeNodeConfig(source io.Reader) (Config, error) {
 	if err := c.Conditions.Validate(); err != nil {
 		return c, err
 	}
-	if err := c.StandbyPool.validate(); err != nil {
+	if err := c.ValidateExecutionTuning(); err != nil {
 		return c, err
 	}
 	if c.AutoPauseRetentionSeconds < 0 {

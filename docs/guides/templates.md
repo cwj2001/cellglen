@@ -1,6 +1,6 @@
 # Templates
 
-A template bundles an ext4 root filesystem, Firecracker VM state, and guest memory captured after `cellglen-envd` is healthy — so sandbox creates restore a snapshot instead of cold-booting Linux. Build templates ahead of time with `cellglen template build`; each execution node serves up to 32 validated templates.
+A template bundles an ext4 root filesystem, Firecracker VM state, and guest memory captured after `cellglen-envd` is healthy — so eligible sandbox creates can restore a snapshot instead of cold-booting Linux. Build templates ahead of time with `cellglen template build`. Each execution node has one runtime limit of **4,096 validated templates total**, shared by statically configured and dynamically registered templates. The Helm values schema separately limits a static `templates` list in chart inputs to **32 entries** (for example, `nodeAgent.worker.templates`); this is not the runtime catalog limit.
 
 ## What a template contains
 
@@ -8,7 +8,7 @@ A template bundles an ext4 root filesystem, Firecracker VM state, and guest memo
 | --- | --- |
 | `rootfs.ext4` | Guest ext4 root filesystem (cloned per VM via `cp --reflink=auto --sparse=always`). |
 | `snapshot.mem`, `snapshot.state` | Firecracker Full snapshot captured with `envd` healthy and guest paused. |
-| `template.json` | Manifest pinning geometry (`vcpus`, `memMiB`, `diskSizeMB`), jail path, Firecracker/kernel/`envd` SHA-256 digests, and exact restore artifact hashes/sizes. |
+| `template.json` | Manifest pinning geometry (`vcpus`, `memMiB`, `diskSizeMB`), jail path, Firecracker/kernel/`envd` SHA-256 digests, and exact restore artifact hashes/sizes. `vsock: true` marks a snapshot captured without a guest NIC. |
 | `manifest.json` | Optional application launch plan (agent mode vs. application mode). |
 
 At startup, the worker validates every configured template against host Firecracker/kernel digests, artifact hashes/sizes (`rootfsBytes == diskSizeMB * 1048576`), and geometry (plus ext4 bytes and superblock inodes when `nodeResources.disk` is enabled via `--enable-disk-quota`). `diskSizeMB` is raw block-device size.
@@ -68,17 +68,33 @@ cellglen template build --preset base --rootfs /path/to/prepared-rootfs.ext4 \
 | `--helper`, `--envd` | Absolute paths to `vmm-helper` (`/usr/local/bin/vmm-helper`) and `cellglen-envd`. |
 | `--rootfs` | Prebuilt ext4 image with guest init + `envd` already installed (skips container build). |
 | `--slot` | Free temporary slot (`1..32767`, default `1`). The builder contacts `envd` directly without binding a host port. |
+| `--vsock` | Capture without a guest NIC; contact `envd` over virtio-vsock (default off, local builds only). |
 | `--vcpus`, `--memory`, `--disk-size-mib` | Exact geometry matching node config (defaults `1`, `512`, `1024`; `code-interpreter` defaults to `1024` MiB RAM and `2048` MiB disk). |
 | `--source`, `--group`, `--dry-run` | Custom recipe dir (`Dockerfile` + `init.sh`), optional leaf cgroup, or dry-run plan. |
 
 </details>
+
+### Capture an air-gapped template
+
+`--vsock` captures a guest with no NIC. `envd` communicates over Firecracker's jailed virtio-vsock transport. The stock recipe starts `envd` in vsock-only mode when there is no NIC. A custom `--source` recipe or prepared `--rootfs` must provide equivalent guest init (start `envd` with `-vsock-port 49983 -vsock-only` when there is no NIC); the guest kernel must support virtio-vsock.
+
+```sh
+cellglen -o json template build --preset base --vsock --id base-vsock \
+  --out "$HOME/templates/base-vsock" --dry-run
+```
+
+Both dry-run and successful build output report `vsock` (`data.vsock` in JSON). Remove `--dry-run` to capture; the resulting `template.json` records `"vsock": true` in either manifest version. The flag is not accepted with `--remote`.
+
+An air-gapped sandbox needs **deny-only egress with no network grants**. For a fresh create, request `storageMode: "none"` and `allow_internet_access: false`. Do not request application HTTP or raw TCP ports, DNS, IPv6, or credential routes. Network-backed `/dataset` mounts need a NIC. [Explicit shared directory grants](shared-directories.md) use vsock and do not need a NIC. `envd` operations such as file access and command execution still work.
+
+A running air-gapped sandbox cannot acquire a NIC through an egress update (`409`, `immutable_network_mode`). A fresh create that needs networking can cold-boot from the same template's rootfs if its init supports NIC boot, but cannot restore the no-NIC snapshot with network grants. Prefer a networked template for those workloads.
 
 ## Multiple templates on one node
 
 Building a template does not register it. Configure the complete `worker.templates[]` catalog **before the execution node's first start** (the execution journal pins the normalized catalog — changing it later requires provisioning a fresh node, publishing checkpoints, and retiring the old node cleanly):
 
 1. Capture each template (`cellglen -o json template build` prints `data.workerTemplate`).
-2. Add all entries (up to 32) to `worker.templates[]` in `node-agent.json` (or `sandboxd.json` locally). Keep `templateId` aligned with the controller's default and node-directory entry (for example `base` on a cluster bootstrapped with `--template-id base`) — changing only the worker's `templateId` causes `worker_profile_mismatch`.
+2. Add the static entries to `worker.templates[]` in `node-agent.json` (or `sandboxd.json` locally). Each static entry consumes one slot in the per-node 4,096-template limit; leave room if you also use dynamic registration. Keep `templateId` aligned with the controller's default and node-directory entry (for example `base` on a cluster bootstrapped with `--template-id base`) — changing only the worker's `templateId` causes `worker_profile_mismatch`.
 3. Start the service and verify via `cellglen template list`.
 
 ```json

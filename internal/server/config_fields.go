@@ -39,17 +39,40 @@ func DecodeConfig(data []byte) (Config, error) {
 	return decodeConfig(bytes.NewReader(data))
 }
 
-func decodeConfig(source io.Reader) (Config, error) {
+// trackRangeRestore distinguishes an omitted option from false on remote controllers.
+type trackRangeRestore struct {
+	enabled bool
+	present bool
+}
+
+func (r *trackRangeRestore) UnmarshalJSON(data []byte) error {
+	r.present = true
+	return json.Unmarshal(data, &r.enabled)
+}
+
+func decodeControllerJSON(source io.Reader) (Config, error) {
 	var cfg Config
+	fields := struct {
+		*Config
+		RangeRestore trackRangeRestore `json:"enableRangeUffdRestore"`
+	}{Config: &cfg}
 	decoder := json.NewDecoder(source)
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&cfg); err != nil {
+	if err := decoder.Decode(&fields); err != nil {
 		return cfg, err
 	}
-	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+	if err := decoder.Decode(new(any)); err != io.EOF {
 		return cfg, errors.New("configuration must contain one JSON object")
 	}
-	var err error
+	cfg.EnableRangeUFFDRestore = fields.RangeRestore.enabled
+	return cfg, cfg.validateExecutionTuning(fields.RangeRestore.present)
+}
+
+func decodeConfig(source io.Reader) (Config, error) {
+	cfg, err := decodeControllerJSON(source)
+	if err != nil {
+		return cfg, err
+	}
 	if cfg.ManagementBodyTimeoutSeconds, err = managementjson.NormalizeAllowanceSeconds(cfg.ManagementBodyTimeoutSeconds); err != nil {
 		return cfg, err
 	}
@@ -66,6 +89,30 @@ func decodeConfig(source io.Reader) (Config, error) {
 		return cfg, err
 	}
 	return cfg, validateSchedulingConfig(cfg)
+}
+
+func (cfg Config) validateExecutionTuning(rangeFieldPresent bool) error {
+	if len(cfg.Nodes) != 0 || cfg.NodeRegistry.enabled() {
+		var field string
+		switch {
+		case cfg.StandbyPool != nil:
+			field = "standbyPool"
+		case cfg.EnableRangeUFFDRestore || rangeFieldPresent:
+			field = "enableRangeUffdRestore"
+		case cfg.TieredDemotion != nil:
+			field = "tieredDemotion"
+		case cfg.BalloonReclaim != nil:
+			field = "balloonReclaim"
+		default:
+			return nil
+		}
+		return fmt.Errorf("configure %s on each remote execution node", field)
+	}
+	return (nodeagent.Config{
+		StandbyPool:    cfg.StandbyPool,
+		TieredDemotion: cfg.TieredDemotion,
+		BalloonReclaim: cfg.BalloonReclaim,
+	}).ValidateExecutionTuning()
 }
 
 // PostgresPoolLimit reserves zero for omission. A value field, unlike *int,
@@ -307,6 +354,9 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 		return cfg, err
 	}
 	remote := len(cfg.Nodes) != 0 || cfg.NodeRegistry.enabled()
+	if err := cfg.validateExecutionTuning(false); err != nil {
+		return cfg, err
+	}
 	if cfg.NodeFailover != nil && cfg.CheckpointStore == nil && (cfg.NodeFailover.Observer == nil || cfg.NodeFailover.Relocator == nil) {
 		return cfg, errors.New("nodeFailover requires a shared checkpointStore")
 	}

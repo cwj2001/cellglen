@@ -119,6 +119,7 @@ type Server struct {
 	identityStream    identityStream
 	policyStream      policyStream
 	closeOnce         sync.Once
+	closeErr          error
 	shuttingDown      atomic.Bool
 	tcpListenerFailed atomic.Bool
 	fatalErr          chan error
@@ -433,8 +434,8 @@ func (s *Server) FatalErr() <-chan error { return s.fatalErr }
 // off requests while the load balancer propagates endpoint removal.
 func (s *Server) BeginShutdown() { s.shuttingDown.Store(true) }
 func (s *Server) Close() error {
-	var err error
 	s.closeOnce.Do(func() {
+		var err error
 		s.BeginShutdown()
 		s.meterMu.Lock()
 		s.cancel()
@@ -463,17 +464,16 @@ func (s *Server) Close() error {
 		if s.policyDone != nil {
 			<-s.policyDone
 		}
-		s.closeExecution()
-		err = errors.Join(err, s.closeTelemetry())
+		err = errors.Join(err, s.closeExecution(), s.closeTelemetry())
 		if s.secrets != nil {
 			err = errors.Join(err, s.secrets.Close())
 		}
 		if s.volumes != nil {
 			err = errors.Join(err, s.volumes.store.Close())
 		}
-		err = errors.Join(err, s.policy.Close())
+		s.closeErr = errors.Join(err, s.policy.Close())
 	})
-	return err
+	return s.closeErr
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

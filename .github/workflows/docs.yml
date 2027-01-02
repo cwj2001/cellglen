@@ -7,6 +7,11 @@ on:
     branches: [main]
     paths:
       - 'docs/**'
+      - 'deploy/helm/cellglen/Chart.yaml'
+      - 'sdk/python/pyproject.toml'
+      - 'sdk/python/src/cellglen/__init__.py'
+      - 'scripts/check-versions.py'
+      - 'scripts/test_check_versions.py'
       - 'README.md'
       - 'CONTRIBUTING.md'
       - 'CHANGELOG.md'
@@ -38,6 +43,10 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: docs/package-lock.json
+      - name: Check documentation and package versions
+        run: |
+          python3 -B scripts/check-versions.py
+          python3 -B -m unittest discover -s scripts -p 'test_check_versions.py'
       - name: Install locked documentation dependencies
         run: npm --prefix docs ci --ignore-scripts --no-audit --no-fund
       - name: Check documentation links and checker boundaries

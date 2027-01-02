@@ -803,6 +803,8 @@ nodeAgent:
     sharedChunkCacheBytes: 0
     # Local template cache byte limit; zero uses the disk quota cache budget, if enabled.
     # templateCacheMaxBytes: 0
+    # Embedded SQLite controllers also read enableRangeUffdRestore, tieredDemotion,
+    # balloonReclaim and standbyPool here, even with nodeAgent.enabled: false.
     enableRangeUffdRestore: false
     # Omitted preserves authenticated request opt-in; false disables it.
     # phaseTrace: false

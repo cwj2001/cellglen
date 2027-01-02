@@ -1,19 +1,33 @@
 # CellGlen observability
 
-Start with Prometheus and Grafana. Traces and host cgroup sampling are independent opt-ins. No guest component, helper HTTP listener, or public diagnostic route is required. Apply the JSON fragments below to the named service's private configuration and restart that service; these options are not hot-reloaded.
+Start with Prometheus and Grafana. Traces and host cgroup sampling are independent opt-ins. No guest component, helper HTTP listener, or public diagnostic route is required. Apply the fragments below to the named services' private configuration and restart the services to enable the examples. Scrape token contents can rotate without a restart.
 
 ## Scrapes and alerts
 
-Use HTTPS and a trusted CA. In the examples, replace the `.example.test` endpoints and mount secrets read-only in Prometheus. Use a recent Prometheus with `http_headers` file support. Store each raw key alone in its file, not its SHA-256 digest. Disable redirects for authenticated scrapes.
+Use HTTPS and a trusted CA. The examples use the usual controller (`8443`), standalone gateway (`8444`) and node agent (`9443`) HTTPS listeners; substitute your deployment's addresses. Use a recent Prometheus with `http_headers` file support and disable redirects for authenticated scrapes.
+
+Configure a dedicated **read-only metrics token** on the controller and a different one on the standalone gateway. Merge these fragments into their respective private JSON configurations (omit the gateway fragment if not deployed):
+
+Controller:
+```json
+{"metricsTokenFile": "/var/lib/cellglen/secrets/controller-metrics-token"}
+```
+
+Standalone gateway:
+```json
+{"metricsTokenFile": "/var/lib/cellglen/secrets/gateway-metrics-token"}
+```
+
+Each `metricsTokenFile` is a canonical absolute path to a single-link regular file owned by that service's UID with mode `0600`. Store one high-entropy raw token (up to 4 KiB), not its digest. Mount the corresponding copies read-only in Prometheus under the paths used below. The alternative `metricsApiKeySha256` takes a 64-digit hex digest; configure only one credential source per service. Never give the scraper a controller management key.
 
 | Target | Path | Authorization |
 | --- | --- | --- |
-| Controller | `/v1/diagnostics/red/metrics` | One `X-API-KEY` or `Authorization: Bearer` with the current or accepted previous controller API key. This key also permits management; isolate the scraper. |
-| Controller, with failover enabled | `/v1/diagnostics/failover/metrics` | Same controller key. Omit this job if failover is disabled. |
-| Standalone data-gateway | `/metrics` | Set either `metricsApiKeySha256` (64 hex digits) or `metricsTokenFile` (absolute path to an owned single-link `0600` file) for a **different** high-entropy scrape key. Neither configured means no operator endpoint. Use a non-sandbox host without guest selection or upgrade headers. |
+| Controller | `/v1/diagnostics/red/metrics` | Read-only controller token. Also valid for fleet or per-node summary metrics, but not management or sandbox diagnostics. |
+| Controller, with failover enabled | `/v1/diagnostics/failover/metrics` | Same read-only controller token. Omit this job if failover is disabled. |
+| Standalone data-gateway | `/metrics` | Separate gateway metrics token. Without a metrics credential source, there is no operator endpoint. Use a non-sandbox host without guest selection or upgrade headers. |
 | Node agent | `/metrics` | Set `"metricsIdentity": "prometheus"` and issue a client certificate with that common name under the node's trusted role CA. The name must differ from node, gateway and controller identities. This role cannot issue commands. The existing authenticated, owner-pinned controller also has access. |
 
-For Prometheus Operator, use Bearer `authorization.credentials` instead of `X-API-KEY` on gateway, controller RED, failover and controller node-summary metrics GETs. Never send both. The gateway reloads the **contents** of `metricsTokenFile` every minute or on SIGHUP. A missing or invalid replacement revokes the previous token until a successful reload.
+For Prometheus Operator, use Bearer `authorization.credentials` instead of `X-API-KEY` on the token-authenticated metrics GETs. Never send both. The controller refreshes its metrics credential during periodic credential reloads and on `SIGHUP`; the gateway reloads the **contents** of `metricsTokenFile` every minute or on `SIGHUP`. A missing or invalid replacement revokes the previous scrape token until a successful reload.
 
 The controller exports its own RED metrics, not a duplicate aggregate of remote agents. In single-node mode it includes its embedded agent's host metrics. Only standalone nodes need a separate scrape. The helper's read-only `stats` RPC uses the existing authenticated Unix socket; unavailable, old or disabled daemons omit helper series rather than reporting false zeros. The node limits each RPC to 250 ms and never falls back to sudo.
 
@@ -32,22 +46,22 @@ scrape_configs:
     metrics_path: /v1/diagnostics/red/metrics
     http_headers:
       X-API-KEY:
-        files: [/etc/prometheus/secrets/controller-key]
+        files: [/etc/prometheus/secrets/controller-metrics-token]
     tls_config:
       ca_file: /etc/prometheus/tls/controller-ca.pem
     static_configs:
-      - targets: [controller.example.test:8442]
+      - targets: [controller.example.test:8443]
   - job_name: cellglen-failover
     scheme: https
     follow_redirects: false
     metrics_path: /v1/diagnostics/failover/metrics
     http_headers:
       X-API-KEY:
-        files: [/etc/prometheus/secrets/controller-key]
+        files: [/etc/prometheus/secrets/controller-metrics-token]
     tls_config:
       ca_file: /etc/prometheus/tls/controller-ca.pem
     static_configs:
-      - targets: [controller.example.test:8442]
+      - targets: [controller.example.test:8443]
   - job_name: cellglen-node
     scheme: https
     follow_redirects: false
@@ -56,13 +70,13 @@ scrape_configs:
       cert_file: /etc/prometheus/tls/prometheus.crt
       key_file: /etc/prometheus/tls/prometheus.key
     static_configs:
-      - targets: [node.example.test:8443]
+      - targets: [node.example.test:9443]
   - job_name: cellglen-gateway
     scheme: https
     follow_redirects: false
     http_headers:
       X-API-KEY:
-        files: [/etc/prometheus/secrets/gateway-key]
+        files: [/etc/prometheus/secrets/gateway-metrics-token]
     tls_config:
       ca_file: /etc/prometheus/tls/gateway-ca.pem
     static_configs:

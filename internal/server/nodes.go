@@ -78,6 +78,10 @@ func (s *Server) localNodeConfig(cfg core.NodeConfig) nodeagent.Config {
 		Conditions:                 s.cfg.Conditions,
 		SandboxMetrics:             s.cfg.SandboxMetrics,
 		CheckpointStore:            s.cfg.CheckpointStore,
+		EnableRangeUFFDRestore:     s.cfg.EnableRangeUFFDRestore,
+		TieredDemotion:             s.cfg.TieredDemotion,
+		BalloonReclaim:             s.cfg.BalloonReclaim,
+		StandbyPool:                s.cfg.StandbyPool,
 		EgressBroker:               s.cfg.EgressBroker,
 		StreamCredentialProvider:   embeddedBrokerCredentials{s},
 		StorageBindings:            s.cfg.StorageBindings,
@@ -340,13 +344,15 @@ func remoteOwnerClient(cfg Config, node core.NodeConfig, owner core.ExecutionOwn
 func (s *Server) remoteClient(node core.NodeConfig, incarnation string) (*nodeagent.Client, error) {
 	return remoteOwnerClient(s.cfg, node, core.ExecutionOwner{NodeID: node.ID, Incarnation: incarnation, Generation: 1})
 }
-func (s *Server) closeExecution() {
+func (s *Server) closeExecution() error {
+	var err error
 	if s.router != nil {
-		s.router.close()
+		err = s.router.close()
 	}
 	if s.localResources != nil {
-		s.localResources.Close()
+		err = errors.Join(err, s.localResources.Close())
 	}
+	return err
 }
 func (s *Server) applyPendingPolicy(ctx context.Context, id string) {
 	n, policy, ok := s.router.pendingPolicy(id)

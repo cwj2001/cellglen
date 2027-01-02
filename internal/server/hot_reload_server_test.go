@@ -5,15 +5,18 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/sharedfs"
 	"github.com/cwj2001/cellglen/internal/worker"
@@ -38,6 +41,137 @@ func writeReloadConfig(t *testing.T, path string, cfg Config) {
 	}
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestEmbeddedExecutionTuningConfig(t *testing.T) {
+	cfg, path := reloadConfig(t, nil)
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withFields := func(fields string) []byte {
+		return append([]byte("{"+fields+","), data[1:]...)
+	}
+	if err := os.WriteFile(path, withFields(`
+		"standbyPool":{"enabled":true,"maxTotalStandbys":2,"maxMemoryBytes":1073741824,"idleTTLSeconds":30,"templates":[{"templateId":"test","targetCount":1}]},
+		"enableRangeUffdRestore":true,
+		"tieredDemotion":{"sweepInterval":"1h","tier1MaxIdleDuration":"30m"},
+		"balloonReclaim":{"idleDwellTime":"15s","statsPollingIntervalS":2}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = NormalizeConfigFields(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := &Server{sandboxGateway: &sandboxGateway{cfg: cfg}}
+	node := app.localNodeConfig(core.NodeConfig{ID: "local", TemplateID: "test"})
+	wantStandby := &nodeagent.StandbyPoolConfig{
+		Enabled: true, MaxTotalStandbys: 2, MaxMemoryBytes: 1 << 30, IdleTTLSeconds: 30,
+		Templates: []nodeagent.StandbyTemplateConfig{{TemplateID: "test", TargetCount: 1}},
+	}
+	wantDemotion := &nodeagent.TieredDemoterConfig{SweepInterval: time.Hour, Tier1MaxIdleDuration: 30 * time.Minute}
+	wantBalloon := &nodeagent.BalloonReclaimConfig{IdleDwellTime: 15 * time.Second, StatsPollingIntervalS: 2}
+	if !node.EnableRangeUFFDRestore || !reflect.DeepEqual(node.StandbyPool, wantStandby) ||
+		!reflect.DeepEqual(node.TieredDemotion, wantDemotion) || !reflect.DeepEqual(node.BalloonReclaim, wantBalloon) {
+		t.Fatalf("wrong embedded tuning: range=%t standby=%+v demotion=%+v balloon=%+v",
+			node.EnableRangeUFFDRestore, node.StandbyPool, node.TieredDemotion, node.BalloonReclaim)
+	}
+
+	for _, tc := range []struct {
+		name, fields, want string
+	}{
+		{"standby bounds", `"standbyPool":{"enabled":true,"maxTotalStandbys":0}`, "standbyPool.maxTotalStandbys"},
+		{"standby totals", `"standbyPool":{"enabled":true,"maxTotalStandbys":1,"maxMemoryBytes":1,"idleTTLSeconds":1,"templates":[{"templateId":"test","targetCount":2}]}`, "total targetCount"},
+		{"standby typo", `"standbyPool":{"enabled":true,"maxTotalStandby":1}`, "unknown field"},
+		{"range type", `"enableRangeUffdRestore":"true"`, "cannot unmarshal"},
+		{"demotion threshold", `"tieredDemotion":{"tier1HighRAMPercent":101}`, "tieredDemotion"},
+		{"demotion duration", `"tieredDemotion":{"sweepInterval":"-1s"}`, "tieredDemotion"},
+		{"demotion typo", `"tieredDemotion":{"sweepIntervals":"1h"}`, "unknown"},
+		{"balloon sweep", `"balloonReclaim":{"sweepIntervalSeconds":-1}`, "balloonReclaim"},
+		{"balloon ratio", `"balloonReclaim":{"maxReclaimRatio":1}`, "balloonReclaim"},
+		{"balloon typo", `"balloonReclaim":{"maxReclaimRato":0.5}`, "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := DecodeConfig(withFields(tc.fields)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("invalid JSON accepted or wrong error: %v", err)
+			}
+		})
+	}
+
+	cfg.BalloonReclaim = &nodeagent.BalloonReclaimConfig{PressureLowWatermark: 0.9}
+	if _, err := NormalizeConfigFields(cfg); err == nil || !strings.Contains(err.Error(), "balloonReclaim") {
+		t.Fatalf("invalid programmatic config: %v", err)
+	}
+}
+
+func TestRemoteControllersRejectEmbeddedExecutionTuning(t *testing.T) {
+	for _, topology := range []string{"static", "registry"} {
+		t.Run(topology, func(t *testing.T) {
+			files := newControllerCA(t).identity(t, "controller")
+			base, path := reloadConfig(t, &files)
+			switch topology {
+			case "static":
+				base.Nodes = []core.NodeConfig{{ID: "node", Address: "https://node.example", TemplateID: "test",
+					CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, MaxInstances: 1, PortMin: 12000, PortMax: 12001}}
+			case "registry":
+				base.NodeRegistry = &NodeRegistryConfig{Enabled: true}
+			}
+			if _, err := NormalizeConfigFields(base); err != nil {
+				t.Fatalf("remote baseline: %v", err)
+			}
+			writeReloadConfig(t, path, base)
+			hot, err := NewServerHotReloader(path, &base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			base.APIKeySHA256 = fmtHash("new")
+			data, err := json.Marshal(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, zero := range []string{"false", "null"} {
+				raw := append([]byte(`{"enableRangeUffdRestore":`+zero+`,`), data[1:]...)
+				if _, err := DecodeConfig(raw); err == nil || !strings.Contains(err.Error(), "configure enableRangeUffdRestore on each remote execution node") {
+					t.Fatalf("explicit %s in remote JSON: %v", zero, err)
+				}
+				if err := os.WriteFile(path, raw, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := hot.Reload(); err == nil || hot.Keys.Authorize("new") || !hot.Keys.Authorize("old") {
+					t.Fatalf("explicit %s during remote reload changed credentials: %v", zero, err)
+				}
+			}
+			for _, field := range []struct {
+				name string
+				set  func(*Config)
+			}{
+				{"standbyPool", func(c *Config) { c.StandbyPool = &nodeagent.StandbyPoolConfig{Enabled: false} }},
+				{"enableRangeUffdRestore", func(c *Config) { c.EnableRangeUFFDRestore = true }},
+				{"tieredDemotion", func(c *Config) { c.TieredDemotion = &nodeagent.TieredDemoterConfig{} }},
+				{"balloonReclaim", func(c *Config) { c.BalloonReclaim = &nodeagent.BalloonReclaimConfig{} }},
+			} {
+				t.Run(field.name, func(t *testing.T) {
+					cfg := base
+					field.set(&cfg)
+					want := "configure " + field.name + " on each remote execution node"
+					if _, err := NormalizeConfigFields(cfg); err == nil || err.Error() != want {
+						t.Fatalf("remote config: got %v, want %q", err, want)
+					}
+					data, err := json.Marshal(cfg)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := DecodeConfig(data); err == nil || err.Error() != want {
+						t.Fatalf("remote JSON: got %v, want %q", err, want)
+					}
+				})
+			}
+		})
 	}
 }
 
@@ -277,6 +411,117 @@ func TestControllerReloadUpdatesOnlyColocatedPlacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(false)
+}
+
+type controllerTuningEngine struct {
+	controllerReloadEngine
+	polling chan int
+}
+
+func (e controllerTuningEngine) ConfigureBalloon(_ context.Context, _ string, cfg worker.FCBalloonConfig) (worker.FCBalloonConfigureResult, error) {
+	e.polling <- cfg.StatsPollingIntervalS
+	return worker.FCBalloonConfigureResult{}, nil
+}
+
+func (controllerTuningEngine) SetBalloonTarget(context.Context, string, int64) error {
+	return errors.New("unexpected balloon deflation")
+}
+
+func (controllerTuningEngine) GetBalloonStats(context.Context, string) (worker.FCBalloonStats, error) {
+	return worker.FCBalloonStats{}, errors.New("unexpected balloon reconciliation")
+}
+
+func TestControllerReloadEmbeddedExecutionTuning(t *testing.T) {
+	node, state := newJournalHTTPNode(t, "test", 5)
+	node.ID, node.PortMin, node.PortMax = "local", 12000, 12001
+	m, err := sharedfs.NewManager(sharedfs.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+	var scans int
+	engine := controllerTuningEngine{
+		controllerReloadEngine: controllerReloadEngine{controllerStateEngine: state, manager: m, beforeScan: func() { scans++ }},
+		polling:                make(chan int, 3),
+	}
+	f := newJournalHTTPFixture(t, node, engine, false, httptest.NewServer)
+	cfg, path := reloadConfig(t, nil)
+	cfg.APIKeySHA256 = fmtHash(f.key)
+	writeReloadConfig(t, path, cfg)
+	hot, err := NewServerHotReloader(path, &cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.app.cfg.hot = hot
+	a := f.app.router.byID["local"].service.(*nodeagent.Agent)
+	reload := func() {
+		t.Helper()
+		writeReloadConfig(t, path, cfg)
+		if err := f.app.ReloadLocalConfig(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkGuestPolling := func(want int) {
+		t.Helper()
+		created := f.request(f.public, http.MethodPost, "/v2/sandboxes", `{"templateID":"test","storageMode":"none"}`, nil, http.StatusCreated)
+		f.request(f.public, http.MethodDelete, "/sandboxes/"+created["sandboxID"].(string), "", nil, http.StatusNoContent)
+		select {
+		case got := <-engine.polling:
+			if got != want {
+				t.Fatalf("new guest balloon polling=%d, want %d", got, want)
+			}
+		default:
+			if want != 0 {
+				t.Fatalf("new guest did not enable balloon polling (want %d)", want)
+			}
+		}
+	}
+	cfg.EnableRangeUFFDRestore = true // Startup-only and must not block the live settings.
+	cfg.StandbyPool = &nodeagent.StandbyPoolConfig{} // An inactive pool can still be omitted or disabled.
+	cfg.TieredDemotion = &nodeagent.TieredDemoterConfig{SweepInterval: time.Hour}
+	cfg.BalloonReclaim = &nodeagent.BalloonReclaimConfig{StatsPollingIntervalS: 3, SweepIntervalSeconds: 60}
+	writeReloadConfig(t, path, cfg)
+	if err := f.app.ReloadCredentials(); err != nil {
+		t.Fatal(err)
+	}
+	if a.TieredDemoter() != nil || scans != 0 {
+		t.Fatal("credential rotation applied local runtime policy")
+	}
+	reload()
+	first := a.TieredDemoter()
+	if first == nil {
+		t.Fatal("SIGHUP did not enable tiered demotion")
+	}
+	checkGuestPolling(3)
+
+	cfg.StandbyPool = &nodeagent.StandbyPoolConfig{
+		Enabled: true, MaxTotalStandbys: 1, MaxMemoryBytes: 1 << 30, IdleTTLSeconds: 30,
+		Templates: []nodeagent.StandbyTemplateConfig{{TemplateID: "test", TargetCount: 1}},
+	}
+	cfg.TieredDemotion = &nodeagent.TieredDemoterConfig{SweepInterval: 2 * time.Hour}
+	cfg.BalloonReclaim.StatsPollingIntervalS = 7
+	writeReloadConfig(t, path, cfg)
+	if err := f.app.ReloadLocalConfig(); !errors.Is(err, ErrStandbyPoolRestart) {
+		t.Fatalf("standby enable did not require restart: %v", err)
+	}
+	if a.TieredDemoter() != first || scans != 1 {
+		t.Fatal("rejected standby configuration changed live policy or exports")
+	}
+	checkGuestPolling(3)
+
+	cfg.StandbyPool = nil
+	reload()
+	if next := a.TieredDemoter(); next == nil || next == first {
+		t.Fatal("demotion tuning did not replace the active generation")
+	}
+	checkGuestPolling(7)
+
+	cfg.BalloonReclaim, cfg.TieredDemotion = nil, nil
+	reload()
+	if a.TieredDemoter() != nil {
+		t.Fatal("removing live demotion config left the demoter active")
+	}
+	checkGuestPolling(0)
 }
 
 func TestControllerReloadLeavesPolicyWriterFreeDuringSharedFSScan(t *testing.T) {

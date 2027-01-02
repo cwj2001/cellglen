@@ -251,6 +251,7 @@ func (a *Agent) applyStreamPolicy(p controlstreams.PolicyBundle) error {
 }
 
 // ReloadEmbeddedPolicy keeps the embedded agent's local paths and custody.
+// StandbyPool and EnableRangeUFFDRestore remain pinned to startup.
 func (a *Agent) ReloadEmbeddedPolicy(next Config) error {
 	if !a.local {
 		return errors.New("embedded policy requires local execution")
@@ -260,6 +261,7 @@ func (a *Agent) ReloadEmbeddedPolicy(next Config) error {
 	c.MaxInstances, c.MaxAsyncQueued = next.MaxInstances, next.MaxAsyncQueued
 	c.MaxConcurrentGuestRequests, c.AutoPauseRetentionSeconds = next.MaxConcurrentGuestRequests, next.AutoPauseRetentionSeconds
 	c.SandboxMetrics, c.NodeResources.StartupOverflow = next.SandboxMetrics, next.NodeResources.StartupOverflow
+	c.BalloonReclaim, c.TieredDemotion = next.BalloonReclaim, next.TieredDemotion
 	return a.reloadLocalPolicy(c, false)
 }
 
