@@ -761,7 +761,7 @@ func redact(value any) any {
 	case map[string]any:
 		m := make(map[string]any, len(v))
 		for k, x := range v {
-			if k != "envdAccessToken" {
+			if !strings.EqualFold(k, "envdAccessToken") && !strings.EqualFold(k, "trafficAccessToken") {
 				m[k] = redact(x)
 			}
 		}

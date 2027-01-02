@@ -86,6 +86,9 @@ func (w *Worker) applicationProcessPlan(ctx context.Context, i core.Instance, pl
 	request.ContentLength = int64(len(envelope) + len(body))
 	request.Header.Set("Content-Type", "application/connect+json")
 	request.Header.Set("Connect-Protocol-Version", "1")
+	if tag == applicationTag || plan.Readiness.Kind == "command" {
+		request.Header.Set("X-Cellglen-Application-Env", "broker-v1")
+	}
 	request.Header.Set("X-Access-Token", i.AccessToken)
 	request.SetBasicAuth("root", "")
 	if wait {

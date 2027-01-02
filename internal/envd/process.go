@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -444,40 +445,30 @@ func (pm *processManager) reapOrphanedZombiesIn(procRoot string, reapFn func(int
 	return retry
 }
 
-func buildProcessEnv(cfg *ProcessConfig, u UserInfo, defaults map[string]string, isPTY bool) []string {
-	// Non-nil empty slice guarantees os/exec never falls back to envd's environment.
-	if cfg.ClearEnv {
-		env := make([]string, 0, len(cfg.Envs))
-		keys := make([]string, 0, len(cfg.Envs))
-		for k := range cfg.Envs {
-			keys = append(keys, k)
+func buildProcessEnv(cfg *ProcessConfig, u UserInfo, defaults, brokerEnvs map[string]string, isPTY bool) []string {
+	merged := cfg.Envs
+	if !cfg.ClearEnv {
+		merged = make(map[string]string, len(defaults)+len(cfg.Envs)+5)
+		merged["PATH"] = os.Getenv("PATH")
+		merged["HOME"] = u.HomeDir
+		merged["USER"] = u.Username
+		merged["LOGNAME"] = u.Username
+		if isPTY {
+			merged["TERM"] = "xterm-256color"
 		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			env = append(env, k+"="+cfg.Envs[k])
-		}
-		return env
-	}
-
-	merged := make(map[string]string, len(defaults)+len(cfg.Envs)+5)
-	merged["PATH"] = os.Getenv("PATH")
-	merged["HOME"] = u.HomeDir
-	merged["USER"] = u.Username
-	merged["LOGNAME"] = u.Username
-	if isPTY {
-		merged["TERM"] = "xterm-256color"
-	}
-	for k, v := range defaults {
-		merged[k] = v
-	}
-	for k, v := range cfg.Envs {
-		merged[k] = v
+		maps.Copy(merged, defaults)
+		maps.Copy(merged, cfg.Envs)
+	} else if brokerEnvs != nil {
+		// This is a private launch-only copy, never the registered config.
+		merged = brokerEnvs
+		maps.Copy(merged, cfg.Envs)
 	}
 	keys := make([]string, 0, len(merged))
 	for k := range merged {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	// A non-nil empty slice prevents os/exec inheriting envd's environment.
 	env := make([]string, 0, len(keys))
 	for _, k := range keys {
 		env = append(env, k+"="+merged[k])
@@ -696,6 +687,7 @@ type startProcessOpts struct {
 	user          UserInfo
 	defaultDirs   string
 	defaultEnvs   map[string]string
+	brokerEnvs    map[string]string // launch-only; never copied into the process's registered config
 	req           *StartRequest
 	procCtx       context.Context
 	procCancel    context.CancelFunc
@@ -751,7 +743,7 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 		return nil, nil, newConnectError(connectInvalidArgument, "invalid cwd")
 	}
 
-	env := buildProcessEnv(cfg, opts.user, opts.defaultEnvs, isPTY)
+	env := buildProcessEnv(cfg, opts.user, opts.defaultEnvs, opts.brokerEnvs, isPTY)
 	exePath := cfg.Cmd
 	if !cfg.ClearEnv {
 		exePath = lookupExecutableInPATH(cfg.Cmd, env)
@@ -1318,11 +1310,23 @@ func (s *Server) rpcProcessStart(w http.ResponseWriter, r *http.Request, u UserI
 		procCtx, procCancel = context.WithCancel(s.shutdownCtx)
 	}
 
-	baseDir := s.resolveBaseDir(u)
+	var defaultEnvs, brokerEnvs map[string]string
+	if req.Process != nil {
+		if !req.Process.ClearEnv {
+			defaultEnvs = s.copyDefaultEnvs()
+		} else if r.Header.Get("X-Cellglen-Application-Env") == "broker-v1" && req.PTY == nil &&
+			req.Tag != nil && (*req.Tag == "platform-application" || *req.Tag == "platform-readiness") {
+			if user, pass, ok := r.BasicAuth(); ok && user == "root" && pass == "" && s.tokens.Equals(r.Header.Get(accessTokenHeader)) {
+				brokerEnvs = s.copyBrokerEnvs()
+			}
+		}
+	}
+
 	proc, sub, err := s.procs.startProcess(startProcessOpts{
 		user:        u,
-		defaultDirs: baseDir,
-		defaultEnvs: s.copyDefaultEnvs(),
+		defaultDirs: s.resolveBaseDir(u),
+		defaultEnvs: defaultEnvs,
+		brokerEnvs:  brokerEnvs,
 		req:         &req,
 		procCtx:     procCtx,
 		procCancel:  procCancel,

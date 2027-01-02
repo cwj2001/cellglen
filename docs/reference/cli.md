@@ -12,6 +12,12 @@ cellglen sandbox list -o json
 cellglen --config /private/config.json template list
 ```
 
+### SDK environment and CA (v0.9.9+)
+
+`cellglen env [--profile NAME] [--shell sh|fish|powershell|dotenv|json]` prints SDK origins, **the management API key**, optional sandbox domain and TLS trust settings. Disable tracing and never log stdout. Use the [status-checked quickstart](../getting-started/quickstart.md). Shell formats clear a stale `E2B_DOMAIN` when switching to a profile without a domain; JSON and dotenv omit it. `cellglen ca path` and `cellglen ca print` show the selected CA path or PEM certificates.
+
+The API key is not a sandbox token. The master `X-Access-Token` works on `envd` and declared `httpPorts`; `E2b-Traffic-Access-Token` is application-only and always returns `401` on `49983`. Both must match when sent together. See [what each credential permits](../operations/security.md#what-each-credential-permits).
+
 ## Bootstrap, cluster, host, and service commands
 
 Operate on local files, PostgreSQL, or systemd (no remote client profile required). Host/service writes require root; preview supported changes with `--dry-run`.
@@ -19,6 +25,8 @@ Operate on local files, PostgreSQL, or systemd (no remote client profile require
 <a id="version-guided-bootstrap-up-daemon-roles-serve-artifacts-and-init"></a>
 
 ### Bootstrap and foreground services
+
+`init` and `up` accept repeatable `--http-port PORT`. `init` also accepts repeatable `--template-alias NAME=ID`. `up --preset code-interpreter` adds authenticated port `49999` and checks the port and launch manifest before reusing an installation. Rebuild pre-v0.9.9 interpreter images; do not use `publicAppPorts` to work around a missing declaration.
 
 | Command | Behavior |
 | --- | --- |
@@ -112,6 +120,7 @@ If `vmm-helper.json` or `host-boot.json` would change, `host setup` requires `--
 | `policy revisions` | List scope, parent, issuance time and digest for each revision, plus node acknowledgements and applied revisions. |
 | `policy rollback --revision N` | Append a new revision restoring **all scopes** as of positive revision `N`. Later cluster, canary and node changes no longer apply. |
 | `template list` | Read observed template catalog (`GET /v1/templates`). |
+| `template inspect ID [--show-dockerfile]` | Read [v3 template details](api.md#online-template-builds), including provenance and readiness for the selected generation. The table hides Dockerfile text unless requested; JSON includes the full recipe when available. Build argument values are never returned. |
 | `template build --remote [--id ID] [--preset NAME \| --image IMAGE]` · `template delete ID` | Submit a controller build and wait for terminal status, or delete a managed template. Requires [online template builds](api.md#online-template-builds). |
 | `node explain ID [--json]` | Show effective node policy, observations and custody blockers using operator mTLS. Stream and last-known-good status require a reporting node. |
 | `node cordon ID` · `node quiesce ID [--wait-timeout DURATION]` | Stop placement without eviction. Quiesce also waits for the node to empty. Both use operator mTLS. |

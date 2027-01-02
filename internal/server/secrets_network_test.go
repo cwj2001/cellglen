@@ -768,6 +768,25 @@ func TestE2BNetworkRulesSecretResolutionAndDynamicUpdate(t *testing.T) {
 	}
 	svc.mu.Unlock()
 
+	for _, body := range []string{
+		`{"allowInternetAccess":true,"allow_internet_access":true}`,
+		`{"allowInternetAccess":false,"allow_internet_access":true}`,
+		`{"allowPublicTraffic":true}`, `{"allowPublicTraffic":null}`,
+	} {
+		if resp, _ := do("PUT", "/sandboxes/"+sbID+"/network", body); resp.StatusCode != 400 {
+			t.Fatalf("accepted invalid network selectors: %s", body)
+		}
+	}
+	resp, raw = do("PUT", "/sandboxes/"+sbID+"/network", `{"allowInternetAccess":false,"allowPublicTraffic":false}`)
+	if resp.StatusCode != 204 {
+		t.Fatalf("replace network with authenticated-only traffic: %d %s", resp.StatusCode, raw)
+	}
+	svc.mu.Lock()
+	if len(svc.lastUpdateCreds) != 0 {
+		t.Fatal("replacement retained omitted credential rules")
+	}
+	svc.mu.Unlock()
+
 	// PUT /sandboxes/{id}/network with empty {} clears all egress and dynamic rules atomically.
 	resp, raw = do("PUT", "/sandboxes/"+sbID+"/network", `{}`)
 	if resp.StatusCode != 204 {

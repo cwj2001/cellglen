@@ -46,13 +46,9 @@ func newClient(p profile, authority string) (*http.Client, string, error) {
 		}
 		tc.Certificates = []tls.Certificate{pair}
 	case "management":
-		b, e := privateRead(p.ManagementKeyFile)
+		key, e = readManagementKey(p.ManagementKeyFile)
 		if e != nil {
 			return nil, "", e
-		}
-		key = strings.TrimSpace(string(b))
-		if key == "" || strings.ContainsAny(key, "\r\n\x00") {
-			return nil, "", hintErr("management API key file is empty or contains invalid characters")
 		}
 	case "data":
 	default:
@@ -65,6 +61,18 @@ func newClient(p profile, authority string) (*http.Client, string, error) {
 	}
 	return &http.Client{Transport: t, Timeout: clientTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, key, nil
 }
+func readManagementKey(path string) (string, error) {
+	b, err := privateRead(path)
+	if err != nil {
+		return "", err
+	}
+	key := strings.TrimSpace(string(b))
+	if key == "" || strings.ContainsAny(key, "\r\n\x00") {
+		return "", hintErr("management API key file is empty or contains invalid characters")
+	}
+	return key, nil
+}
+
 func closeClient(c *http.Client) { c.CloseIdleConnections() }
 func decodeResponse(b []byte) (any, error) {
 	var data any
@@ -163,8 +171,8 @@ func requestProfileJSON(ctx context.Context, p profile, authority, method, path 
 	return decoded, resp.Header, status, nil, "", 0
 }
 
-// CellGlen access tokens are 48 hex characters. Also suppress labeled
-// credentials so a proxy error can't echo a token from outside CellGlen.
+// Suppress hex access tokens (including longer traffic tokens) and labeled
+// credentials so proxy errors cannot echo either kind of secret.
 var remoteCredentialText = regexp.MustCompile(`(?i)[a-f0-9]{48}|(?:bearer[ ]+|(?:authorization|[a-z_-]*token|api[ _-]?key|password|secret)[ ]*[:=][ ]*)\S`)
 
 func safeRemoteText(text string, data any, key string, sensitive []string) bool {
@@ -187,7 +195,7 @@ func containsResponseCredential(value any, text string) bool {
 		for name, field := range v {
 			if secret, ok := field.(string); ok {
 				switch strings.ToLower(name) {
-				case "accesstoken", "envdaccesstoken", "token", "authorization", "apikey", "x-api-key", "password", "secret":
+				case "accesstoken", "envdaccesstoken", "trafficaccesstoken", "token", "authorization", "apikey", "x-api-key", "password", "secret":
 					if secret != "" && strings.Contains(text, secret) {
 						return true
 					}

@@ -52,6 +52,7 @@ var streamBuffers proxyBufferPool
 
 var strippedGatewayHeaders = [...]string{
 	textproto.CanonicalMIMEHeaderKey("X-API-KEY"),
+	guestproxy.HeaderTrafficAccessToken,
 	textproto.CanonicalMIMEHeaderKey(nodeagent.HeaderNodeID),
 	textproto.CanonicalMIMEHeaderKey(nodeagent.HeaderIncarnation),
 	textproto.CanonicalMIMEHeaderKey(nodeagent.HeaderGeneration),
@@ -296,7 +297,9 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			defer stop()
 		}
 	}
-	if selection.CookieToken {
+	if selection.TrafficToken != "" {
+		targetCtx = guestproxy.WithTrafficTokenAuth(targetCtx, selection.TrafficToken)
+	} else if selection.CookieToken {
 		targetCtx = guestproxy.WithPortCookieAuth(targetCtx, false)
 	} else if selection.SignedFile != nil {
 		targetCtx = guestproxy.WithSignedFileAuth(targetCtx, *selection.SignedFile)
@@ -397,6 +400,7 @@ func rewriteProxyRequest(request *httputil.ProxyRequest) {
 		// adds its own owner pins and selectors, never application headers.
 		out.URL.Path, out.URL.RawPath, out.URL.RawQuery, out.URL.ForceQuery = target.Path+"/", "", "", false
 		out.Header = http.Header{"Connection": {"Upgrade"}, "Upgrade": {guestproxy.TCPTunnelUpgradeProtocol}}
+		out.Trailer = nil
 		return
 	}
 	if target.Path == "" {
@@ -414,6 +418,7 @@ func rewriteProxyRequest(request *httputil.ProxyRequest) {
 	out.Host = target.Host
 	guestproxy.StripPrivateHeaders(out.Header, strippedGatewayHeaders[:])
 	guestproxy.StripPrivateHeaders(out.Trailer, strippedGatewayHeaders[:])
+	delete(out.Trailer, "X-Access-Token")
 	guestproxy.StripScopedPortCookies(out.Header)
 	guestproxy.StripScopedPortCookies(out.Trailer)
 	if selection.GuestPort != core.EnvdPort {

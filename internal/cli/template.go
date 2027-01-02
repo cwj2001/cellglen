@@ -45,6 +45,7 @@ Local build options:
   --envd ABS_FILE        Path to native guest envd binary (auto-detected from bundled share/cellglen/envd or /opt/cellglen/envd if omitted)
   --source ABS_DIR       Guest recipe directory containing Dockerfile and init.sh (browser uses only init.sh; auto-detected if omitted)
   --rootfs ABS_FILE      Optional prebuilt ext4 rootfs image (skips container/mkfs build; captures VM snapshot only)
+                         With code-interpreter it must already include the interpreter and application launcher
   --slot N               Unused temporary helper slot 1..32767 (default: 1)
   --vcpus N              Template vCPUs 1..32 (default: 1; browser: 2)
   --memory N             Template memory MiB 128..1048576 (default: 512; code-interpreter: 1024; browser: 4096)
@@ -53,13 +54,15 @@ Local build options:
   --chromium-flag FLAG   Override browser's Chromium flags; repeat for each flag
   --volume-slots N       Writable persistent volume slots captured in the snapshot (default: 4 with --preset, otherwise 0; max: 8)
   --vsock                Capture without a guest NIC; envd uses virtio-vsock (local only)
-                         Custom recipes and --rootfs images must start envd on vsock port 49983
+                         Incompatible with code-interpreter. Custom recipes and --rootfs images
+                         must start envd on vsock port 49983
   --balloon              Capture a balloon device with OOM deflation and statistics enabled
   --group PATH           Optional leaf cgroup beneath helper cgroupRoot
   --dry-run              Validate inputs, resolve recipe/envd, and print plan without executing
 `
 
 type templatePreset struct {
+	name                string
 	defaultID           string
 	baseImage           string
 	withCodeInterpreter bool
@@ -72,33 +75,32 @@ func lookupTemplatePreset(name string) (templatePreset, bool) {
 		return templatePreset{}, false
 	}
 	return templatePreset{
-		defaultID: p.DefaultID, baseImage: p.BaseImage, withCodeInterpreter: p.IncludeCodeInterpreter,
+		name: p.Name, defaultID: p.DefaultID, baseImage: p.BaseImage, withCodeInterpreter: p.IncludeCodeInterpreter,
 		memory: p.RecommendedMemoryMiB, diskSizeMiB: p.RecommendedDiskMiB,
 	}, true
 }
 
 type templateBuildOptions struct {
-	id                  string
-	out                 string
-	manifestVersion     int
-	preset              string
-	image               string
-	browser             *fctemplate.BrowserPresetSpec
-	withS3FS            bool
-	withCodeInterpreter bool
-	helper              string
-	envd                string
-	source              string
-	rootfs              string
-	slot                int
-	vcpus               int
-	memory              int
-	diskSizeMiB         int
-	volumeSlots         int
-	vsock               bool
-	balloon             bool
-	group               string
-	dryRun              bool
+	id              string
+	out             string
+	manifestVersion int
+	preset          string
+	image           string
+	browser         *fctemplate.BrowserPresetSpec
+	withS3FS        bool
+	vsock           bool
+	helper          string
+	envd            string
+	source          string
+	rootfs          string
+	slot            int
+	vcpus           int
+	memory          int
+	diskSizeMiB     int
+	volumeSlots     int
+	balloon         bool
+	group           string
+	dryRun          bool
 }
 
 type templateBuildResult struct {
@@ -230,8 +232,9 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 		if !ok {
 			return o, helpNone, hintErr("unknown --preset (supported: " + strings.Join(fctemplate.PresetNames(), ", ") + ")")
 		}
-		o.image = p.baseImage
-		o.withCodeInterpreter = p.withCodeInterpreter
+		if o.preset == fctemplate.CodeInterpreterPresetName && o.vsock {
+			return o, helpNone, hintErr("--preset code-interpreter cannot be used with --vsock")
+		}
 		if !memorySet {
 			o.memory = p.memory
 		}
@@ -376,14 +379,13 @@ func hasRecipeFiles(dir string, names []string) bool {
 	return true
 }
 
-func locateTemplateSourceForExe(explicit, exe string) (string, error) {
-	return locateTemplateRecipe(explicit, exe, false)
-}
-
-func locateTemplateRecipe(explicit, exe string, browser bool) (string, error) {
+func locateTemplateRecipe(explicit, exe string, browser, codeInterpreter bool) (string, error) {
 	names := []string{"Dockerfile", "init.sh"}
 	if browser {
 		names = names[1:]
+	}
+	if codeInterpreter {
+		names = append(names, "codeinterp_server.py")
 	}
 	if explicit != "" {
 		if !hasRecipeFiles(explicit, names) {
@@ -442,37 +444,35 @@ func executeTemplateBuild(ctx context.Context, opts templateBuildOptions, mode s
 	if _, err := os.Lstat(filepath.Join(opts.out, "template.json")); err == nil {
 		return res, "template_already_exists", 2
 	}
-	var sourceDir string
+	buildOpts := fctemplate.BuildOptions{
+		Out:             opts.out,
+		ManifestVersion: opts.manifestVersion,
+		Helper:          opts.helper,
+		Rootfs:          opts.rootfs,
+		BaseImage:       opts.image,
+		Browser:         opts.browser,
+		WithS3FS:        opts.withS3FS,
+		Vsock:           opts.vsock,
+		Slot:            opts.slot,
+		Memory:          opts.memory,
+		VCPUs:           opts.vcpus,
+		DiskMiB:         opts.diskSizeMiB,
+		VolumeSlots:     opts.volumeSlots,
+		Group:           opts.group,
+	}
+	fctemplate.ApplyPresetDefaults(&buildOpts, opts.preset)
 	if opts.rootfs == "" {
-		var err error
-		sourceDir, err = locateTemplateRecipe(opts.source, "", opts.browser != nil)
+		sourceDir, err := locateTemplateRecipe(opts.source, "", opts.browser != nil, buildOpts.WithCodeInterpreter)
 		if err != nil {
 			return res, "template_source_not_found", 2
 		}
+		buildOpts.Source = sourceDir
 	}
 	envdPath, err := locateEnvd(opts.envd)
 	if err != nil {
 		return res, "envd_not_found", 2
 	}
-	buildOpts := fctemplate.BuildOptions{
-		Out:                 opts.out,
-		ManifestVersion:     opts.manifestVersion,
-		Helper:              opts.helper,
-		Envd:                envdPath,
-		Source:              sourceDir,
-		Rootfs:              opts.rootfs,
-		BaseImage:           opts.image,
-		Browser:             opts.browser,
-		WithS3FS:            opts.withS3FS,
-		WithCodeInterpreter: opts.withCodeInterpreter,
-		Slot:                opts.slot,
-		Memory:              opts.memory,
-		VCPUs:               opts.vcpus,
-		DiskMiB:             opts.diskSizeMiB,
-		VolumeSlots:         opts.volumeSlots,
-		Vsock:               opts.vsock,
-		Group:               opts.group,
-	}
+	buildOpts.Envd = envdPath
 	if opts.balloon {
 		buildOpts.Balloon = &firecracker.BalloonConfig{DeflateOnOOM: true, StatsPollingIntervalS: 2}
 	}
@@ -490,14 +490,14 @@ func executeTemplateBuild(ctx context.Context, opts templateBuildOptions, mode s
 		ID:              opts.id,
 		Dir:             opts.out,
 		Preset:          opts.preset,
-		BaseImage:       opts.image,
+		BaseImage:       buildOpts.BaseImage,
 		WithS3FS:        opts.withS3FS,
-		CodeInterpreter: opts.withCodeInterpreter,
+		CodeInterpreter: buildOpts.WithCodeInterpreter,
 		VolumeSlots:     opts.volumeSlots,
-		Vsock:           opts.vsock,
+		Vsock:           buildOpts.Vsock,
 		Balloon:         opts.balloon,
 		DryRun:          opts.dryRun,
-		SourceDir:       sourceDir,
+		SourceDir:       buildOpts.Source,
 		EnvdBinary:      envdPath,
 		WorkerTemplate:  workerEntry,
 		ManifestSchema:  buildOpts.ManifestSchema(),

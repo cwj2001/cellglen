@@ -321,7 +321,7 @@ func (a *Agent) guestTarget(ctx context.Context, selected guestproxy.Request, ow
 		return nil, problem
 	}
 	t := &localDataTransport{
-		agent: a, id: selected.ID, token: selected.Token, guestPort: selected.GuestPort, signedFile: selected.SignedFile,
+		agent: a, id: selected.ID, token: selected.Token, trafficToken: selected.TrafficToken, guestPort: selected.GuestPort, signedFile: selected.SignedFile,
 		owner: i.Owner, target: url.URL{Scheme: "http"}, portTokenAuth: portTokenAuthMode(selected),
 	}
 	if selected.BootstrapPortCookie {
@@ -404,6 +404,7 @@ func (s *localSNITunnel) RoundTrip(r *http.Request) (*http.Response, error) {
 type localDataTransport struct {
 	agent         *Agent
 	id, token     string
+	trafficToken  string
 	guestPort     int
 	signedFile    *guestproxy.SignedFileAuth
 	portTokenAuth string
@@ -509,6 +510,7 @@ var strippedLocalDataHeaders = [...]string{
 	textproto.CanonicalMIMEHeaderKey("X-API-KEY"),
 	textproto.CanonicalMIMEHeaderKey("E2b-Sandbox-Id"),
 	textproto.CanonicalMIMEHeaderKey("E2b-Sandbox-Port"),
+	guestproxy.HeaderTrafficAccessToken,
 }
 
 func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -526,7 +528,7 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 			return nil, &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
 		}
 	}
-	if portTokenAuthMode(selected) != t.portTokenAuth {
+	if portTokenAuthMode(selected) != t.portTokenAuth || selected.TrafficToken != t.trafficToken {
 		return nil, &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
 	}
 	if selected.BootstrapPortCookie {
@@ -599,6 +601,7 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 	out.URL.RawPath = selected.RawPath
 	guestproxy.StripPrivateHeaders(out.Header, strippedLocalDataHeaders[:])
 	guestproxy.StripPrivateHeaders(out.Trailer, strippedLocalDataHeaders[:])
+	delete(out.Trailer, "X-Access-Token")
 	guestproxy.StripScopedPortCookies(out.Header)
 	guestproxy.StripScopedPortCookies(out.Trailer)
 	if selected.GuestPort == core.EnvdPort {

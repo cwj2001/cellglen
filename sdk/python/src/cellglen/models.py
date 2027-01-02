@@ -74,6 +74,7 @@ class SandboxInfo(Model):
     failure_reason: str | None = wire("failureReason")
     spawn_capability: str | None = wire("spawnCapability", secret=True)
     exit: JSON | None = None
+    traffic_access_token: str | None = wire("trafficAccessToken", secret=True)
 
 
 @dataclass(frozen=True)

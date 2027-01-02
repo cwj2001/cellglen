@@ -28,6 +28,69 @@ import (
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
+func TestInitOnboardingConfiguration(t *testing.T) {
+	t.Setenv("CELLGLEN_PROFILE", "")
+	parent := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(parent, "xdg"))
+	target := filepath.Join(parent, "appliance")
+	args := []string{
+		"init", "--dir", target, "--node-uid", "1001", "--template-id", "code-interpreter",
+		"--sandbox-domain", "Apps.Example", "--set-default-profile",
+		"--http-port", "49999", "--http-port=8080",
+		"--template-alias", "base=code-interpreter", "--template-alias=python=code-interpreter",
+	}
+
+	run := func(args []string) (int, string) {
+		t.Helper()
+		var diag bytes.Buffer
+		exit := Run(t.Context(), args, nil, io.Discard, &diag)
+		return exit, diag.String()
+	}
+	for _, invalid := range []struct {
+		flag  string
+		value string
+	}{
+		{"--http-port", "49983"},
+		{"--http-port", "65536"},
+		{"--http-port", "8080"},
+		{"--template-alias", "base=python"},
+		{"--template-alias", "other=other"},
+		{"--template-alias", "other=base"},
+		{"--template-alias", "missing-separator"},
+	} {
+		t.Run(invalid.flag+"/"+invalid.value, func(t *testing.T) {
+			if exit, diag := run(append(slices.Clone(args), invalid.flag, invalid.value)); exit != 2 || !strings.Contains(diag, invalid.flag) {
+				t.Fatalf("invalid onboarding flag: exit=%d, diag=%s", exit, diag)
+			}
+			if _, err := os.Stat(target); !os.IsNotExist(err) {
+				t.Fatalf("invalid flags wrote a deployment: %v", err)
+			}
+		})
+	}
+	if exit, diag := run(args); exit != 0 {
+		t.Fatalf("init: exit=%d diag=%s", exit, diag)
+	}
+	cfg, err := server.Load(filepath.Join(target, "config", "sandboxd.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.TemplateAliases) != 2 || cfg.TemplateAliases["base"] != "code-interpreter" || cfg.TemplateAliases["python"] != "code-interpreter" {
+		t.Fatalf("wrong template aliases: %v", cfg.TemplateAliases)
+	}
+	if !slices.Equal(cfg.HTTPPorts, []int{49999, 8080}) || len(cfg.PublicAppPorts) != 0 {
+		t.Fatalf("wrong declaration: httpPorts=%v, publicAppPorts=%v", cfg.HTTPPorts, cfg.PublicAppPorts)
+	}
+	for _, path := range []string{
+		filepath.Join(target, "client", "config.json"),
+		filepath.Join(parent, "xdg", "cellglen", "config.json"),
+	} {
+		p, err := loadProfile(path, "")
+		if err != nil || p.SandboxDomain != "apps.example" {
+			t.Fatalf("profile %s sandboxDomain=%q, err=%v", path, p.SandboxDomain, err)
+		}
+	}
+}
+
 func TestInitGeneratesStrictSingleHostDeployment(t *testing.T) {
 	parent := t.TempDir()
 	if err := os.Chmod(parent, 0700); err != nil {

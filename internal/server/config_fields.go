@@ -77,10 +77,11 @@ func decodeControllerJSON(source io.Reader) (DecodedConfig, error) {
 	var decoded DecodedConfig
 	fields := struct {
 		*Config
-		StandbyPool    presentConfigField[*nodeagent.StandbyPoolConfig]    `json:"standbyPool"`
-		RangeRestore   presentConfigField[bool]                            `json:"enableRangeUffdRestore"`
-		TieredDemotion presentConfigField[*nodeagent.TieredDemoterConfig]  `json:"tieredDemotion"`
-		BalloonReclaim presentConfigField[*nodeagent.BalloonReclaimConfig] `json:"balloonReclaim"`
+		TemplateAliases templateAliasesJSON                                 `json:"templateAliases"`
+		StandbyPool     presentConfigField[*nodeagent.StandbyPoolConfig]    `json:"standbyPool"`
+		RangeRestore    presentConfigField[bool]                            `json:"enableRangeUffdRestore"`
+		TieredDemotion  presentConfigField[*nodeagent.TieredDemoterConfig]  `json:"tieredDemotion"`
+		BalloonReclaim  presentConfigField[*nodeagent.BalloonReclaimConfig] `json:"balloonReclaim"`
 	}{Config: &decoded.Config}
 	decoder := json.NewDecoder(source)
 	decoder.DisallowUnknownFields()
@@ -90,6 +91,7 @@ func decodeControllerJSON(source io.Reader) (DecodedConfig, error) {
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return decoded, errors.New("configuration must contain one JSON object")
 	}
+	decoded.Config.TemplateAliases = fields.TemplateAliases.values
 	decoded.Config.StandbyPool = fields.StandbyPool.value
 	decoded.Config.EnableRangeUFFDRestore = fields.RangeRestore.value
 	decoded.Config.TieredDemotion = fields.TieredDemotion.value
@@ -125,6 +127,9 @@ func decodeConfig(source io.Reader) (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validatePostgresPool(); err != nil {
+		return cfg, err
+	}
+	if err := ValidateTemplateAliases(cfg.TemplateAliases); err != nil {
 		return cfg, err
 	}
 	return cfg, validateSchedulingConfig(cfg)
@@ -359,6 +364,9 @@ func (c DecodedConfig) Normalize() (Config, error) {
 }
 
 func normalizeConfigFields(cfg Config, present executionTuningPresence) (Config, error) {
+	if err := ValidateTemplateAliases(cfg.TemplateAliases); err != nil {
+		return cfg, err
+	}
 	if err := cfg.validateSpawnConfig(); err != nil {
 		return cfg, err
 	}

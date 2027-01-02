@@ -290,6 +290,54 @@ func TestOnlineStockPresetBuildOptions(t *testing.T) {
 	}
 }
 
+func TestInterpreterOnlineReadinessAndOverrides(t *testing.T) {
+	for _, tc := range []struct{ start, ready, wantProbe string }{
+		{"", "", ""},
+		{"exec /custom-app", "", ":"},
+		{"exec /custom-app", "test -f /ready", "test -f /ready"},
+	} {
+		spec := BuildSpec{TemplateID: "notebook", Preset: "code-interpreter", DiskSizeMB: 1, StartCmd: tc.start, ReadyCmd: tc.ready}
+		spec, err := ValidateSpec(spec, Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		artifact, err := (FakeBuilder{}).Build(t.Context(), BuildRequest{Spec: spec, OutDir: t.TempDir()}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(artifact.Dir, "manifest.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var app imagespec.Manifest
+		if err := json.Unmarshal(data, &app); err != nil {
+			t.Fatal(err)
+		}
+		p := app.Launch
+		if p == nil || p.Mode != imagespec.ApplicationMode || p.User != "user" || p.Readiness == nil || p.Readiness.TimeoutSeconds != 30 {
+			t.Fatalf("invalid launch plan: %+v", p)
+		}
+		start := "/usr/local/bin/cellglen-code-interpreter"
+		if tc.start != "" {
+			start = tc.start
+			if r := p.Readiness; r.Kind != "command" || r.Port != 0 || r.Path != "" ||
+				!slices.Equal(r.Command, []string{"/bin/sh", "-c", tc.wantProbe}) {
+				t.Fatalf("custom launch readiness: %+v, want command %q", r, tc.wantProbe)
+			}
+		} else if r := p.Readiness; r.Kind != "http" || r.Port != 49999 || r.Path != "/health" || len(r.Command) != 0 {
+			t.Fatalf("invalid HTTP readiness: %+v", r)
+		}
+		if !slices.Equal(p.Command, []string{"/bin/sh", "-c", start}) {
+			t.Fatalf("startup command: %q, expected %q", p.Command, start)
+		}
+	}
+	if _, err := ValidateSpec(BuildSpec{TemplateID: "notebook", Preset: "code-interpreter"}, Config{
+		Firecracker: &FirecrackerBuildConfig{Vsock: true},
+	}); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("vsock builder accepted the interpreter preset: %v", err)
+	}
+}
+
 func TestFirecrackerOCIRecipeSelection(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

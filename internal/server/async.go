@@ -42,7 +42,7 @@ func acceptedHeaders(w http.ResponseWriter, r *http.Request, location string) {
 func (s *sandboxGateway) writeCreateResponse(w http.ResponseWriter, r *http.Request, i core.Instance, operationKey, awaitBuild string) {
 	if asyncRequested(r) || awaitBuild != "" {
 		result := s.details(i)
-		result["envdAccessToken"] = i.AccessToken
+		attachAccessTokens(result, i)
 		acceptedHeaders(w, r, "/v2/sandboxes/"+i.ID)
 		if awaitBuild != "" {
 			result["buildID"] = awaitBuild

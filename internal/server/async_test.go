@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/worker"
@@ -88,11 +89,14 @@ func submitAsync(f *controllerHTTPFixture, path, prefer, key, body string) *http
 func acceptedSandbox(t *testing.T, w *httptest.ResponseRecorder) string {
 	t.Helper()
 	var got struct {
-		SandboxID, ClientID, TemplateID, EnvdAccessToken, State string
-		StartedAt, EndAt                                        time.Time
+		SandboxID, ClientID, TemplateID, EnvdAccessToken, TrafficAccessToken, State string
+		StartedAt, EndAt                                                            time.Time
 	}
 	if w.Code != http.StatusAccepted || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.SandboxID == "" || got.ClientID != "test" || got.TemplateID != "test" || len(got.EnvdAccessToken) < 32 || got.State != "queued" || got.StartedAt.IsZero() || !got.EndAt.After(got.StartedAt) || w.Header().Get("Location") != "/v2/sandboxes/"+got.SandboxID || w.Header().Get("Retry-After") != "1" {
 		t.Fatalf("invalid acceptance: status=%d headers=%v body=%s", w.Code, w.Header(), w.Body.String())
+	}
+	if got.TrafficAccessToken != guestproxy.DeriveTrafficAccessToken(got.EnvdAccessToken, got.SandboxID) {
+		t.Fatal("missing or invalid traffic credential on async admission")
 	}
 	return got.SandboxID
 }
