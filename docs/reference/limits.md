@@ -4,7 +4,7 @@ CellGlen targets Linux `x86_64` execution nodes with `/dev/kvm`. See [SDK compat
 
 ## Current capabilities
 
-The v0.9.8 [live KVM results](../operations/benchmarks.md#v098-live-kvm) cover networked standby, hibernation, fork, and terminal OOM handling, with single-host comparisons against v0.9.6. See the [HTTP API](api.md) for preview-token and checkpoint planning limits.
+The v0.9.9 [Profile A results](../operations/benchmarks.md#v099-live-kvm) compare dirty forks and hibernation on the same Alpine disk against v0.9.8 and on Debian against v0.9.6. See the [HTTP API](api.md) for preview-token and checkpoint planning limits.
 
 The opt-in [local standby pool](configuration.md#local-warm-standby-pool) (`nodeAgent.config.standbyPool` in Helm) serves matching fresh creates from resident `file` or `hybrid` templates. It supports air-gapped `base-vsock` and direct-peer networked `bare` and static `hardened` workloads. Host port assignments, credential brokering or TLS interception, deterministic creates, volumes, and shared directories require a cold start. Capacity is local and not guaranteed. Upgrade the helper and node agent together and restart the helper daemon. Drain standbys and active networked claims before downgrading.
 
@@ -26,6 +26,9 @@ The opt-in [local standby pool](configuration.md#local-warm-standby-pool) (`node
 ## Current limits
 
 - **Platforms:** Linux `x86_64` with `/dev/kvm` only. macOS, Windows, and ARM64 execution nodes are not supported.
+- **Template aliases:** `templateAliases` accepts at most 64 mappings. Exact names take precedence. Aliases resolve in one hop; self-maps and chains are invalid.
+- **Guest PID budget:** `worker.workloadPidsMax` accepts `0` (automatic) or `32..1048576` processes and threads per freshly initialized guest, split between user and PTY groups. RAM resume, fork and rewind inherit the captured limits.
+- **Optional [Code Interpreter](compatibility.md#optional-e2b-code-interpreter):** The service on `49999` allows 16 concurrent connections and 16 contexts. Request bodies and each output stream are capped at `4 MiB`.
 - **In-guest workload containment:** On cgroup v2, `envd` runs as PID 1 outside the `user/` and `pty/` workload groups. Where supported, separate PID budgets and CPU weights help keep the guest responsive under thread leaks or CPU saturation. Workloads that cannot start in their group are rejected. This is not a privilege boundary: `envdAccessToken` already permits root execution, and `_system` commands remain exempt.
 - **Host reboots (`runtimeCPU`):** Default provisioning enables `runtimeCPU`. Crash-reboot recovery can reclaim dead residents with unchanged CPU policy, delegated path and parent limit. It cannot restore volatile guests. Drain and publish checkpoints before planned reboots (see [restore limits](../operations/backup-and-recovery.md#restore-node-metadata)).
 - **OOM eviction & `node-agent` crash survival:** Kernel memcg OOM kills terminate and automatically reclaim the offending microVM. Native `GET /v2/sandboxes/{id}` returns `200` with `state: "failed"` while the failure is retained, and `/v2/sandboxes/{id}/logs` can show `exit.reason: "oom_killed"`. OOM victims are not restarted in place — recover durable state via workspace volumes or checkpoints. File-backed microVMs survive `node-agent` crash restarts; UFFD-backed microVMs depend on the in-process pager and are fenced cleanly on a `node-agent` crash rather than continuing with corrupted memory. See [failure visibility and deletion](api.md#details-and-list).

@@ -8,6 +8,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Further release plans are tracked in [ROADMAP.md](ROADMAP.md).
 
+## [v0.9.9] - 2027-01-02
+
+### Performance (Track A, [#86](https://github.com/cwj2001/cellglen/pull/86))
+
+- Restored file-backed `MAP_PRIVATE` for local raw snapshot forks under `hybrid`, fixing the 2.37× dirty-fork regression. On the [same Alpine rootfs](docs/operations/benchmarks.md#v099-live-kvm), 16-way dirty fork branch P50 fell from `7,496 ms` to `3,385 ms` (about `-54.9%`).
+- Snapshot capture probes three slices for zstd compressibility and verifies carried chunks in parallel. Page-cache retention is scoped to `256 MiB` with at least `2 GiB` available. `SharedChunkCache` excludes raw chunks and evicts streams.
+- Added `FADV_WILLNEED`, `256 KiB` UFFD demand-copy batches and a non-blocking asynchronous UFFD prefill ring. Over 50 dirty hibernation turns on Alpine, Wake + Tool P50 fell `261 ms` (`-14.8%`), mostly in tool execution, not wake alone. The separate Debian run took `164.2 s` for 50 turns.
+
+### E2B ecosystem and optional Code Interpreter (Track B, [#89](https://github.com/cwj2001/cellglen/pull/89))
+
+- The node verifies HMAC-SHA256 `trafficAccessToken` credentials for declared application HTTP ports. `envd` (`49983`) rejects `E2b-Traffic-Access-Token` with `401` even alongside a valid master token. The proxy strips credentials from headers and trailers; the CLI and SDK redact tokens.
+- User-facing `templateAliases` resolve in one hop, reload on `SIGHUP` and include a `code-interpreter-v1` → `code-interpreter` fallback. Added `POST /sandboxes/{id}/connect` and `POST /sandboxes/{id}/resume`. `PUT /sandboxes/{id}/network` accepts camelCase and snake_case.
+- Configure clients with `cellglen env` and `cellglen ca`. The optional `code-interpreter` preset runs a hardened, standard-library-only server on `49999` in `ApplicationMode`, outside `envd`. It adds no trusted code to minimal `base`, `python`, `node`, `browser` or `vsock` templates.
+- CI exercises three runnable [examples](examples/) with locked dependencies: `e2b-code-interpreter`, `smolagents` and `langgraph`.
+
+### Template provenance and guest PID limits (Track C, [#87](https://github.com/cwj2001/cellglen/pull/87))
+
+- Scrubbed `BuildArgs` from storage, diagnostics and build logs. For builds with arguments, legacy logs without `buildArgsRedacted` are withheld. Startup scrubs legacy records in one batched pass without changing schema versions (PostgreSQL v7, SQLite v4).
+- Added `baseImage`, `preset`, `dockerfile` and `dockerfileSHA256` provenance without loading Dockerfile bodies into list results. Inspect details via `GET /v3/templates/{id}`, `cellglen template inspect` or the Python SDK's `inspect_template` and `TemplateInfo`.
+- Set `worker.workloadPidsMax` to `0` (automatic) or `32..1048576`. Explicit limits fail closed unless `envd` verifies kernel budgets and returns `X-Envd-Workload-Pids-Max: applied-v1`. Failed `/init` rolls back the limits. Live KVM verified a `256` budget split into `170` user and `86` PTY tasks. Journal custody omits the setting for downgrade compatibility.
+
+### Single-host parity, Python SDK and release packaging (Track D, [#85](https://github.com/cwj2001/cellglen/pull/85))
+
+- Embedded `localNodeConfig()` now honors `standbyPool`, `enableRangeUffdRestore`, `tieredDemotion` and `balloonReclaim`, with matching Helm configuration, `SIGHUP` reload support and shutdown drain. Local builds support `cellglen template build --vsock`.
+- The Python SDK adds `SpawnClient`, `AsyncSpawnClient`, `PartialForkError` and PyPI metadata.
+- `deploy/docker/Dockerfile` supports UIDs `10001` and `10002` with `readOnlyRootFilesystem`. Release jobs publish the GHCR container image and Helm OCI chart, with a separate gated PyPI job. CI checks documentation, chart and SDK versions with `scripts/check-versions.py`.
+
+See [upgrade and stopped rollback instructions](docs/operations/upgrades.md#upgrading-from-v098-to-v099).
+
 ## [0.9.8] - 2027-01-02
 
 CellGlen `v0.9.8` extends warm standby to networked sandboxes, makes terminal failures visible to native clients, and reduces wake latency across repeated hibernations.
@@ -638,7 +667,8 @@ Initial open-source release of CellGlen: self-hosted, E2B-compatible Firecracker
 - **Documentation & repeatable verification suites**:
   - Full operator and integration documentation under [`docs/`](docs/index.md), benchmark baselines in [`docs/operations/benchmarks.md`](docs/operations/benchmarks.md), repeatable harnesses in [`validation/benchmarks/`](validation/benchmarks/README.md), and the zero-trust demo in [`examples/zero-trust-demo/`](examples/zero-trust-demo/README.md).
 
-[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.9.8...HEAD
+[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.9.9...HEAD
+[v0.9.9]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.9
 [0.9.8]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.8
 [0.9.7]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.7
 [0.9.6]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.6
