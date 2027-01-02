@@ -1,0 +1,51 @@
+deploy/docker/Dockerfile
+  s_3f9f76a56eba7a::t_f5d6dc6e90edbe 1-17
+deploy/docker/test-runtime.sh
+  s_3f9f76a56eba7a::t_a39d20661bd78e 1-29
+internal/server/health_probes_test.go
+  s_4c4f501febf796::t_37acde3a890fe3 12,21-22,92-153
+sdk/python/LICENSE
+  s_20821617ff1581::t_e3bc5500a16a15 1-202
+sdk/python/pyproject.toml
+  s_b3b40d7e00c2f0::t_a0d7529f02ef1f 2,11-26,29-34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8510201cacbec48aecc7d30382ea47f342f3b554",
+  "prompts": {},
+  "sessions": {
+    "s_20821617ff1581": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2d5fd-b377-77c2-949f-cb930c48091f",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_3f9f76a56eba7a": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "3398a776-3886-409b-865e-8d4de48dd50a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_4c4f501febf796": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "6cf1ed25-d43b-4100-8cd9-f6cc82d30c5d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_b3b40d7e00c2f0": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2d5fd-b3a0-7043-bfaa-7e01d5588577",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
