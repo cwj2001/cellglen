@@ -40,12 +40,16 @@ function isExternal(href) {
 
 export function checkSourceLinks(repoRoot) {
   const docsRoot = path.join(repoRoot, 'docs')
+  const examples = path.join(repoRoot, 'examples')
   const optionalRootDocs = [
+    'README.zh-CN.md',
     'CHANGELOG.md',
     'ROADMAP.md',
     'SECURITY.md',
     'CODE_OF_CONDUCT.md',
-    'examples/zero-trust-demo/README.md',
+    ...(existsSync(examples) ? readdirSync(examples, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => path.join('examples', entry.name, 'README.md')) : [])
   ].map((rel) => path.join(repoRoot, rel)).filter((file) => existsSync(file))
   const files = [path.join(repoRoot, 'README.md'), path.join(repoRoot, 'CONTRIBUTING.md'), ...optionalRootDocs, ...filesUnder(docsRoot, '.md')]
   const errors = []

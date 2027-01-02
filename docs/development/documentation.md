@@ -43,6 +43,10 @@ DOCS_BASE=/cellglen/ npm --prefix docs run preview
 
 Build with the same path prefix that your host will serve, including the trailing slash in `DOCS_BASE`. A mismatch breaks navigation, search, and asset URLs.
 
+Set `DOCS_SITE_URL` to the public origin (default `https://cwj2001.github.io`); put the deployment path only in `DOCS_BASE`. The build uses both for canonical links, sharing metadata, the sitemap and its `robots.txt` entry. Crawlers look for `robots.txt` at the **origin root**. For a project subpath, also publish the sitemap directive there if you control the origin.
+
+Both `check` and `build` generate `public/llms.txt` and `public/llms-full.txt` from the release label and selected guides. Edit `scripts/generate-llms.mjs` or the source pages, not these ignored outputs. Regenerate `public/og-card.png` with `python3 scripts/generate-og.py` from `docs/` (Pillow and DejaVu Sans).
+
 ## Toolchain and automated checks
 
 - **VitePress & Vite**: Uses VitePress 1.6.4 and patched Vite 6.4.4 (kept aligned via npm `overrides`). Keep the lockfile updated and verify both `/` and `/cellglen/` builds on upgrades.

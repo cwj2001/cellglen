@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://cwj2001.github.io/cellglen/sitemap.xml

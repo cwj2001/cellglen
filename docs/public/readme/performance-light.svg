@@ -1,61 +1,37 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 256" role="img" aria-labelledby="title description">
-  <title id="title">CellGlen measured KVM and bare-metal performance</title>
-  <desc id="description">Version-scoped CellGlen measurements from docs/operations/benchmarks.md: v0.9.2 heterogeneous 2-node 48-vCPU bursts achieved 100% admission across all 10 Sync+Async levels up to c=1000 (3,920/3,920 VMs, 0 errors, Async c=1000 accept P99 529.3 ms, building on v0.7.1 89.7 creates/s with 0% 24h drift); v0.9.2 authenticated CGUFFD2 remote Range UFFD delivered 6.01x faster ready latency (1.70 s vs 10.23 s) and -82.2% S3 bytes, shared ro0 cut host page cache 29.2x across 32 VMs, and OCI same-content reuse hit 10.11 ms (627x faster); v0.9.1-v0.9.2 fault and OOM qualification survived 2.41x host RAM OOM storms with 0 host daemons killed, 81/81 auto-reclaimed VMs, 100% sibling survival, 7/7 SIGKILL auto-restarts, 261.8 ms 409 self-fencing, and 2.77 s failover; v0.9.2 1,000 live KVM VMs ran full observability at under 0.75% host CPU (6.73 ms Prometheus scrape), building on v0.7.1 24h 49,000+ VM chaos soak (0 OOMs/leaks/errors) and v0.1.0 4,989 active bare-metal VMs.</desc>
-  <rect x="0.5" y="0.5" width="999" height="255" rx="14" fill="#FFFFFF" stroke="#C9D8ED"/>
-
-  <g font-family="Segoe UI,-apple-system,Helvetica Neue,Arial,sans-serif">
-    <text x="28" y="34" font-size="13" font-weight="700" letter-spacing="0.6" fill="#235CD7">MEASURED PERFORMANCE</text>
-    <text x="972" y="34" font-size="12" text-anchor="end" fill="#586C86">v0.9.2 live KVM &amp; v0.7.1 24h soak · benchmark on your hardware</text>
-    <line x1="28" y1="48" x2="972" y2="48" stroke="#C9D8ED" stroke-width="1"/>
-
-    <!-- Card 1: v0.9.2 Heterogeneous 2-Node Burst -->
-    <g transform="translate(28, 64)">
-      <rect width="224" height="150" rx="10" fill="#F5F8FF" stroke="#C9D8ED"/>
-      <rect x="16" y="0" width="56" height="3.5" rx="1.75" fill="#235CD7"/>
-      <text x="16" y="26" font-size="10.5" font-weight="700" letter-spacing="0.5" fill="#586C86">v0.9.2 2-NODE BURST · 48 vCPU</text>
-      <text x="16" y="64" font-size="28" font-weight="700" letter-spacing="-0.5" fill="#142746">100%<tspan dx="7" font-size="12" font-weight="600" letter-spacing="0" fill="#235CD7">3,920 VMs</tspan></text>
-      <line x1="16" y1="78" x2="208" y2="78" stroke="#C9D8ED" stroke-width="1"/>
-      <text x="16" y="98" font-size="10.5" font-weight="600" fill="#142746">Sync + Async c=64..1000 (0 err)</text>
-      <text x="16" y="117" font-size="10.5" fill="#586C86">Async c=1000: 529 ms accept P99</text>
-      <text x="16" y="135" font-size="10.5" fill="#586C86">v0.7.1: 89.7/s (24h 0% drift)</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 306" role="img" aria-labelledby="title description">
+  <title id="title">CellGlen candidate measurements on live KVM</title>
+  <desc id="description">Solo Profile A, same Alpine 3.25.0 disk, v0.9.9 candidate daf3d8ff versus solo v0.9.8: 16-way dirty fork branch P50 fell 54.9%, and Wake + Tool P50 across 50 dirty turns fell 14.8%. Separate v0.9.8 candidate 1d023c7b two-node Suite N1: hardened networked standby Ready P50 fell 52.1% versus cold. Rootfs distribution not reported for N1.</desc>
+  <rect x="0.5" y="0.5" width="999" height="305" rx="14" fill="#FFFFFF" stroke="#C9D8ED"/>
+  <g font-family="Segoe UI,Helvetica Neue,Arial,sans-serif" fill="#142746">
+    <text x="26" y="36" font-size="21" font-weight="700">Live KVM medians</text>
+    <text x="974" y="35" font-size="14" text-anchor="end" fill="#586C86">Release candidates, not service guarantees</text>
+    <rect x="24" y="56" width="626" height="208" rx="8" fill="#F5F8FF" stroke="#C9D8ED"/>
+    <rect x="666" y="56" width="310" height="208" rx="8" fill="#F5F8FF" stroke="#C9D8ED"/>
+    <g font-size="15" font-weight="700">
+      <text x="44" y="85" fill="#235CD7">v0.9.8 vs. v0.9.9 · Solo ASB v2 Profile A</text>
+      <text x="685" y="85" fill="#0E7C66">v0.9.8 · Two-node Suite N1</text>
     </g>
-
-    <!-- Card 2: v0.9.2 Remote UFFD, ro0 & OCI -->
-    <g transform="translate(268, 64)">
-      <rect width="224" height="150" rx="10" fill="#F5F8FF" stroke="#C9D8ED"/>
-      <rect x="16" y="0" width="56" height="3.5" rx="1.75" fill="#235CD7"/>
-      <text x="16" y="26" font-size="10.5" font-weight="700" letter-spacing="0.5" fill="#586C86">v0.9.2 UFFD, RO0 &amp; OCI</text>
-      <text x="16" y="64" font-size="28" font-weight="700" letter-spacing="-0.5" fill="#142746">6.01×<tspan dx="7" font-size="12" font-weight="600" letter-spacing="0" fill="#235CD7">faster restore</tspan></text>
-      <line x1="16" y1="78" x2="208" y2="78" stroke="#C9D8ED" stroke-width="1"/>
-      <text x="16" y="98" font-size="10.5" font-weight="600" fill="#142746">CGUFFD2 1.70 s · -82% S3 bytes</text>
-      <text x="16" y="117" font-size="10.5" fill="#586C86">ro0 32× VMs: 29.2× less cache</text>
-      <text x="16" y="135" font-size="10.5" fill="#586C86">OCI reuse: 10.1 ms (627× faster)</text>
+    <g font-size="13" fill="#586C86">
+      <text x="44" y="109">Same Alpine 3.25.0 disk · 16 vCPUs / 31 GiB · hybrid · standby off</text>
+      <text x="685" y="109">Networked · rootfs not specified</text>
     </g>
-
-    <!-- Card 3: v0.9.1-0.9.2 Fault & OOM Survival -->
-    <g transform="translate(508, 64)">
-      <rect width="224" height="150" rx="10" fill="#F5F8FF" stroke="#C9D8ED"/>
-      <rect x="16" y="0" width="56" height="3.5" rx="1.75" fill="#0E7C66"/>
-      <text x="16" y="26" font-size="10.5" font-weight="700" letter-spacing="0.5" fill="#586C86">v0.9.1–0.9.2 FAULT &amp; OOM</text>
-      <text x="16" y="64" font-size="28" font-weight="700" letter-spacing="-0.5" fill="#142746">0<tspan dx="7" font-size="12" font-weight="600" letter-spacing="0" fill="#0E7C66">daemons lost</tspan></text>
-      <line x1="16" y1="78" x2="208" y2="78" stroke="#C9D8ED" stroke-width="1"/>
-      <text x="16" y="98" font-size="10.5" font-weight="600" fill="#142746">2.41× RAM OOM · 81/81 reclaimed</text>
-      <text x="16" y="117" font-size="10.5" fill="#586C86">100% siblings · 7/7 SIGKILL heal</text>
-      <text x="16" y="135" font-size="10.5" fill="#586C86">409 fence 262 ms · 2.77 s failover</text>
+    <path d="M44 126H630 M337 144V243 M685 126H957" stroke="#C9D8ED"/>
+    <g font-size="15" font-weight="600">
+      <text x="44" y="156">16-way dirty fork · branch P50</text>
+      <text x="357" y="156">50 dirty turns · Wake + Tool P50</text>
+      <text x="685" y="156">Hardened standby · Ready P50</text>
     </g>
-
-    <!-- Card 4: v0.9.2 1K Observability & 24h Soak -->
-    <g transform="translate(748, 64)">
-      <rect width="224" height="150" rx="10" fill="#F5F8FF" stroke="#C9D8ED"/>
-      <rect x="16" y="0" width="56" height="3.5" rx="1.75" fill="#536B8C"/>
-      <text x="16" y="26" font-size="10.5" font-weight="700" letter-spacing="0.5" fill="#586C86">v0.7.1–0.9.2 1K SCALE &amp; SOAK</text>
-      <text x="16" y="64" font-size="27" font-weight="700" letter-spacing="-0.5" fill="#142746">1,000<tspan dx="6" font-size="12" font-weight="600" letter-spacing="0" fill="#536B8C">live KVM VMs</tspan></text>
-      <line x1="16" y1="78" x2="208" y2="78" stroke="#C9D8ED" stroke-width="1"/>
-      <text x="16" y="98" font-size="10.5" font-weight="600" fill="#142746">v0.9.2: &lt;0.75% CPU · 6.7 ms Prom</text>
-      <text x="16" y="117" font-size="10.5" fill="#586C86">v0.7.1: 24h 49K+ VMs · 0 OOM/err</text>
-      <text x="16" y="135" font-size="10.5" fill="#586C86">v0.1 bare metal: 4,989 VMs</text>
+    <g font-size="35" font-weight="700" fill="#235CD7">
+      <text x="44" y="202">−54.9%</text>
+      <text x="357" y="202">−14.8%</text>
+      <text x="685" y="202" fill="#0E7C66">−52.1%</text>
     </g>
-
-    <text x="28" y="238" font-size="11.5" fill="#586C86">Each card cites its exact release and hardware profile. Full 10-track KVM matrices, ablations, and sizing: docs/operations/benchmarks.md.</text>
+    <g font-size="16">
+      <text x="44" y="236">7,495.9 → 3,384.5 ms</text>
+      <text x="357" y="236">1,766.4 → 1,505.6 ms</text>
+      <text x="685" y="236">310.2 cold → 148.5 ms</text>
+    </g>
+    <text x="26" y="290" font-size="13" fill="#586C86">v0.9.9 daf3d8ff vs. solo v0.9.8 · Not wake alone or total fork time</text>
+    <text x="685" y="290" font-size="13" fill="#586C86">v0.9.8 1d023c7b · Same build</text>
   </g>
 </svg>

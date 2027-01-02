@@ -13,12 +13,13 @@ on:
       - 'scripts/check-versions.py'
       - 'scripts/test_check_versions.py'
       - 'README.md'
+      - 'README.zh-CN.md'
       - 'CONTRIBUTING.md'
       - 'CHANGELOG.md'
       - 'ROADMAP.md'
       - 'SECURITY.md'
       - 'CODE_OF_CONDUCT.md'
-      - 'examples/zero-trust-demo/README.md'
+      - 'examples/*/README.md'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 
