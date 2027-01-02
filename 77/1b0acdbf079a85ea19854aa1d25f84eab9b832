@@ -1,0 +1,21 @@
+internal/envd/process_test.go
+  s_07913cf4606191::t_2881ec66dd38f3 14,635-768
+internal/envd/server.go
+  s_07913cf4606191::t_d81be4a6486a2b 97-98
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "771b0acdbf079a85ea19854aa1d25f84eab9b832",
+  "prompts": {},
+  "sessions": {
+    "s_07913cf4606191": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2d65c-3683-74ad-889a-53667ef26d2f",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
